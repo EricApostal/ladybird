@@ -85,6 +85,16 @@ public:
         Function<void(PasskeyMessage, String const& rp_id)> show_message;
     };
 
+    // AD-HOC: Authenticators that the embedder reaches through the platform, as Android's Credential Manager does for
+    //         a browser. The platform asks the user and talks to them with its own interface. The client data is made
+    //         here all the same: the platform signs a hash of it, on the browser's word for the origin.
+    struct SystemAuthenticator {
+        Function<void(Caller const&, Web::WebAuthentication::MakeCredentialRequest const&, ByteBuffer client_data_json, Function<void(Web::WebAuthentication::MakeCredentialResult)>)> make_credential;
+        Function<void(Caller const&, Web::WebAuthentication::GetAssertionRequest const&, ByteBuffer client_data_json, Function<void(Web::WebAuthentication::GetAssertionResult)>)> get_assertion;
+    };
+    // Once set, it answers every request that is not for a virtual authenticator.
+    void set_system_authenticator(SystemAuthenticator authenticator) { m_system_authenticator = move(authenticator); }
+
     // https://w3c.github.io/webauthn/#sctn-createCredential
     // NB: The result can come later, when the user has answered an authenticator.
     void make_credential(Caller, Web::WebAuthentication::MakeCredentialRequest, UserInterface, Function<void(Web::WebAuthentication::MakeCredentialResult)> on_complete);
@@ -199,6 +209,7 @@ private:
     void end_ceremony_with_user(u64 view_id, CeremonyCancellation const&);
     u64 m_next_security_key_ceremony_id { 1 };
 
+    SystemAuthenticator m_system_authenticator;
     Vector<VirtualAuthenticator> m_virtual_authenticators;
 
     bool m_did_create_platform_backend { false };

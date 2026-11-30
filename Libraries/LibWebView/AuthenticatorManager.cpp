@@ -669,6 +669,12 @@ void AuthenticatorManager::make_credential(Caller caller, Web::WebAuthentication
         end_ceremony_with_user(view_id, *cancellation);
     };
 
+    if (m_system_authenticator.make_credential) {
+        auto client_data = serialize_client_data("webauthn.create"sv, request.challenge, caller, request.same_origin_with_ancestors);
+        m_system_authenticator.make_credential(caller, request, move(client_data), move(on_complete));
+        return;
+    }
+
     auto* backend = platform_backend();
     // NB: The platform can ask the user to open what keeps the credentials, and the ceremony goes on after that.
     //     Nothing is opened for a request that the built-in authenticator cannot answer, so the user is not asked
@@ -930,6 +936,11 @@ void AuthenticatorManager::get_assertion(Caller caller, Web::WebAuthentication::
         return;
     }
 
+    // AD-HOC: A conditional request waits for the user to pick a passkey from a form control's suggestions, which the
+    //         system's authenticators are not offered in. It goes on waiting until the page gives it up.
+    if (m_system_authenticator.get_assertion && request.is_conditional)
+        return;
+
     // NB: The user of a view is asked for one ceremony at a time.
     if (!begin_ceremony_with_user(caller)) {
         on_complete(AuthenticatorError::NotAllowed);
@@ -939,6 +950,12 @@ void AuthenticatorManager::get_assertion(Caller caller, Web::WebAuthentication::
         on_complete(move(result));
         end_ceremony_with_user(view_id, *cancellation);
     };
+
+    if (m_system_authenticator.get_assertion) {
+        auto client_data = serialize_client_data("webauthn.get"sv, request.challenge, caller, request.same_origin_with_ancestors);
+        m_system_authenticator.get_assertion(caller, request, move(client_data), move(on_complete));
+        return;
+    }
 
     auto* backend = platform_backend();
     // NB: The platform can ask the user to open what keeps the credentials, and the ceremony goes on after that.
@@ -1315,6 +1332,8 @@ bool AuthenticatorManager::is_user_verifying_platform_authenticator_available(u6
 {
     auto virtual_authenticators = authenticators_available_to(view_id);
     if (virtual_authenticators.is_empty()) {
+        if (m_system_authenticator.make_credential)
+            return true;
         // NB: A backend that verifies the user with a PIN verifies nobody in a view that cannot ask for one.
         auto* backend = platform_backend();
         return backend && (!backend->verifies_user_with_pin() || can_ask_for_pin) && backend->can_verify_user();
