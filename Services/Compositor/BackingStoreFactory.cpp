@@ -7,6 +7,7 @@
 #include <AK/AnyOf.h>
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/PaintingSurface.h>
+#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
@@ -131,9 +132,11 @@ static ErrorOr<GpuBackingStore> create_shared_gpu_backing_store(Gfx::IntSize siz
 static ErrorOr<GpuBackingStore> create_shared_gpu_backing_store(Gfx::IntSize size, Gfx::SkiaBackendContext& skia_backend_context)
 {
     auto const& vulkan_context = skia_backend_context.vulkan_context();
+    auto started = RubiscoDiag::now_microseconds();
     // Android's hardware buffers are RGBA, and carry no DRM modifiers.
     auto image = TRY(Gfx::create_shared_vulkan_image(vulkan_context, size.width(), size.height(), VK_FORMAT_R8G8B8A8_UNORM, ReadonlySpan<u64> {}));
     auto shared_image = Gfx::duplicate_shared_image(*image);
+    RubiscoDiag::backing_store_created(size.width(), size.height(), RubiscoDiag::now_microseconds() - started);
 
     return GpuBackingStore {
         .surface = Gfx::PaintingSurface::create_from_vkimage(skia_backend_context, move(image), Gfx::PaintingSurface::Origin::TopLeft),

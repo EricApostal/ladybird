@@ -6,6 +6,7 @@
 
 #include <AK/StdLibExtras.h>
 #include <Compositor/CompositorCore.h>
+#include <Compositor/RubiscoDiag.h>
 #include <LibCompositing/RustFFI.h>
 #include <LibIPC/Message.h>
 #include <LibIPC/RawAttachment.h>
@@ -156,7 +157,9 @@ void CompositorCore::presented_store_released(Web::CompositorContextId context_i
 
 void CompositorCore::vsync(Optional<u64> display_id, MonotonicTime frame_time)
 {
+    RubiscoDiag::tick_began();
     RustFFI::compositor_core_vsync(m_core, display_id.has_value(), display_id.value_or(0), frame_time.nanoseconds(), now().nanoseconds());
+    RubiscoDiag::tick_ended();
 }
 
 void CompositorCore::gpu_work_finished(u64 token)

@@ -11,6 +11,7 @@
 
 #include <AK/Assertions.h>
 #include <AK/kmalloc.h>
+#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaVulkanMemoryAllocator.h>
 #include <gpu/vk/VulkanTypes.h>
 
@@ -49,9 +50,13 @@ public:
             info.requiredFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
 
         VmaAllocation allocation;
+        auto started = Compositor::RubiscoDiag::now_microseconds();
         VkResult result = vmaAllocateMemoryForImage(m_allocator, image, &info, &allocation, nullptr);
-        if (result == VK_SUCCESS)
+        auto took = Compositor::RubiscoDiag::now_microseconds() - started;
+        if (result == VK_SUCCESS) {
             *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
+            Compositor::RubiscoDiag::skia_allocation("image", size_of(allocation), (allocation_property_flags & kDedicatedAllocation_AllocationPropertyFlag) != 0, took);
+        }
         return result;
     }
 
@@ -89,16 +94,23 @@ public:
             info.requiredFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
 
         VmaAllocation allocation;
+        auto started = Compositor::RubiscoDiag::now_microseconds();
         VkResult result = vmaAllocateMemoryForBuffer(m_allocator, buffer, &info, &allocation, nullptr);
-        if (result == VK_SUCCESS)
+        auto took = Compositor::RubiscoDiag::now_microseconds() - started;
+        if (result == VK_SUCCESS) {
             *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
+            Compositor::RubiscoDiag::skia_allocation("buffer", size_of(allocation), (allocation_property_flags & kDedicatedAllocation_AllocationPropertyFlag) != 0, took);
+        }
         return result;
     }
 
     void freeMemory(skgpu::VulkanBackendMemory const& memory_handle) override
     {
         auto allocation = reinterpret_cast<VmaAllocation>(memory_handle);
+        auto bytes = size_of(allocation);
+        auto started = Compositor::RubiscoDiag::now_microseconds();
         vmaFreeMemory(m_allocator, allocation);
+        Compositor::RubiscoDiag::skia_free(bytes, Compositor::RubiscoDiag::now_microseconds() - started);
     }
 
     void getAllocInfo(skgpu::VulkanBackendMemory const& memory_handle, skgpu::VulkanAlloc* alloc) const override
@@ -157,8 +169,27 @@ public:
     }
 
 private:
+    // TEMPORARY, for RubiscoDiag.
+    uint64_t size_of(VmaAllocation allocation) const
+    {
+        VmaAllocationInfo vma_info;
+        vmaGetAllocationInfo(m_allocator, allocation, &vma_info);
+        return vma_info.size;
+    }
+
     VmaAllocator m_allocator { VK_NULL_HANDLE };
 };
+
+// TEMPORARY, for RubiscoDiag: VMA calls these as it takes memory from the driver and gives it back.
+static VKAPI_ATTR void VKAPI_CALL report_device_memory_allocated(VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize size, void*)
+{
+    Compositor::RubiscoDiag::device_memory(true, size);
+}
+
+static VKAPI_ATTR void VKAPI_CALL report_device_memory_freed(VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize size, void*)
+{
+    Compositor::RubiscoDiag::device_memory(false, size);
+}
 
 sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanContext const& vulkan_context)
 {
@@ -178,6 +209,8 @@ sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanCo
     // unused allocated space and not making too many small allocations.
     info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
     info.pVulkanFunctions = &functions;
+    static VmaDeviceMemoryCallbacks const device_memory_callbacks { report_device_memory_allocated, report_device_memory_freed, nullptr };
+    info.pDeviceMemoryCallbacks = &device_memory_callbacks;
 
     VmaAllocator allocator;
     if (vmaCreateAllocator(&info, &allocator) != VK_SUCCESS)

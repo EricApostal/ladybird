@@ -1270,6 +1270,7 @@ impl CompositorCore {
             self.add_backing_store_for_pending_frame_if_needed(context_id);
             let pending_frame = presenting.borrow_mut().take_pending_present_frame_if_unblocked();
             let Some(pending_frame) = pending_frame else {
+                presenting.borrow().report_why_present_is_blocked();
                 let present_is_scheduled = {
                     let presenting = presenting.borrow();
                     presenting.pending_present_frame_scheduled() && presenting.display_id == display_id

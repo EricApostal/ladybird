@@ -14,6 +14,7 @@ use super::layers::LayerCompositingInFrame;
 use super::{PresentingEnvironment, inflated, rect_of_size, size_of};
 use crate::host::ContextTimer;
 use crate::raster_host::{RasterHost, SurfaceBlend, SurfaceSampling};
+use crate::rubisco_diag;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::presentable_surface::PresentableSurface;
 use libcompositing_rust::display_list::layers::{BarrierCutsOfCell, LayerIdentity, SpaceToFrame};
@@ -70,6 +71,34 @@ impl SpareSurfaces {
         self.least_recently_spared_first.push((surface, size, now));
         if self.least_recently_spared_first.len() > MAXIMUM_SPARE_SURFACE_COUNT {
             self.least_recently_spared_first.remove(0);
+            rubisco_diag::sized_event(rubisco_diag::SPARE_SURFACES_DROPPED, 0, 0, 1, 0);
+        }
+    }
+
+    /// TEMPORARY, for RubiscoDiag: reports that no spare surface served a tile of the size, and what there was.
+    fn report_new_surface_needed(&self, size: IntSize) {
+        let busy_of_size = self
+            .least_recently_spared_first
+            .iter()
+            .filter(|(surface, surface_size, _)| *surface_size == size && surface.is_busy())
+            .count();
+        rubisco_diag::sized_event(
+            rubisco_diag::TILE_GOT_NEW_SURFACE,
+            size.width,
+            size.height,
+            self.least_recently_spared_first.len() as i32,
+            busy_of_size as i32,
+        );
+        let nearest_in_size = self
+            .least_recently_spared_first
+            .iter()
+            .map(|(_, surface_size, _)| *surface_size)
+            .min_by_key(|surface_size| {
+                (i64::from(surface_size.width) - i64::from(size.width)).abs()
+                    + (i64::from(surface_size.height) - i64::from(size.height)).abs()
+            });
+        if let Some(nearest) = nearest_in_size {
+            rubisco_diag::sized_event(rubisco_diag::NEAREST_SPARE_SURFACE, nearest.width, nearest.height, 0, 0);
         }
     }
 
@@ -93,8 +122,13 @@ impl SpareSurfaces {
 
     /// Drops the surfaces spared too long ago, and answers how long the least recently spared one left is still kept.
     fn drop_surfaces_spared_too_long_ago(&mut self, now: MonotonicTime) -> Option<Duration> {
+        let count_before = self.least_recently_spared_first.len();
         self.least_recently_spared_first
             .retain(|(_, _, spared_at)| now - *spared_at < TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE);
+        let dropped_count = count_before - self.least_recently_spared_first.len();
+        if dropped_count > 0 {
+            rubisco_diag::sized_event(rubisco_diag::SPARE_SURFACES_DROPPED, 0, 0, dropped_count as i32, 0);
+        }
         self.least_recently_spared_first
             .first()
             .map(|(_, _, spared_at)| TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE - (now - *spared_at))
@@ -666,6 +700,11 @@ impl LayerTiles {
                 held_tiles_changed = true;
                 continue;
             }
+            rubisco_diag::event(match held_content_hash {
+                None => rubisco_diag::TILE_OF_NEW_CELL,
+                Some(held_hash) if held_hash != tile.content_hash => rubisco_diag::TILE_OF_CHANGED_CONTENT,
+                Some(_) => rubisco_diag::TILE_OF_SAME_CONTENT,
+            });
             let every_pixel_is_opaque = tile.coverage == TileCoverage::Opaque;
             match tile_pool.get_mut(&tile.content_hash) {
                 // Nothing is painted into a surface the window server shows or still reads, as it would show the
@@ -681,6 +720,7 @@ impl LayerTiles {
                     {
                         *pooled_every_pixel_is_opaque = every_pixel_is_opaque;
                     }
+                    rubisco_diag::event(rubisco_diag::TILE_REPAINTED_IN_ITS_SURFACE);
                 }
                 _ => {
                     // The surface of the tile the layer held at the cell takes the new content hash only where it holds
@@ -708,8 +748,14 @@ impl LayerTiles {
                         });
                     let surface_size = size_of(with_tile_border(tile.part_of_cell_needed));
                     let surface = surface_held_by_this_layer_alone
-                        .or_else(|| spare_surfaces.take(surface_size, surface_can_be_drawn_and_shown))
+                        .inspect(|_| rubisco_diag::event(rubisco_diag::TILE_KEPT_ITS_SURFACE))
                         .or_else(|| {
+                            spare_surfaces
+                                .take(surface_size, surface_can_be_drawn_and_shown)
+                                .inspect(|_| rubisco_diag::event(rubisco_diag::TILE_TOOK_SPARE_SURFACE))
+                        })
+                        .or_else(|| {
+                            spare_surfaces.report_new_surface_needed(surface_size);
                             create_tile_surface_on_backend_of(raster, surface_size, like, window_server_shows_tiles)
                                 .filter(surface_can_be_drawn_and_shown)
                         });
@@ -795,6 +841,7 @@ impl LayerTiles {
                 raster.clear(&surface, clear_color);
                 replay_tiles(&surface, &batch_tiles);
                 raster.restore_to_count(&surface, save_count);
+                rubisco_diag::event(rubisco_diag::BATCH_DRAWN_STRAIGHT);
                 true
             } else {
                 // A backdrop filter reading by an unknown reach needs every shown tile cut alike replayed.
@@ -835,6 +882,7 @@ impl LayerTiles {
                         },
                     );
                 }
+                rubisco_diag::event(rubisco_diag::BATCH_DRAWN_THROUGH_SCRATCH);
                 scratch.is_some()
             };
             for position_in_tiles_to_raster in batch {
@@ -875,7 +923,19 @@ fn raster_scratch_surface_of_size(
     let cached_surface_fits = raster_scratch_surface
         .as_ref()
         .is_some_and(|surface| surface.size() == size && surface.shares_backend_with(like));
-    if !cached_surface_fits {
+    if cached_surface_fits {
+        rubisco_diag::event(rubisco_diag::SCRATCH_REUSED);
+    } else {
+        let previous_size = raster_scratch_surface
+            .as_ref()
+            .map_or_else(IntSize::default, |surface| surface.size());
+        rubisco_diag::sized_event(
+            rubisco_diag::SCRATCH_CREATED,
+            size.width,
+            size.height,
+            previous_size.width,
+            previous_size.height,
+        );
         *raster_scratch_surface = None;
         *raster_scratch_surface = Some(create_surface_on_backend_of(env.raster, size, like)?);
     }

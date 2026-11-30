@@ -13,6 +13,7 @@
 #include <Compositor/CanvasHost.h>
 #include <Compositor/CompositorState.h>
 #include <Compositor/OpenGLContext.h>
+#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
 #include <LibCompositing/CanvasColorSpace.h>
@@ -945,6 +946,7 @@ void CompositorState::presented_bitmap_ready_to_paint(Web::CompositorContextId c
 {
     if (!presented_context_if_present(context_id))
         return;
+    RubiscoDiag::store_released();
     m_core.presented_store_released(context_id, bitmap_id);
 }
 
@@ -1371,18 +1373,22 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
             self->gpu_work_finished(token);
         });
     };
+    auto flush_started = RubiscoDiag::now_microseconds();
     if (surface)
         DisplayListPlayerSkia::flush_async(*surface, move(did_finish));
     else if (m_skia_backend_context)
         m_skia_backend_context->flush_and_submit_async(move(did_finish));
     else
         did_finish();
+    RubiscoDiag::flush_took(RubiscoDiag::now_microseconds() - flush_started);
+    RubiscoDiag::frame_submitted(token);
     schedule_gpu_completion_check();
     return token;
 }
 
 void CompositorState::gpu_work_finished(u64 token)
 {
+    RubiscoDiag::gpu_work_finished(token);
     m_gpu_work_in_flight.remove(token);
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();

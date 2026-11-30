@@ -19,6 +19,7 @@ set(SOURCES
     PaintingSurface.cpp
     PresentableSurface.cpp
     RenderClockConnection.cpp
+    RubiscoDiag.cpp
     SkiaBackendContext.cpp
     SkiaUtils.cpp
     VideoFrameHolds.cpp
@@ -65,6 +66,8 @@ target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderCl
 if (ANDROID)
     # AChoreographer and ALooper, which pace frames by the screen's refreshes.
     target_link_libraries(compositorservice PRIVATE android)
+    # RubiscoDiag.cpp, which is temporary.
+    target_link_libraries(compositorservice PRIVATE log)
 endif()
 
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
