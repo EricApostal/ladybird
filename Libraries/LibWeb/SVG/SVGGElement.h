@@ -12,24 +12,15 @@ namespace Web::SVG {
 
 class SVGGElement final : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGGElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGGElement);
 
 public:
     virtual ~SVGGElement() override = default;
 
-    virtual CSS::ElementBoxKind box_kind() const override;
-
 private:
-    virtual bool is_svg_g_element() const final { return true; }
-
-    SVGGElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGGElement(DOM::RustMadePrefix prefix)
+        : SVGGraphicsElement(prefix)
+    {
+    }
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGGElement>() const { return is_svg_g_element(); }
 
 }

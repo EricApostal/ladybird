@@ -1,0 +1,183 @@
+{
+    "DOM::Node": {
+        "DOM::Attr": {},
+        "DOM::CharacterData": {
+            "DOM::Comment": {},
+            "DOM::ProcessingInstruction": {},
+            "DOM::Text": {
+                "DOM::CDATASection": {}
+            }
+        },
+        "DOM::DocumentType": {},
+        "DOM::ParentNode": {
+            "DOM::Document": {
+                "HTML::HTMLDocument": {},
+                "DOM::XMLDocument": {}
+            },
+            "DOM::DocumentFragment": {
+                "DOM::ShadowRoot": {}
+            },
+            "DOM::Element": {
+                "HTML::HTMLElement": {
+                    "HTML::HTMLAnchorElement": {},
+                    "HTML::HTMLAreaElement": {},
+                    "HTML::HTMLBRElement": "shell",
+                    "HTML::HTMLBaseElement": {},
+                    "HTML::HTMLBodyElement": {},
+                    "HTML::HTMLButtonElement": {},
+                    "HTML::HTMLCanvasElement": {},
+                    "HTML::HTMLDListElement": "shell",
+                    "HTML::HTMLDataElement": "shell",
+                    "HTML::HTMLDataListElement": {},
+                    "HTML::HTMLDetailsElement": {},
+                    "HTML::HTMLDialogElement": {},
+                    "HTML::HTMLDirectoryElement": "shell",
+                    "HTML::HTMLDivElement": "shell",
+                    "HTML::HTMLFieldSetElement": {},
+                    "HTML::HTMLFontElement": "shell",
+                    "HTML::HTMLFormElement": {},
+                    "HTML::HTMLFrameSetElement": {},
+                    "HTML::HTMLHRElement": "shell",
+                    "HTML::HTMLHeadElement": "shell",
+                    "HTML::HTMLHeadingElement": "shell",
+                    "HTML::HTMLHtmlElement": {},
+                    "HTML::HTMLImageElement": {},
+                    "HTML::HTMLInputElement": {},
+                    "HTML::HTMLLIElement": "shell",
+                    "HTML::HTMLLabelElement": {},
+                    "HTML::HTMLLegendElement": {},
+                    "HTML::HTMLLinkElement": {},
+                    "HTML::HTMLMapElement": {},
+                    "HTML::HTMLMarqueeElement": "shell",
+                    "HTML::HTMLMediaElement": {
+                        "HTML::HTMLAudioElement": {},
+                        "HTML::HTMLVideoElement": {}
+                    },
+                    "HTML::HTMLMenuElement": "shell",
+                    "HTML::HTMLMetaElement": {},
+                    "HTML::HTMLMeterElement": {},
+                    "HTML::HTMLModElement": "shell",
+                    "HTML::HTMLOListElement": "shell",
+                    "HTML::HTMLOptGroupElement": "shell",
+                    "HTML::HTMLOptionElement": {},
+                    "HTML::HTMLOutputElement": {},
+                    "HTML::HTMLParagraphElement": "shell",
+                    "HTML::HTMLParamElement": "shell",
+                    "HTML::HTMLPictureElement": "shell",
+                    "HTML::HTMLPreElement": "shell",
+                    "HTML::HTMLProgressElement": {},
+                    "HTML::HTMLQuoteElement": "shell",
+                    "HTML::HTMLScriptElement": {},
+                    "HTML::HTMLSelectElement": {},
+                    "HTML::HTMLSelectedContentElement": {},
+                    "HTML::HTMLSlotElement": {},
+                    "HTML::HTMLSourceElement": {},
+                    "HTML::HTMLSpanElement": "shell",
+                    "HTML::HTMLStyleElement": {},
+                    "HTML::HTMLSummaryElement": {},
+                    "HTML::HTMLTableCaptionElement": "shell",
+                    "HTML::HTMLTableCellElement": {},
+                    "HTML::HTMLTableColElement": "shell",
+                    "HTML::HTMLTableElement": {},
+                    "HTML::HTMLTableRowElement": {},
+                    "HTML::HTMLTableSectionElement": {},
+                    "HTML::HTMLTemplateElement": {},
+                    "HTML::HTMLTextAreaElement": {},
+                    "HTML::HTMLTimeElement": "shell",
+                    "HTML::HTMLTitleElement": {},
+                    "HTML::HTMLTrackElement": {},
+                    "HTML::HTMLUListElement": "shell",
+                    "HTML::HTMLUnknownElement": "shell",
+                    "HTML::NavigableContainer": {
+                        "HTML::HTMLEmbedElement": {},
+                        "HTML::HTMLFrameElement": {},
+                        "HTML::HTMLIFrameElement": {},
+                        "HTML::HTMLObjectElement": {}
+                    }
+                },
+                "MathML::MathMLElement": {
+                    "MathML::MathMLAnchorElement": {},
+                    "MathML::MathMLMiElement": "non-IDL shell",
+                    "MathML::MathMLMspaceElement": "non-IDL shell"
+                },
+                "SVG::SVGElement": {
+                    "SVG::SVGAnimationElement": {
+                        "SVG::SVGAnimateElement": {},
+                        "SVG::SVGAnimateMotionElement": {},
+                        "SVG::SVGSetElement": {}
+                    },
+                    "SVG::SVGComponentTransferFunctionElement": {
+                        "SVG::SVGFEFuncAElement": {},
+                        "SVG::SVGFEFuncBElement": {},
+                        "SVG::SVGFEFuncGElement": {},
+                        "SVG::SVGFEFuncRElement": {}
+                    },
+                    "SVG::SVGDescElement": {},
+                    "SVG::SVGFEBlendElement": {},
+                    "SVG::SVGFEColorMatrixElement": {},
+                    "SVG::SVGFEComponentTransferElement": {},
+                    "SVG::SVGFECompositeElement": {},
+                    "SVG::SVGFEConvolveMatrixElement": {},
+                    "SVG::SVGFEDiffuseLightingElement": {},
+                    "SVG::SVGFEDisplacementMapElement": {},
+                    "SVG::SVGFEDistantLightElement": {},
+                    "SVG::SVGFEDropShadowElement": {},
+                    "SVG::SVGFEFloodElement": {},
+                    "SVG::SVGFEGaussianBlurElement": {},
+                    "SVG::SVGFEImageElement": {},
+                    "SVG::SVGFEMergeElement": {},
+                    "SVG::SVGFEMergeNodeElement": {},
+                    "SVG::SVGFEMorphologyElement": {},
+                    "SVG::SVGFEOffsetElement": {},
+                    "SVG::SVGFEPointLightElement": {},
+                    "SVG::SVGFESpecularLightingElement": {},
+                    "SVG::SVGFESpotLightElement": {},
+                    "SVG::SVGFETurbulenceElement": {},
+                    "SVG::SVGFilterElement": {},
+                    "SVG::SVGGradientElement": {
+                        "SVG::SVGLinearGradientElement": {},
+                        "SVG::SVGRadialGradientElement": {}
+                    },
+                    "SVG::SVGGraphicsElement": {
+                        "SVG::SVGAElement": {},
+                        "SVG::SVGClipPathElement": {},
+                        "SVG::SVGDefsElement": {},
+                        "SVG::SVGForeignObjectElement": {},
+                        "SVG::SVGGElement": {},
+                        "SVG::SVGGeometryElement": {
+                            "SVG::SVGCircleElement": {},
+                            "SVG::SVGEllipseElement": {},
+                            "SVG::SVGLineElement": {},
+                            "SVG::SVGPathElement": {},
+                            "SVG::SVGPolygonElement": {},
+                            "SVG::SVGPolylineElement": {},
+                            "SVG::SVGRectElement": {}
+                        },
+                        "SVG::SVGImageElement": {},
+                        "SVG::SVGMaskElement": {},
+                        "SVG::SVGSVGElement": {},
+                        "SVG::SVGSwitchElement": {},
+                        "SVG::SVGSymbolElement": {},
+                        "SVG::SVGTextContentElement": {
+                            "SVG::SVGTextPathElement": {},
+                            "SVG::SVGTextPositioningElement": {
+                                "SVG::SVGTSpanElement": {},
+                                "SVG::SVGTextElement": {}
+                            }
+                        },
+                        "SVG::SVGUseElement": {},
+                        "SVG::SVGViewElement": {}
+                    },
+                    "SVG::SVGMPathElement": {},
+                    "SVG::SVGMarkerElement": {},
+                    "SVG::SVGMetadataElement": {},
+                    "SVG::SVGPatternElement": {},
+                    "SVG::SVGScriptElement": {},
+                    "SVG::SVGStopElement": {},
+                    "SVG::SVGStyleElement": {},
+                    "SVG::SVGTitleElement": {}
+                }
+            }
+        }
+    }
+}

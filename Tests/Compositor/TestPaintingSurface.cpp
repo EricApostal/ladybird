@@ -132,7 +132,6 @@ TEST_CASE(lost_gpu_context_child)
         _exit(77);
     auto surface = Gfx::PaintingSurface::create_with_size({ 4, 4 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, context);
     surface->canvas().clear(SK_ColorRED);
-    // A GPU reset or a driver error leaves Skia's context abandoned.
     context->sk_context()->abandonContext();
     if (*kind == "synchronous"sv)
         context->flush_and_submit(*surface);

@@ -10,7 +10,6 @@
 
 #include <AK/Time.h>
 #include <AK/Utf16View.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
@@ -32,7 +31,6 @@ namespace Web::HTML {
 
 class HTMLFormElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLFormElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLFormElement);
 
 public:
     virtual ~HTMLFormElement() override;
@@ -93,9 +91,6 @@ public:
     WebIDL::ExceptionOr<bool> check_validity();
     WebIDL::ExceptionOr<bool> report_validity();
 
-    // https://www.w3.org/TR/html-aria/#el-form
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::form; }
-
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-entry-list
     bool constructing_entry_list() const { return m_constructing_entry_list; }
     void set_constructing_entry_list(bool value) { m_constructing_entry_list = value; }
@@ -121,9 +116,8 @@ public:
     void associated_element_submit_button_state_changed(Badge<FormAssociatedElement>, HTMLElement&);
 
 private:
-    HTMLFormElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLFormElement(DOM::RustMadePrefix);
 
-    virtual bool is_html_form_element() const override { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void inserted() override;
 
@@ -184,12 +178,5 @@ private:
 
     GC::Ptr<DOM::DOMTokenList> m_rel_list;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLFormElement>() const { return is_html_form_element(); }
 
 }

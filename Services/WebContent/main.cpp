@@ -6,6 +6,7 @@
 
 #include <AK/LexicalPath.h>
 #include <LibAudio/ClientConnection.h>
+#include <LibCamera/ClientConnection.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/Environment.h>
@@ -31,7 +32,6 @@
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -327,6 +327,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     Audio::ClientConnection::set_transport_factory([webcontent_client] {
         return webcontent_client->request_audio_server_transport();
     });
+    // Likewise for cameras, which the CameraServer opens.
+    Camera::ClientConnection::set_transport_factory([webcontent_client] {
+        return webcontent_client->request_camera_server_transport();
+    });
     // The sandbox keeps this process from spawning the WebRTC helper, so the Browser launches one for it.
     Web::WebRTC::WebRTCAgent::set_transport_factory([webcontent_client] {
         return webcontent_client->request_webrtc_client_transport();
@@ -346,6 +350,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     install_crash_signal_handlers();

@@ -28,11 +28,21 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/Page/InputTrace.h>
+#include <LibWebCommon/PixelUnits.h>
+
+namespace Compositing::RustFFI {
+
+struct NodeSlotId;
+
+}
 
 namespace Web::Layout::RustFFI {
 
 struct DocumentHost;
+struct FfiElementRasterTarget;
 struct FfiImageRasterization;
+struct FfiRecordingInputs;
+struct FfiRecordingPublishCallbacks;
 
 }
 
@@ -44,6 +54,7 @@ class CompositorHost;
 enum class ScreenshotResult : u8 {
     Taken,
     Failed,
+    CompositorLost,
 };
 
 struct PlaceholderCanvasLink {
@@ -107,6 +118,7 @@ public:
     void prepare_remote_descendants_for_screenshot(Function<void()>&& callback);
     // Sends the canvas commands a frame may sample ahead of it, and answers whether the compositor can be reached.
     bool ready_for_frame();
+    bool has_compositor_connection() const;
 
 private:
     friend class CompositorHost;
@@ -147,6 +159,7 @@ public:
     // Has the compositor draw the recording the document of the host took in last into the target, a bitmap as
     // rasterize_image() takes, the size of the document's viewport. Returns false if nothing was drawn.
     bool rasterize_last_recording(Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, NonnullRefPtr<Gfx::Bitmap> target) const;
+    bool rasterize_element(Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const&, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const&, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const&, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const;
 
     void destroy_context(Web::CompositorContextId);
     void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>);

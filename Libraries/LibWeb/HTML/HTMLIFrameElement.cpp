@@ -6,8 +6,8 @@
  */
 
 #include <AK/GenericShorthands.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/EmbeddedContentInvalidator.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -18,7 +18,6 @@
 #include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -34,19 +33,12 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLIFrameElement);
-
-HTMLIFrameElement::HTMLIFrameElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : NavigableContainer(document, move(qualified_name))
+HTMLIFrameElement::HTMLIFrameElement(DOM::RustMadePrefix prefix)
+    : NavigableContainer(prefix)
 {
 }
 
 HTMLIFrameElement::~HTMLIFrameElement() = default;
-
-CSS::ElementBoxKind HTMLIFrameElement::box_kind() const
-{
-    return CSS::ElementBoxKind::NavigableContainerViewport;
-}
 
 void HTMLIFrameElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {

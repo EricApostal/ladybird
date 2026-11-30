@@ -14,6 +14,7 @@
 #include <AK/Utf16FlyString.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibJS/Runtime/NativeFunction.h>
@@ -26,7 +27,6 @@
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWeb/Fetch/Response.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -39,7 +39,6 @@
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/IncrementalDocumentParser.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
@@ -48,6 +47,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibXML/Parser/Parser.h>
 
@@ -67,7 +67,7 @@ static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch
         }),
         0, Utf16FlyString {}, &realm);
     auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*listener_function, realm);
-    document.add_event_listener_without_options("ladybirdviewerready"_utf16_fly_string, *DOM::IDLEventListener::create(*callback));
+    document.add_event_listener("ladybirdviewerready"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
 }
 
 // Replaces a document's content with a simple error message.
@@ -542,7 +542,7 @@ bool can_load_document_with_type(MimeSniff::MimeType const& type)
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
 // AD-HOC: This returns the document to create in place of the Document, which is created once navigationParams's
 //         navigable's active document is unloaded.
-GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, ReadonlyBytes sniff_bytes)
+GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, ReadonlyBytes sniff_bytes, Optional<URL::Origin> pdf_viewer_origin)
 {
     // To load a document given navigation params navigationParams, source snapshot params sourceSnapshotParams,
     // and origin initiatorOrigin, perform the following steps. They return a Document or null.
@@ -611,14 +611,16 @@ GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> na
 
     // -> "application/pdf"
     // -> "text/pdf"
-    if (type.essence() == "application/pdf"_string
-        || type.essence() == "text/pdf"_string) {
-        // AD-HOC: The PDF viewer runs with an origin of its own.
+    // AD-HOC: The PDF viewer runs with an opaque origin of its own, which the UI process gives it. That keeps the
+    //         viewers of different PDFs apart, and gives them no storage.
+    if ((type.essence() == "application/pdf"_string
+            || type.essence() == "text/pdf"_string)
+        && pdf_viewer_origin.has_value()) {
         return HTML::DocumentToCreate::create(
             navigation_params, GC::create_function(GC::Heap::the(), [](HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
                 return load_pdf_document(navigation_params);
             }),
-            URL::Origin("resource"_string, String {}, {}));
+            pdf_viewer_origin.release_value());
     }
 
     // Otherwise, proceed onward.

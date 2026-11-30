@@ -8,19 +8,15 @@
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
 
 class HTMLMeterElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLMeterElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLMeterElement);
 
 public:
     virtual ~HTMLMeterElement() override;
-
-    virtual bool is_html_meter_element() const final { return true; }
 
     double value() const;
     void set_value(double);
@@ -45,9 +41,6 @@ public:
     // The meter element is a devolvable widget.
     virtual bool is_devolvable_widget() const override { return true; }
 
-    // https://www.w3.org/TR/html-aria/#el-meter
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::meter; }
-
     enum class ValueState : u8 {
         Optimal,
         Suboptimal,
@@ -56,7 +49,7 @@ public:
     ValueState value_state() const { return m_cached_value_state; }
 
 private:
-    HTMLMeterElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLMeterElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual void computed_properties_changed() override;
@@ -69,12 +62,5 @@ private:
     GC::Ptr<DOM::Element> m_meter_value_element;
     ValueState m_cached_value_state { ValueState::Optimal };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLMeterElement>() const { return is_html_meter_element(); }
 
 }

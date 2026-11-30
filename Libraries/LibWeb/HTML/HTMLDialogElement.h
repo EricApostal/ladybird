@@ -8,7 +8,6 @@
 #pragma once
 
 #include <AK/Forward.h>
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/ToggleTaskTracker.h>
 
@@ -16,12 +15,9 @@ namespace Web::HTML {
 
 class HTMLDialogElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLDialogElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLDialogElement);
 
 public:
     virtual ~HTMLDialogElement() override;
-
-    virtual bool is_html_dialog_element() const final { return true; }
 
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
 
@@ -46,9 +42,6 @@ public:
 
     static void light_dismiss_open_dialogs(UIEvents::PointerEvent const&, GC::Ptr<DOM::Node>);
 
-    // https://www.w3.org/TR/html-aria/#el-dialog
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::dialog; }
-
     bool is_modal() const { return m_is_modal; }
     void set_is_modal(bool);
     void run_dialog_focusing_steps();
@@ -57,7 +50,7 @@ public:
     void command_steps(DOM::Element&, Utf16View) override;
 
 private:
-    HTMLDialogElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLDialogElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual void inserted() override;
@@ -87,12 +80,5 @@ private:
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#previously-focused-element
     GC::Ptr<Node> m_previously_focused_element;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLDialogElement>() const { return is_html_dialog_element(); }
 
 }

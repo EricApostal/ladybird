@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -15,7 +14,6 @@ namespace Web::HTML {
 
 class HTMLTableSectionElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLTableSectionElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLTableSectionElement);
 
 public:
     virtual ~HTMLTableSectionElement() override;
@@ -24,15 +22,9 @@ public:
     WebIDL::ExceptionOr<GC::Ref<HTMLTableRowElement>> insert_row(WebIDL::Long index);
     WebIDL::ExceptionOr<void> delete_row(WebIDL::Long index);
 
-    // https://www.w3.org/TR/html-aria/#el-tbody
-    // https://www.w3.org/TR/html-aria/#el-tfoot
-    // https://www.w3.org/TR/html-aria/#el-thead
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::rowgroup; }
-
 private:
-    HTMLTableSectionElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLTableSectionElement(DOM::RustMadePrefix);
 
-    virtual bool is_html_table_section_element() const override { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual bool is_presentational_hint(Utf16FlyString const&) const override;
@@ -40,12 +32,5 @@ private:
 
     GC::Ptr<DOM::HTMLCollection> mutable m_rows;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLTableSectionElement>() const { return is_html_table_section_element(); }
 
 }

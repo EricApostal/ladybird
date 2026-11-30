@@ -6,14 +6,12 @@
 
 #pragma once
 
-#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/HTML/HTMLElement.h>
 
 namespace Web::HTML {
 
 class HTMLTableRowElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLTableRowElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLTableRowElement);
 
 public:
     virtual ~HTMLTableRowElement() override;
@@ -25,25 +23,14 @@ public:
     WebIDL::ExceptionOr<GC::Ref<HTMLTableCellElement>> insert_cell(i32 index);
     WebIDL::ExceptionOr<void> delete_cell(i32 index);
 
-    // https://www.w3.org/TR/html-aria/#el-tr
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::row; }
-
 private:
-    HTMLTableRowElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLTableRowElement(DOM::RustMadePrefix);
 
-    virtual bool is_html_table_row_element() const override { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
     virtual bool is_presentational_hint(Utf16FlyString const&) const override;
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
 
     GC::Ptr<DOM::HTMLCollection> mutable m_cells;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLTableRowElement>() const { return is_html_table_row_element(); }
 
 }

@@ -1354,6 +1354,9 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
             // A test's ignored and learned words live in this process, so they outlive a crashed WebContent.
             view->reset_spell_checking();
 
+            // A test's virtual authenticators live in this process too.
+            view->reset_virtual_authenticators();
+
             // Don't try to reset state if WebContent crashed - it's gone
             if (test_result != TestResult::Crashed) {
                 view->clear_content_blockers();
@@ -1361,6 +1364,8 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
                 view->reset_force_dark();
                 view->reset_line_box_borders();
                 view->reset_user_style();
+                // A test can make the page report DOM mutations, as DevTools has it do, which would outlive the test.
+                view->set_listen_for_dom_mutations(false);
                 view->reset_geolocation_emulated_position();
                 view->reset_permissions();
                 view->reset_notifications();

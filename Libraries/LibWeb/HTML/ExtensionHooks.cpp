@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibJS/Runtime/VM.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/ExtensionHooks.h>
 
 namespace Web::HTML {
@@ -90,13 +90,6 @@ Optional<String> ExtensionHooks::content_script_extension_running()
     if (!realm)
         return {};
     return hooks->content_script_extension(*realm);
-}
-
-bool ExtensionHooks::is_content_script_reading_its_own_extension(Fetch::Infrastructure::Request const& request)
-{
-    auto const& extension = request.content_script_extension();
-    auto const& url = request.current_url();
-    return extension.has_value() && url.scheme() == "moz-extension"sv && url.serialized_host() == extension->bytes_as_string_view();
 }
 
 }

@@ -17,7 +17,6 @@ namespace Web::HTML {
 
 class HTMLTableElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLTableElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLTableElement);
 
 public:
     virtual ~HTMLTableElement() override;
@@ -45,16 +44,12 @@ public:
     WebIDL::ExceptionOr<GC::Ref<HTMLTableRowElement>> insert_row(WebIDL::Long index);
     WebIDL::ExceptionOr<void> delete_row(WebIDL::Long index);
 
-    // https://www.w3.org/TR/html-aria/#el-table
-    virtual Optional<ARIA::Role> default_role() const override { return ARIA::Role::table; }
-
     unsigned border() const;
     [[nodiscard]] Optional<u32> cellpadding() const;
 
 private:
-    HTMLTableElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLTableElement(DOM::RustMadePrefix);
 
-    virtual bool is_html_table_element() const override { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual bool is_presentational_hint(Utf16FlyString const&) const override;
@@ -64,12 +59,5 @@ private:
     GC::Ptr<DOM::HTMLCollection> mutable m_t_bodies;
     Optional<u32> m_cellpadding;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLTableElement>() const { return is_html_table_element(); }
 
 }

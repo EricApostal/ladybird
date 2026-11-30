@@ -22,6 +22,7 @@ from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_types import INTEGER_TYPES
 from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import idl_integer_value
+from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Utils.webidl_parser import Attribute
 from Utils.webidl_parser import Constructor
 from Utils.webidl_parser import IDLType
@@ -39,6 +40,8 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "AttributeCallbackName",
     "CachedAccessor",
     "CEReactions",
+    "DirectGetter",
+    "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
@@ -49,11 +52,14 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "ReturnsJSValue",
     "SameObject",
     "SecureContext",
+    # NB: See SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES.
+    "Unscopable",
 }
 SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "CreatesPromise",
     "CEReactions",
     "Default",
+    "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
@@ -61,6 +67,9 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "NewObject",
     "SameObject",
     "SecureContext",
+    # NB: The C++ bindings define @@unscopables on the interface prototype object, whichever language implements the
+    #     member.
+    "Unscopable",
 }
 SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed"}
 
@@ -78,6 +87,13 @@ def member_exposure_condition(extended_attributes: dict) -> Optional[str]:
     if exposure is None:
         return None
     return MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+
+
+def experimental_member_name(interface: Interface, member_name: str, extended_attributes: dict) -> Optional[str]:
+    """The name of an [Experimental] member, which must match the name the C++ bindings give it."""
+    if "Experimental" not in extended_attributes:
+        return None
+    return f"{interface.name}.{member_name}"
 
 
 def generated_function_stem(method: str) -> str:
@@ -419,7 +435,7 @@ def rust_members(interface: Interface) -> RustMembers:
         if attribute.readonly or not attribute.name.startswith("on"):
             fail(f"its event handler IDL attribute {attribute.name} is not a plain attribute named on<event type>")
         check_extended_attributes(
-            attribute.name, attribute.extended_attributes, {"Exposed", "ImplementedAs", "SecureContext"}
+            attribute.name, attribute.extended_attributes, {"Experimental", "Exposed", "ImplementedAs", "SecureContext"}
         )
         check_exposure(attribute.name, attribute.extended_attributes)
         setter_method = None
@@ -591,6 +607,8 @@ def rust_members(interface: Interface) -> RustMembers:
             fail(f"its attribute {attribute.name} is [CachedAccessor] and not read only")
         if "PutForwards" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [PutForwards] and not read only")
+        if "Unscopable" in attribute.extended_attributes and is_implemented_in_rust(interface):
+            fail(f"its attribute {attribute.name} is [Unscopable], which only a member of a C++ interface can be")
         if attribute.type.name in ("EventHandler", "EventHandlerNonNull"):
             rust_attribute = event_handler_attribute(attribute)
         else:
@@ -622,6 +640,8 @@ def rust_members(interface: Interface) -> RustMembers:
             ):
                 fail(f"its operation {operation.name} is [CreatesPromise] but does not return a non-nullable promise")
             check_exposure(operation.name, operation.extended_attributes)
+            if "Unscopable" in operation.extended_attributes and is_implemented_in_rust(interface):
+                fail(f"its operation {operation.name} is [Unscopable], which only a member of a C++ interface can be")
             if "Default" in operation.extended_attributes and (
                 static or operation.name != "toJSON" or operation.return_type.name != "object" or operation.parameters
             ):
@@ -644,7 +664,11 @@ def rust_members(interface: Interface) -> RustMembers:
                 if len({operation.return_type_is_promise() for operation in operations}) > 1:
                     fail(f"some overloads of its operation {name} return a promise type and others do not")
                 exposure = {
-                    (operation.extended_attributes.get("Exposed"), "SecureContext" in operation.extended_attributes)
+                    (
+                        operation.extended_attributes.get("Exposed"),
+                        "SecureContext" in operation.extended_attributes,
+                        "Experimental" in operation.extended_attributes,
+                    )
                     for operation in operations
                 }
                 if len(exposure) > 1:

@@ -14,9 +14,9 @@ Ladybird uses a multi-process architecture to improve stability and security in 
  Compositor  WebContent         RequestServer    ImageDecoder
              (renderer)         (per site)       (per site)
                  |
-     +-----------+-----------+
-     |           |           |
- WebRTCClient  MediaServer  AudioServer
+     +-----------+-----------+------------+
+     |           |           |            |
+ WebRTCClient  MediaServer  AudioServer  CameraServer
                  |
          VideoDecoderServer
 ```
@@ -33,6 +33,7 @@ Ladybird uses a multi-process architecture to improve stability and security in 
 | **ImageDecoder** | `ladybird-image` | One per browsing session and site, or one for a single process | When a renderer first has an image to decode |
 | **MediaServer** | `ladybird-media` | One per renderer | When the renderer first needs one |
 | **AudioServer** | `ladybird-audio` | One per renderer | When the renderer first needs one |
+| **CameraServer** | `ladybird-camera` | One per renderer | When a page of the renderer first looks for a camera |
 | **VideoDecoderServer** | `ladybird-video` | One per MediaServer | When its **MediaServer** asks for one |
 | **WebRTCClient** | `ladybird-webrtc` | One per **WebContent** process | When the renderer first needs one |
 
@@ -88,6 +89,10 @@ A decoder sees the images of every process it serves, so a malicious image that 
 
 **MediaServer** plays the media of a renderer. Its video decoders run in a **VideoDecoderServer**, which **Hub** launches on its request. **AudioServer** talks to the audio devices of the system, for both a renderer's **MediaServer** and its WebAudio output.
 
+### Process: CameraServer
+
+**CameraServer** opens the cameras of the system for a renderer, which reads their pictures out of memory the two share. The renderer learns what the cameras are called only once **Hub** says its tab holds the camera permission, and **Hub** rules on every stream before a camera is opened for it. On Linux the cameras are those of PipeWire, whose socket the sandbox lets the process reach through **Hub** alone. A headless instance has one synthetic camera instead.
+
 ### Process: WebRTCClient
 
 This process runs the WebRTC connections of a **WebContent** process, outside of the renderer. It exits once that renderer's connection to it is gone.
@@ -115,6 +120,8 @@ Every process in the table above except **UI** and **Hub** applies a sandbox to 
 On Linux, sandboxes are built from seccomp and Landlock. On kernels without Landlock, seccomp traps every system call that takes a path, and a broker process forked from the helper carries out the ones that the helper's path list permits. On macOS, they use the Seatbelt sandbox. Windows has no sandbox yet.
 
 A system call that a Linux sandbox kills the process for is always logged. Most refusals only make the call fail, though, and the process may never say so. To see those too, start Ladybird with `LADYBIRD_SANDBOX_DEBUG=1`. Every helper then logs each system call that its seccomp policy refuses without killing it, and confines its files with the broker even where Landlock exists, so that it can log each path that it refuses. The broker decides by path where Landlock decides by file, and it does not scope signals or abstract sockets, so a refusal that only Landlock causes does not happen in this mode.
+
+On macOS, Seatbelt refuses quietly by default. With `LADYBIRD_SANDBOX_DEBUG=1`, each refusal is logged instead, and `sandboxd` writes a violation report with a backtrace of the helper to the system log, which `log stream --predicate 'process == "sandboxd"'` shows.
 
 ## Class overview
 

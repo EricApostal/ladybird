@@ -13,6 +13,7 @@
 #include <AK/String.h>
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
+#include <LibFetch/Fetch/Engine/ExtensionInterception.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Header.h>
 #include <LibJS/Forward.h>
@@ -54,10 +55,6 @@ public:
     // may do, as in Firefox.
     static Optional<String> content_script_extension_running();
 
-    // Whether `request` is a content script reading a file of its own extension, which it may whether or not the file
-    // is web accessible.
-    static bool is_content_script_reading_its_own_extension(Fetch::Infrastructure::Request const&);
-
     // Whether a document of `requesting_origin` (null when the request has no origin) may load the extension resource
     // that `url` names. An extension's own pages may; a web page may only reach what the extension made web accessible.
     virtual bool allows_extension_resource(URL::URL const& url, URL::Origin const* requesting_origin) = 0;
@@ -78,32 +75,9 @@ public:
     // its own, which the loading of a page's modules knows nothing about.
     virtual bool load_extension_module(JS::Realm&, Utf16View specifier, GC::Ref<ModuleLoadCompletion> on_loaded) = 0;
 
-    // A request that is about to be sent, as an extension's `webRequest` listener sees it.
-    struct InterceptedRequest {
-        PageId page_id;
-        // Unique among the requests in flight in this process.
-        String request_id;
-        URL::URL url;
-        ByteString method;
-        // `main_frame`, `sub_frame`, `script`, `xmlhttprequest` and so on.
-        String resource_type;
-        // The URL of the document that made the request.
-        URL::URL document_url;
-        bool is_top_level { false };
-        // Set when the response's headers have arrived, which is when extensions see them.
-        Optional<u32> status_code {};
-        Vector<HTTP::Header> response_headers {};
-    };
-
-    // What the extensions decided. A request is neither cancelled nor redirected unless one of them said so.
-    struct InterceptVerdict {
-        bool cancel { false };
-        Optional<URL::URL> redirect_url;
-        // Headers to set on the request, replacing any of the same name.
-        Vector<HTTP::Header> request_headers;
-        // All the headers the response is to have, in place of those it came with.
-        Optional<Vector<HTTP::Header>> response_headers {};
-    };
+    // A request an extension's `webRequest` listener is shown, and what the extensions decided about it.
+    using InterceptedRequest = Fetch::Engine::ExtensionInterceptedRequest;
+    using InterceptVerdict = Fetch::Engine::ExtensionInterceptVerdict;
 
     // Whether any extension wants to see requests, so that the common case costs nothing.
     virtual bool wants_request_interception() = 0;

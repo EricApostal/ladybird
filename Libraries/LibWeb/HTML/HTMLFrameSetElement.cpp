@@ -6,7 +6,6 @@
 
 #include <AK/CharacterTypes.h>
 #include <LibGfx/Color.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
@@ -22,19 +21,12 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLFrameSetElement);
-
-HTMLFrameSetElement::HTMLFrameSetElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLFrameSetElement::HTMLFrameSetElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
 HTMLFrameSetElement::~HTMLFrameSetElement() = default;
-
-CSS::ElementBoxKind HTMLFrameSetElement::box_kind() const
-{
-    return CSS::ElementBoxKind::FrameSet;
-}
 
 using Dimension = CSS::StyleEngineFFI::FfiFrameSetDimension;
 using DimensionUnit = CSS::StyleEngineFFI::FfiFrameSetDimensionUnit;

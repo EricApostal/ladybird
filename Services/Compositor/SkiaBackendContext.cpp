@@ -16,6 +16,7 @@
 #endif
 #include <Compositor/SkiaBackendContext.h>
 
+#include <core/SkGraphics.h>
 #include <core/SkSurface.h>
 #include <gpu/ganesh/GrContextOptions.h>
 #include <gpu/ganesh/GrDirectContext.h>
@@ -121,9 +122,7 @@ static void flush_surface(SkiaBackendContext& backend_context, PaintingSurface& 
     context.flush(&surface.sk_surface(), backend_access_for(surface), flush_info);
 }
 
-// Skia submits no more work once the GPU context is lost, as it is after a GPU reset, a driver error, or the device
-// running out of memory. The context can't be recovered in place, so the Compositor exits, and the Browser relaunches
-// it as it does after a crash, painting on the CPU instead if that keeps happening.
+// A lost GPU context can't be recovered in place, so the Compositor exits and the Browser relaunches it.
 [[noreturn]] static void exit_for_lost_gpu_context()
 {
     warnln("Compositor: The GPU context was lost, so the Compositor exits to be relaunched");
@@ -220,6 +219,11 @@ bool SkiaBackendContext::can_hold_texture_of_size(IntSize size) const
         return false;
     auto max_texture_size = context->maxTextureSize();
     return size.width() <= max_texture_size && size.height() <= max_texture_size;
+}
+
+void SkiaBackendContext::initialize_cpu_raster_for_this_cpu()
+{
+    SkGraphics::Init();
 }
 
 void SkiaBackendContext::initialize_gpu_backend(Optional<GpuDeviceIdentity> const& preferred_device)
