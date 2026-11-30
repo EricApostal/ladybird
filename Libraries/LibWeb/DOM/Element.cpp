@@ -1160,7 +1160,14 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
             if (auto* layout_node = unsafe_layout_node(read))
                 layout_node->synchronize_table_span_data();
             // NB: The spans decide which cells of the table's grid are missing, which its boxes fill.
-            if (auto* cell = as_if<HTML::HTMLTableCellElement>(*this); cell && cell->take_table_span_change()) {
+            auto effective_span = [&](Optional<Utf16String> const& attribute_value) {
+                if (local_name == HTML::AttributeNames::colspan)
+                    return HTML::table_cell_column_span(attribute_value);
+                if (local_name == HTML::AttributeNames::rowspan)
+                    return HTML::table_cell_row_span(attribute_value);
+                return WebIDL::UnsignedLong { 1 };
+            };
+            if (is<HTML::HTMLTableCellElement>(*this) && effective_span(old_value) != effective_span(value)) {
                 if (auto table = first_ancestor_of_type<HTML::HTMLTableElement>())
                     table->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::TableCellSpanAttribute);
             }
@@ -1649,13 +1656,15 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
     if (has_flag(effects, CSS::MainEffects::SvgReferences)) {
         // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
         // attributes for the layout tree build to resolve, so they follow every record the element takes.
-        if (is<SVG::SVGGraphicsElement>(*this)) {
+        if (Layout::element_publishes_svg_style_references(*this)) {
             Layout::publish_svg_style_references(*this);
-            if (old_style && Layout::svg_style_references_differ(old_style, m_installed_style))
+            if (old_style && Layout::svg_style_references_differ(*this, old_style, m_installed_style))
                 set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
         }
-        if (auto* svg_element = as_if<SVG::SVGElement>(*this))
+        if (auto* svg_element = as_if<SVG::SVGElement>(*this)) {
             svg_element->note_svg_paint_resource_description_may_have_changed();
+            svg_element->update_boxes_clipped_by_enclosing_clip_path_after_style_change(read, old_style, m_installed_style);
+        }
     }
 
     // https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
@@ -1727,7 +1736,7 @@ static void for_each_inclusive_descendant_element_in_flat_tree(Element& root, Ca
         if (decision != TraversalDecision::Continue)
             return decision;
         if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
-            for (auto const& assigned_node : slot->assigned_nodes_internal()) {
+            for (auto const& assigned_node : HTML::assigned_nodes_internal(*slot)) {
                 if (auto* assigned_element = as_if<Element>(*assigned_node))
                     for_each_inclusive_descendant_element_in_flat_tree(*assigned_element, callback);
             }
@@ -1780,7 +1789,10 @@ void Element::clear_computed_style_below_display_none(Layout::BegunRead const& r
     // retaining the record as the descendant's current computed style.
     if (auto* layout_node = unsafe_layout_node(read))
         layout_node->pin_style_record_for_detachment();
+    auto const had_css_box_clip_path = !is<SVG::SVGElement>(*this) && Layout::clip_path_is_url(m_installed_style);
     m_installed_style = {};
+    if (had_css_box_clip_path)
+        Layout::publish_svg_style_references(*this);
 
     // NB: SVG resources can still affect rendering when a DOM ancestor has display:none.
     //     Restore their styles in this style update, so painting never needs to materialize
@@ -1947,7 +1959,7 @@ WebIDL::ExceptionOr<void> Element::set_inner_html(Utf16View html, GC::Ptr<Truste
     Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> target = GC::Ref { *this };
     auto* template_element = as_if<HTML::HTMLTemplateElement>(*this);
     if (template_element)
-        target = template_element->content();
+        target = HTML::template_contents(*template_element);
 
     // OPTIMIZATION: Markup the fast fragment parser supports needs no fragment. Inserting the parsed nodes directly
     //               runs their insertion steps once and skips removing them from a fragment no one can observe.
@@ -4764,11 +4776,15 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
         CSS::record_waiting_children_may_be_revealed(*this);
     // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
     // attributes for the layout tree build to resolve, so they follow every record the element takes.
-    if (is<SVG::SVGGraphicsElement>(*this) && !!style_record_identity) {
+    auto const style_names_svg_resources = is<SVG::SVGGraphicsElement>(*this)
+        || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
+    if (style_names_svg_resources && !!style_record_identity) {
         Layout::publish_svg_style_references(*this);
-        if (held_before && Layout::svg_style_references_differ(held_before, m_installed_style))
+        if (held_before && Layout::svg_style_references_differ(*this, held_before, m_installed_style))
             set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
     }
+    if (auto* svg_element = as_if<SVG::SVGElement>(*this))
+        svg_element->update_boxes_clipped_by_enclosing_clip_path_after_style_change(read, held_before, m_installed_style);
     if (timeline_declarations_changed)
         document().did_change_timeline_declarations();
 }
@@ -5661,9 +5677,14 @@ Optional<Element::Directionality> Element::auto_directionality() const
     // 2. If element is a slot element whose root is a shadow root and element's assigned nodes are not empty:
     if (is<HTML::HTMLSlotElement>(this)) {
         auto const& slot = static_cast<HTML::HTMLSlotElement const&>(*this);
-        if (slot.root().is_shadow_root() && !slot.assigned_nodes().is_empty()) {
+        HTML::assign_slottables_if_needed(slot);
+        // NB: Finding the directionality of a child can bring the assigned nodes of slots up to date, so this holds them.
+        Vector<GC::Root<Node>> assigned_nodes;
+        for (auto const& node : HTML::assigned_nodes_internal(slot))
+            assigned_nodes.append(*node);
+        if (slot.root().is_shadow_root() && !assigned_nodes.is_empty()) {
             // 1 . For each node child of element's assigned nodes:
-            for (auto const& child : slot.assigned_nodes()) {
+            for (auto const& child : assigned_nodes) {
                 // 1. Let childDirection be null.
                 Optional<Directionality> child_direction;
 

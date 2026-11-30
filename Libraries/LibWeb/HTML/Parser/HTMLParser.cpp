@@ -19,7 +19,6 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/DOM/Attr.h>
@@ -515,7 +514,8 @@ void HTMLParser::process_meta_element_from_rust_parser(HTMLMetaElement& element)
     //    "Content-Type", and the element has a content attribute, and applying the algorithm for extracting a character
     //    encoding from a meta element to that attribute's value returns an encoding, and the confidence is currently
     //    tentative, then change the encoding to the extracted encoding.
-    if (element.http_equiv_state() != HTMLMetaElement::HttpEquivAttributeState::EncodingDeclaration)
+    auto http_equiv = element.get_attribute_ns({}, AttributeNames::http_equiv);
+    if (!http_equiv.has_value() || !http_equiv->equals_ignoring_ascii_case(u"content-type"sv))
         return;
 
     auto content = element.get_attribute(AttributeNames::content);
@@ -2126,7 +2126,7 @@ Utf16String HTMLParser::serialize_html_fragment(DOM::Node const& node, Serializa
         // 3. If the node is a template element, then let the node instead be the template element's template contents (a DocumentFragment node).
         //    (NOTE: This is out of order of the spec to avoid another dynamic cast. The second step just creates a string builder, so it shouldn't matter)
         if (is<HTML::HTMLTemplateElement>(element))
-            actual_node = as<HTML::HTMLTemplateElement>(element).content();
+            actual_node = HTML::template_contents(as<HTML::HTMLTemplateElement>(element));
 
         // 4. If current node is a shadow host, then:
         if (element.is_shadow_host()) {
@@ -2315,12 +2315,6 @@ static RefPtr<CSS::StyleValue const> parse_current_dimension_value(double value,
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
-RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input)
-{
-    double unclamped_value;
-    return parse_dimension_value(input, unclamped_value);
-}
-
 RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input, double& unclamped_value)
 {
     // 1. Let input be the string being parsed.
@@ -2390,28 +2384,6 @@ RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input, double& unc
 
     // 8. Return the current dimension value with value, input, and position.
     return parse_current_dimension_value(value, input, position);
-}
-
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-non-zero-dimension-values
-RefPtr<CSS::StyleValue const> parse_nonzero_dimension_value(Utf16View string)
-{
-    // 1. Let input be the string being parsed.
-    // 2. Let value be the result of parsing input using the rules for parsing dimension values.
-    auto value = parse_dimension_value(string);
-
-    // 3. If value is an error, return an error.
-    if (!value)
-        return nullptr;
-
-    // 4. If value is zero, return an error.
-    if (value->is_length() && value->as_length().raw_value() == 0)
-        return nullptr;
-    if (value->is_percentage() && value->as_percentage().percentage().value() == 0)
-        return nullptr;
-
-    // 5. If value is a percentage, return value as a percentage.
-    // 6. Return value as a length.
-    return value;
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-legacy-colour-value
@@ -2560,37 +2532,6 @@ Optional<Color> parse_legacy_color_value(Utf16View string)
 
     // 19. Return result.
     return result;
-}
-
-// https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-RefPtr<CSS::StyleValue const> parse_table_child_element_align_value(Utf16View string_view)
-{
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for either the string "center" or the string "middle", are expected to center text within
-    // themselves, as if they had their 'text-align' property set to 'center' in a presentational hint, and to align
-    // descendants to the center.
-    if (string_view.equals_ignoring_ascii_case(u"center"sv) || string_view.equals_ignoring_ascii_case(u"middle"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitCenter);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "left", are expected to left-align text within themselves, as if they had
-    // their 'text-align' property set to 'left' in a presentational hint, and to align descendants to the left.
-    if (string_view.equals_ignoring_ascii_case(u"left"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitLeft);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "right", are expected to right-align text within themselves, as if they
-    // had their 'text-align' property set to 'right' in a presentational hint, and to align descendants to the right.
-    if (string_view.equals_ignoring_ascii_case(u"right"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitRight);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "justify", are expected to full-justify text within themselves, as if they
-    // had their 'text-align' property set to 'justify' in a presentational hint, and to align descendants to the left.
-    if (string_view.equals_ignoring_ascii_case(u"justify"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::Justify);
-
-    return nullptr;
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#start-the-speculative-html-parser
@@ -3142,8 +3083,7 @@ extern "C" void ladybird_html_parser_move_all_children(size_t from, size_t to)
 
 extern "C" size_t ladybird_html_parser_template_content(size_t element)
 {
-    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
-    return reinterpret_cast<size_t>(template_element.content().ptr());
+    return reinterpret_cast<size_t>(template_contents(as<HTMLTemplateElement>(node_from_html_parser_ffi(element))).ptr());
 }
 
 extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t host, RustFfiHtmlShadowRootMode mode, RustFfiHtmlSlotAssignmentMode slot_assignment, bool clonable, bool serializable, bool delegates_focus, bool keep_custom_element_registry_null)
@@ -3177,7 +3117,8 @@ extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t hos
 
 extern "C" void ladybird_html_parser_set_template_content(size_t element, size_t content)
 {
-    as<HTMLTemplateElement>(node_from_html_parser_ffi(element)).set_template_contents(as<DOM::DocumentFragment>(node_from_html_parser_ffi(content)));
+    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
+    DOM::RustFFI::rust_html_set_template_contents(&template_element, &as<DOM::DocumentFragment>(node_from_html_parser_ffi(content)));
 }
 
 extern "C" bool ladybird_html_parser_is_shadow_host(size_t node)

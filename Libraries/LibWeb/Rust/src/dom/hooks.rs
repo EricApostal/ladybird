@@ -19,6 +19,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use super::collection::CollectionCell;
+use super::collection::CollectionFilter;
+use super::collection::CollectionScope;
 use super::element_steps::FfiPresentationalHint;
 use super::mutation_observers::InterestedObserver;
 use super::mutation_observers::MutationRecordFacts;
@@ -347,6 +349,12 @@ pub struct DomHooks {
     pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
     /// See [`ensure_rare_data`].
     pub ensure_rare_data: unsafe extern "C" fn(node: RawNodeRef),
+    /// See [`create_collection`].
+    pub create_collection: unsafe extern "C" fn(
+        root: RawNodeRef,
+        scope: CollectionScope,
+        filter: CollectionFilter,
+    ) -> NonNull<CollectionCell>,
     /// See [`mutation_side_effects`].
     pub mutation_side_effects: unsafe extern "C" fn(
         target: RawNodeRef,
@@ -415,6 +423,61 @@ pub struct DomHooks {
     pub presentational_hints: PresentationalHintHooks,
     /// See [`box_kind`].
     pub box_kind: unsafe extern "C" fn(element: RawNodeRef) -> u8,
+    /// See [`ElementStepHooks`].
+    pub element_steps: ElementStepHooks,
+}
+
+/// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
+/// of their interfaces that Rust has, reach the systems that C++ keeps.
+#[repr(C)]
+pub struct ElementStepHooks {
+    /// See [`document_title_changed`].
+    pub document_title_changed: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`image_map_areas_need_publication`].
+    pub image_map_areas_need_publication: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`refresh_disabled_state_of_descendant_form_controls`].
+    pub refresh_disabled_state_of_descendant_form_controls: unsafe extern "C" fn(field_set: RawNodeRef),
+    /// See [`form_owner_of_field_set`].
+    pub form_owner_of_field_set: unsafe extern "C" fn(field_set: RawNodeRef) -> RawNullableNodeRef,
+    /// See [`create_table_element`].
+    pub create_table_element: unsafe extern "C" fn(document: RawNodeRef, name: TableElementName) -> RawNodeRef,
+    /// See [`obtain_theme_color`].
+    pub obtain_theme_color: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`obtain_supported_color_schemes`].
+    pub obtain_supported_color_schemes: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`set_referrer_policy_from_meta_content`].
+    pub set_referrer_policy_from_meta_content: unsafe extern "C" fn(document: RawNodeRef, content: usize),
+    /// See [`run_shared_declarative_refresh_steps`].
+    pub run_shared_declarative_refresh_steps: unsafe extern "C" fn(meta_element: RawNodeRef, input: usize),
+    /// See [`set_pragma_set_default_language`].
+    pub set_pragma_set_default_language: unsafe extern "C" fn(document: RawNodeRef, candidate: usize),
+    /// See [`enforce_meta_content_security_policy`].
+    pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
+    /// See [`first_base_elements_changed`].
+    pub first_base_elements_changed: unsafe extern "C" fn(
+        document: RawNodeRef,
+        first_base_element_with_href: RawNullableNodeRef,
+        first_base_element_with_target: RawNullableNodeRef,
+        href_of_first_base_element_with_href_changed: bool,
+    ),
+    /// See [`encoding_parse_and_serialize_url`].
+    pub encoding_parse_and_serialize_url:
+        unsafe extern "C" fn(node: RawNodeRef, url: usize, serialized: &mut usize) -> bool,
+    /// See [`navigable_container`].
+    pub navigable_container: unsafe extern "C" fn(node: RawNodeRef) -> RawNullableNodeRef,
+    /// See [`appropriate_template_contents_owner_document`].
+    pub appropriate_template_contents_owner_document: unsafe extern "C" fn(document: RawNodeRef) -> RawNodeRef,
+    /// See [`manual_slot_assignment`].
+    pub manual_slot_assignment: unsafe extern "C" fn(slottable: RawNodeRef) -> RawNullableNodeRef,
+    /// See [`set_manual_slot_assignment`].
+    pub set_manual_slot_assignment: unsafe extern "C" fn(slottable: RawNodeRef, slot: RawNullableNodeRef),
+    /// See [`invalidate_cached_accessibility_data`].
+    pub invalidate_cached_accessibility_data: unsafe extern "C" fn(node: RawNodeRef),
+    /// See [`set_link_color`].
+    pub set_link_color: unsafe extern "C" fn(document: RawNodeRef, kind: LinkColor, has_color: bool, color: u32),
+    /// See [`event_handler_content_attribute_changed`].
+    pub event_handler_content_attribute_changed:
+        unsafe extern "C" fn(element: RawNodeRef, name: NonNull<QualifiedNameImpl>, value: usize, has_value: bool),
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -504,9 +567,12 @@ fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DomHooks {
 /// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_register_hooks(hooks: &'static DomHooks) {
-    super::element_steps::verify_steps_are_not_in_cxx_too();
+    super::element_steps::verify_class_steps();
     // SAFETY: Guaranteed by the caller.
-    unsafe { *HOOKS.0.get() = Some(hooks) };
+    unsafe {
+        super::node_class::add_cxx_class_steps();
+        *HOOKS.0.get() = Some(hooks);
+    }
 }
 
 /// What the DOM's algorithms do as they insert `node` into `parent`, before step 4.2, after step 4.1 has emptied a
@@ -575,6 +641,314 @@ pub(crate) fn schedule_list_item_renumbering_for_list_owner(main_thread: &mut Ma
 pub(crate) fn list_box_options_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live select element.
     unsafe { (hooks(main_thread).list_box_options_changed)(select) }
+}
+
+/// Makes `document` publish the areas of the image maps of its images again before its next layout.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn image_map_areas_need_publication(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.image_map_areas_need_publication)(document) }
+}
+
+/// Tells the page of the title of `document`, which may have changed, where the document is the active document of a
+/// traversable navigable.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn document_title_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.document_title_changed)(document) }
+}
+
+/// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
+/// state, which its disabled attribute and its first legend element child decide.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .refresh_disabled_state_of_descendant_form_controls)(field_set);
+    }
+}
+
+/// The form owner of `field_set`, a fieldset element, which C++ keeps.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn form_owner_of_field_set(main_thread: &mut MainThread<'_>, field_set: NodeRef) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe { (hooks(main_thread).element_steps.form_owner_of_field_set)(field_set) }.into()
+}
+
+/// The result of encoding-parsing-and-serializing `url` relative to the node document of `node`, or none where that
+/// returns failure.
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-and-serializing-a-url
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn encoding_parse_and_serialize_url(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    url: &ak::Utf16String,
+) -> Option<ak::Utf16String> {
+    let mut serialized = 0;
+    // SAFETY: The callback is called on the main thread with a live node and a live string, and passes one reference
+    //         to the string it writes to the caller.
+    unsafe {
+        (hooks(main_thread).element_steps.encoding_parse_and_serialize_url)(node, url.raw_identity(), &mut serialized)
+            .then(|| ak::Utf16String::from_raw_owned(serialized))
+    }
+}
+
+/// The container of the node navigable of the node document of `node`, if it has one.
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#navigable-container
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn navigable_container(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.navigable_container)(node) }.into()
+}
+
+/// The appropriate template contents owner document of `document`, which this makes, and keeps, the first time it is
+/// asked for.
+/// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn appropriate_template_contents_owner_document(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+) -> NodeRef {
+    // SAFETY: The callback is called on the main thread with a live document, and returns a live document.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .appropriate_template_contents_owner_document)(document)
+    }
+}
+
+/// The manual slot assignment of `slottable`, which C++ keeps in the rare data of the node.
+/// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn manual_slot_assignment(main_thread: &mut MainThread<'_>, slottable: NodeRef) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live slottable, and returns a live slot or null.
+    unsafe { (hooks(main_thread).element_steps.manual_slot_assignment)(slottable) }.into()
+}
+
+/// Sets the manual slot assignment of `slottable` to `slot`, or to null.
+/// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
+///
+/// May allocate. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_manual_slot_assignment(main_thread: &mut MainThread<'_>, slottable: NodeRef, slot: Option<NodeRef>) {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).element_steps.set_manual_slot_assignment)(slottable, slot.into()) }
+}
+
+/// Drops what the document of `node` has cached of the accessibility data of `node`, if the page is interested in
+/// accessibility.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn invalidate_cached_accessibility_data(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.invalidate_cached_accessibility_data)(node) }
+}
+
+/// Which of the colors of the links of a document the link, alink or vlink attribute of a body element gives.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkColor {
+    Normal,
+    Active,
+    Visited,
+}
+
+/// Sets the color of the links of `document` that `kind` names to `color`, as red, green, blue and alpha, or to none.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_link_color(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    kind: LinkColor,
+    color: Option<[u8; 4]>,
+) {
+    // NB: C++ reads the color as a Gfx::Color, whose value has the alpha, red, green and blue from its top byte down.
+    let [red, green, blue, alpha] = color.unwrap_or_default();
+    let value = u32::from_be_bytes([alpha, red, green, blue]);
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.set_link_color)(document, kind, color.is_some(), value) }
+}
+
+/// Runs the attribute change steps of the event handler content attribute of `element` named `name`, whose value is
+/// now the string whose raw word is `value`, or none.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn event_handler_content_attribute_changed(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    value: Option<usize>,
+) {
+    // SAFETY: The callback is called on the main thread with a live element, whose name and value the caller holds
+    //         references to.
+    unsafe {
+        (hooks(main_thread).element_steps.event_handler_content_attribute_changed)(
+            element,
+            NonNull::from(name),
+            value.unwrap_or(0),
+            value.is_some(),
+        );
+    }
+}
+
+/// The local names of the elements that the methods of tables, table sections and rows create.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableElementName {
+    Caption,
+    THead,
+    TBody,
+    TFoot,
+    Tr,
+    Td,
+}
+
+/// The result of creating an element given the node document `document`, the local name `name` and the HTML namespace,
+/// which C++ does.
+/// https://dom.spec.whatwg.org/#concept-create-element
+///
+/// Allocates from the heap. Runs no script, as no custom element definition has such a name, and leaves the tree as it
+/// is.
+#[inline]
+pub(crate) fn create_table_element(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    name: TableElementName,
+) -> NodeRef {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.create_table_element)(document, name) }
+}
+
+/// Tells the page of the theme color of `document`, which the meta elements named theme-color give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-theme-color
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_theme_color(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_theme_color)(document) }
+}
+
+/// Has `document` take in the color schemes that the meta elements named color-scheme give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-color-scheme
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_supported_color_schemes(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_supported_color_schemes)(document) }
+}
+
+/// Steps 4 to 6 of updating the referrer policy of `document` from the content attribute of a meta element named
+/// referrer, whose value is `content`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_referrer_policy_from_meta_content(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    content: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.set_referrer_policy_from_meta_content)(document, content.raw_identity());
+    }
+}
+
+/// Runs the shared declarative refresh steps with the node document of `meta_element`, `input`, and `meta_element`.
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn run_shared_declarative_refresh_steps(
+    main_thread: &mut MainThread<'_>,
+    meta_element: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live meta element and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.run_shared_declarative_refresh_steps)(meta_element, input.raw_identity());
+    }
+}
+
+/// Sets the pragma-set default language of `document` to `candidate`, which changes the language of the elements
+/// that take it.
+/// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_pragma_set_default_language(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    candidate: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.set_pragma_set_default_language)(document, candidate.raw_identity()) }
+}
+
+/// Steps 3 to 5 of the Content security policy state of a meta element, whose content attribute's value is `input`,
+/// which enforce the policy it gives on `document`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn enforce_meta_content_security_policy(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.enforce_meta_content_security_policy)(document, input.raw_identity()) }
+}
+
+/// Tells `document` which of its base elements are the first base element with an href attribute and the first base
+/// element with a target attribute, in tree order, either of which may have changed, as may the href attribute of the
+/// first with one where `href_of_first_base_element_with_href_changed` says so. Sets the frozen base URL of the first
+/// with an href attribute where the spec says to.
+/// https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn first_base_elements_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    first_base_element_with_href: Option<NodeRef>,
+    first_base_element_with_target: Option<NodeRef>,
+    href_of_first_base_element_with_href_changed: bool,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and live base elements of it.
+    unsafe {
+        (hooks(main_thread).element_steps.first_base_elements_changed)(
+            document,
+            first_base_element_with_href.into(),
+            first_base_element_with_target.into(),
+            href_of_first_base_element_with_href_changed,
+        );
+    }
 }
 
 /// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
@@ -928,6 +1302,21 @@ pub(crate) fn collection_filter_matches(
 ) -> bool {
     // SAFETY: The callback is called on the main thread with a live collection and node.
     unsafe { (hooks(main_thread).collection_filter_matches)(collection, node) }
+}
+
+/// A new HTMLCollection that C++ allocates, rooted at `root`, with the scope `scope` and the filter `filter`, which
+/// needs no C++ state.
+///
+/// Allocates from the heap. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn create_collection(
+    main_thread: &mut MainThread<'_>,
+    root: NodeRef,
+    scope: CollectionScope,
+    filter: CollectionFilter,
+) -> NonNull<CollectionCell> {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).create_collection)(root, scope, filter) }
 }
 
 /// Has C++ allocate the rare data of `node`, which holds its registered observer list.

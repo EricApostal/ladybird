@@ -241,7 +241,7 @@ private:
     virtual HTMLElement& form_associated_element_to_html_element() override { return *this; }
 
     // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
+    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) override;
     virtual void did_receive_focus() override;
     virtual void did_lose_focus() override;
 
@@ -271,5 +271,9 @@ private:
     // https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
     bool m_popover_showing_or_hiding { false };
 };
+
+// https://html.spec.whatwg.org/multipage/scripting.html#template-contents, which libweb_rust keeps, see
+// Rust/src/html/template.rs.
+WEB_API GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const&);
 
 }

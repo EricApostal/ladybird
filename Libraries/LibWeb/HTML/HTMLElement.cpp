@@ -19,6 +19,7 @@
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/ElementRareData.h>
@@ -40,6 +41,7 @@
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -49,6 +51,10 @@
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLParagraphElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
+#include <LibWeb/HTML/HTMLSummaryElement.h>
+#include <LibWeb/HTML/HTMLTableElement.h>
+#include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/PopoverTargetAttributes.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -168,7 +174,7 @@ HTMLElement::HTMLElement(DOM::VtableProbe probe)
 HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
     : Element(prefix)
 {
-    // NB: libweb_rust reads a slot as the HTMLSlotElementPrefix it starts with, which starts with an HTMLElementPrefix.
+    // NB: libweb_rust reads an HTML element as the HTMLElementPrefix it starts with.
     static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
     static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
     static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
@@ -236,7 +242,12 @@ void HTMLElement::set_dir(Utf16View dir)
 
 bool HTMLElement::is_focusable() const
 {
-    return (Base::is_focusable() || is_editing_host())
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-summary-element
+    // summary elements that are the first summary element child of a details element
+    auto is_summary_for_its_parent_details = [this] {
+        return is<HTMLSummaryElement>(*this) && DOM::RustFFI::rust_html_summary_is_summary_for_its_parent_details(this);
+    };
+    return (Base::is_focusable() || is_editing_host() || is_summary_for_its_parent_details())
         && meets_focusable_area_rendering_requirements();
 }
 
@@ -1654,6 +1665,56 @@ Optional<ARIA::Role> HTMLElement::default_role() const
         // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
         // computedrole as if the ignored role token had not been included.
         return ARIA::Role::none;
+    }
+
+    if (node_class_id() == DOM::NodeClassId::HTMLTableCellElement) {
+        // A cell that isn't in a table (one a script inserted into some other element, e.g.) has none of the roles below.
+        auto const* table_element = first_ancestor_of_type<HTMLTableElement>();
+        if (!table_element)
+            return {};
+
+        if (local_name() == TagNames::th) {
+            // https://w3c.github.io/html-aam/#el-th-columnheader
+            // th (is a column header or column group header): columnheader role
+            // https://w3c.github.io/html-aam/#el-th-rowheader
+            // th (is a row header or row group header): rowheader role
+            // Which of those a th is, the HTML table model derives from its scope attribute: A header cell "is said to be a
+            // column header if any of the following are true: the cell's scope attribute is in the Column state; or the
+            // cell's scope attribute is in the Auto state, and there are no data cells in any of the cells covering slots
+            // with y-coordinates y .. y+height-1", and likewise "a row header if any of the following are true: the cell's
+            // scope attribute is in the Row state; or the cell's scope attribute is in the Auto state, the cell is not a
+            // column header, and there are no data cells in any of the cells covering slots with x-coordinates x ..
+            // x+width-1". The colgroup and rowgroup keywords make it a column group header or a row group header. Blink
+            // (AXNodeObject::DetermineTableCellRole), WebKit (AccessibilityNodeObject::isColumnHeader) and Gecko
+            // (HTMLTableHeaderCellAccessible::NativeRole) all map the four keywords this way before any heuristic.
+            // https://html.spec.whatwg.org/multipage/tables.html#column-header
+            auto scope = get_attribute_value(HTML::AttributeNames::scope);
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("col"sv, "colgroup"sv))
+                return ARIA::Role::columnheader;
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("row"sv, "rowgroup"sv))
+                return ARIA::Role::rowheader;
+            for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+                // AD-HOC: The ancestor checks here aren’t explicitly defined in the spec, but implicitly follow from what
+                // the spec does state, and from the physical placement/layout of elements. Also, the el-th and el-th-in-row
+                // tests at https://wpt.fyi/results/html-aam/table-roles.html require doing these ancestor checks — and
+                // implementing them causes the behavior to match that of other engines.
+                if (ancestor->local_name() == TagNames::thead)
+                    return ARIA::Role::columnheader;
+                if (ancestor->local_name() == TagNames::tbody)
+                    return ARIA::Role::rowheader;
+            }
+        }
+        // https://w3c.github.io/html-aam/#el-td
+        // https://w3c.github.io/html-aam/#el-th/
+        // (ancestor table element has table role)
+        if (table_element->role_or_default() == ARIA::Role::table)
+            return ARIA::Role::cell;
+        // https://w3c.github.io/html-aam/#el-td-gridcell
+        // https://w3c.github.io/html-aam/#el-th-gridcell
+        // (ancestor table element has grid or treegrid role)
+        if (first_is_one_of(table_element->role_or_default(), ARIA::Role::grid, ARIA::Role::gridcell))
+            return ARIA::Role::gridcell;
+        return {};
     }
 
     // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -3316,6 +3377,28 @@ void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
         slider_track.set_inline_style(nullptr);
     else
         set_own_inline_style(slider_track, slider_track_style_without_native_appearance());
+}
+
+GC::Ptr<DOM::EventTarget> HTMLElement::global_event_handlers_to_event_target(Utf16FlyString const& event_name)
+{
+    // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset element,
+    //     the one that document.body returns, are those of the window of its node document.
+    // AD-HOC: This is the window of the node document even where that document is not active, which determining the
+    //         target of an event handler has no target for.
+    if ((is<HTMLBodyElement>(*this) || is<HTMLFrameSetElement>(*this)) && DOM::is_window_reflecting_body_element_event_handler(event_name))
+        return document().window();
+    return *this;
+}
+
+void assign_slottables_if_needed(HTMLSlotElement const& slot)
+{
+    if (auto* shadow_root = as_if<DOM::ShadowRoot>(const_cast<HTMLSlotElement&>(slot).root()))
+        shadow_root->assign_slottables_if_needed();
+}
+
+GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const& template_element)
+{
+    return static_cast<DOM::DocumentFragment&>(*DOM::RustFFI::rust_html_template_contents(&template_element));
 }
 
 }

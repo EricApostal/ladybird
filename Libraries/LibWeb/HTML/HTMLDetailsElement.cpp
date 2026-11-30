@@ -31,14 +31,8 @@ HTMLDetailsElement::~HTMLDetailsElement() = default;
 void HTMLDetailsElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_default_summary);
     visitor.visit(m_summary_slot);
     visitor.visit(m_descendants_slot);
-}
-
-bool HTMLDetailsElement::is_default_summary(HTMLSummaryElement const& summary) const
-{
-    return m_default_summary.ptr() == &summary;
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element:html-element-insertion-steps
@@ -258,7 +252,6 @@ WebIDL::ExceptionOr<void> HTMLDetailsElement::create_shadow_tree_if_needed()
     MUST(style->append_child(style_text));
     MUST(shadow_root->append_child(style));
 
-    m_default_summary = static_cast<HTML::HTMLSummaryElement&>(*default_summary);
     m_summary_slot = static_cast<HTML::HTMLSlotElement&>(*summary_slot);
     m_descendants_slot = static_cast<HTML::HTMLSlotElement&>(*descendants_slot);
 
@@ -270,8 +263,8 @@ void HTMLDetailsElement::update_shadow_tree_slots()
     if (!shadow_root())
         return;
 
-    GC::RootVector<HTMLSlotElement::SlottableHandle> summary_assignment;
-    GC::RootVector<HTMLSlotElement::SlottableHandle> descendants_assignment;
+    GC::RootVector<GC::Ref<DOM::Node>> summary_assignment;
+    GC::RootVector<GC::Ref<DOM::Node>> descendants_assignment;
 
     auto* summary = first_child_of_type<HTMLSummaryElement>();
     if (summary != nullptr)
@@ -284,15 +277,13 @@ void HTMLDetailsElement::update_shadow_tree_slots()
         if (!child.is_slottable())
             return IterationDecision::Continue;
 
-        child.as_slottable().visit([&](auto& node) {
-            descendants_assignment.append(node);
-        });
+        descendants_assignment.append(child);
 
         return IterationDecision::Continue;
     });
 
-    m_summary_slot->assign(move(summary_assignment));
-    m_descendants_slot->assign(move(descendants_assignment));
+    DOM::RustFFI::rust_html_slot_assign(m_summary_slot.ptr(), summary_assignment.span());
+    DOM::RustFFI::rust_html_slot_assign(m_descendants_slot.ptr(), descendants_assignment.span());
 
     update_shadow_tree_style();
 }

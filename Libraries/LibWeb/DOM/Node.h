@@ -627,6 +627,11 @@ protected:
         //     Rust/src/dom/mutation_observers.rs.
         RustFFI::RegisteredObserverList registered_observer_list {};
 
+        // The collections the node keeps, by their filters.
+        // NB: libweb_rust owns and traces the list, at RustFFI::RARE_DATA_CACHED_COLLECTIONS_OFFSET, see
+        //     Rust/src/dom/collection.rs.
+        RustFFI::CachedCollections cached_collections {};
+
         Optional<String> webdriver_node_id;
 
         GC::Member<NodeList> child_nodes;
@@ -638,9 +643,14 @@ protected:
             GC::Weak<HTMLCollection> collection;
             bool for_html_document { false };
         };
-        OwnPtr<HashMap<Utf16FlyString, CollectionByTagName>> collections_by_tag_name;
-        // The size the map grows to before the entries of collected collections are swept from it.
-        size_t collections_by_tag_name_sweep_size { 0 };
+        struct CollectionsByTagName {
+            AK_ALLOC_WITH_KMALLOC;
+
+            HashMap<Utf16FlyString, CollectionByTagName> map;
+            // The size the map grows to before the entries of collected collections are swept from it.
+            size_t sweep_size { 0 };
+        };
+        OwnPtr<CollectionsByTagName> collections_by_tag_name;
     };
 
     explicit Node(VtableProbe);
@@ -816,6 +826,8 @@ struct CellConstructionHook<T> {
             steps |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
         if (!IsOneOf<decltype(&T::children_changed), void (Node::*)(Node::ChildrenChangedMetadata const&), void (DOM::Element::*)(Node::ChildrenChangedMetadata const&)>)
             steps |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
+        if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
+            steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
         return steps;
     }
 

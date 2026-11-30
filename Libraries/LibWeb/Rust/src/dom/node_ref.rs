@@ -38,6 +38,8 @@ use super::attr::AttrCore;
 use super::attr::NAMED_NODE_MAP_CORE_OFFSET;
 use super::attr::NamedNodeMapCore;
 use super::element_core::ElementCore;
+use super::element_objects::HTMLElementObjectWithPayload;
+use super::element_objects::RustPayload;
 use super::event_target::EventTargetRef;
 use super::mutation_observers::RareDataField;
 use super::node::Node;
@@ -60,7 +62,6 @@ use super::prefix::AttrPrefix;
 use super::prefix::DocumentFragmentPrefix;
 use super::prefix::DocumentPrefix;
 use super::prefix::ElementPrefix;
-use super::prefix::HTMLSlotElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::prefix::ShadowRootPrefix;
@@ -144,14 +145,14 @@ impl NodeRef {
     ///
     /// `member` must be a field of a live cell that keeps the node it names alive.
     #[inline(always)]
-    pub(super) unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
+    pub(crate) unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
         // SAFETY: Guaranteed by the caller.
         member.get().map(|pointer| unsafe { Self::decode(pointer) })
     }
 
     /// The compressed pointer that names the node, as links and GC::Member fields hold it.
     #[inline(always)]
-    pub(super) fn pointer(self) -> NodePointer {
+    pub(crate) fn pointer(self) -> NodePointer {
         compress(self.cell())
     }
 
@@ -163,7 +164,7 @@ impl NodeRef {
 
     /// The node as a read handle, for as long as `main_thread` is borrowed, which keeps anything from changing the DOM.
     #[inline(always)]
-    pub(super) fn read<'a>(self, main_thread: &'a MainThread<'_>) -> Node<'a> {
+    pub(crate) fn read<'a>(self, main_thread: &'a MainThread<'_>) -> Node<'a> {
         // SAFETY: The node is alive for as long as the reference is held, and the shared borrow of the main thread
         //         token keeps anything from changing the DOM for 'a.
         unsafe { Node::from_cell(&*self.cell.as_ptr(), main_thread) }
@@ -451,6 +452,18 @@ impl NodeRef {
         None
     }
 
+    /// The payload of an element of a class whose payload Rust defines, read for as long as the reference is borrowed,
+    /// see element_objects.rs.
+    ///
+    /// # Safety
+    ///
+    /// The node must be an element of a class whose payload is `P`.
+    #[inline(always)]
+    pub(crate) unsafe fn payload<P: RustPayload>(&self) -> &P {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { HTMLElementObjectWithPayload::<P>::payload_at(self.pinned_cell().cast()) }
+    }
+
     /// The core of a slot, read for as long as the reference is borrowed, during which nothing may call into C++, or
     /// none for a node that is no slot.
     #[inline(always)]
@@ -458,9 +471,8 @@ impl NodeRef {
         if !is_slot(*self) {
             return None;
         }
-        // SAFETY: Every slot is an HTML::HTMLSlotElement, which starts with an HTMLSlotElementPrefix, as
-        //         HTMLSlotElement.cpp asserts.
-        Some(&unsafe { prefix_of::<HTMLSlotElementPrefix, _>(self.pinned_cell()) }.core)
+        // SAFETY: The payload of a slot is a SlotCore.
+        Some(unsafe { self.payload::<SlotCore>() })
     }
 
     /// The prefix of an element, read for as long as the reference is borrowed, during which nothing may call into C++,
@@ -477,7 +489,7 @@ impl NodeRef {
     /// The core of a DocumentFragment node, read for as long as the reference is borrowed, during which nothing may call
     /// into C++, or none for any other node.
     #[inline(always)]
-    pub(super) fn document_fragment_core(&self) -> Option<&DocumentFragmentCore> {
+    pub(crate) fn document_fragment_core(&self) -> Option<&DocumentFragmentCore> {
         if self.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
             return None;
         }

@@ -70,21 +70,25 @@
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
+#include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLInsertion.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
+#include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLStyleElement.h>
+#include <LibWeb/HTML/HTMLTableCaptionElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -115,6 +119,9 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/XLink/AttributeNames.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 
@@ -225,9 +232,11 @@ CSS::UserSelect used_user_select_for_element(Element const& element, UsedUserSel
 Node::RareData::~RareData()
 {
     RustFFI::rust_dom_registered_observer_list_destroy(&registered_observer_list);
+    RustFFI::rust_dom_cached_collections_destroy(&cached_collections);
 }
 
-// NB: libweb_rust traces the registered observer list, see Rust/src/dom/mutation_observers.rs.
+// NB: libweb_rust traces the registered observer list and the collections the node keeps, see
+//     Rust/src/dom/mutation_observers.rs.
 void Node::RareData::visit_edges(Cell::Visitor& visitor)
 {
     visitor.visit(child_nodes);
@@ -243,6 +252,7 @@ OwnPtr<Node::RareData> Node::create_rare_data() const
 {
     // NB: libweb_rust reads the registered observer list where the rare data keeps it.
     static_assert(offsetof(RareData, registered_observer_list) == RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET);
+    static_assert(offsetof(RareData, cached_collections) == RustFFI::RARE_DATA_CACHED_COLLECTIONS_OFFSET);
     return make<RareData>();
 }
 
@@ -1510,8 +1520,8 @@ void Node::update_inside_blocking_wheel_event_handler_state_for_subtree()
         auto flipped = node.update_inside_blocking_wheel_event_handler_state();
         // Assigned nodes are outside the slot's DOM subtree, but their wheel events pass through it.
         if (auto* slot = as_if<HTML::HTMLSlotElement>(node); slot && flipped) {
-            slot->assign_slottables_if_needed();
-            for (auto const& assigned : slot->assigned_nodes_internal())
+            HTML::assign_slottables_if_needed(*slot);
+            for (auto const& assigned : HTML::assigned_nodes_internal(*slot))
                 assigned->update_inside_blocking_wheel_event_handler_state_for_subtree();
         }
         if (!flipped)
@@ -2579,9 +2589,10 @@ ErrorOr<Utf16String> Node::name_or_description(Layout::BegunRead const& read, Na
         // https://w3c.github.io/html-aam/#table-element-accessible-name-computation
         // 2. If the accessible name is still empty, then: if the table element has a child that is a caption element,
         //    then use the subtree of the first such element.
-        if (is<HTML::HTMLTableElement>(*element))
-            if (auto& table = (const_cast<HTML::HTMLTableElement&>(static_cast<HTML::HTMLTableElement const&>(*element))); table.caption())
-                return table.caption()->text_content().value();
+        if (is<HTML::HTMLTableElement>(*element)) {
+            if (auto const* caption = element->first_child_of_type<HTML::HTMLTableCaptionElement>())
+                return caption->text_content().value();
+        }
 
         // https://w3c.github.io/html-aam/#fieldset-element-accessible-name-computation
         // 2. If the accessible name is still empty, then: if the fieldset element has a child that is a legend element,
@@ -2661,7 +2672,8 @@ ErrorOr<Utf16String> Node::name_or_description(Layout::BegunRead const& read, Na
             if (auto const* slot_element = as_if<HTML::HTMLSlotElement>(element)) {
                 total_accumulated_text.append(element->text_content().value());
                 child_nodes.clear();
-                for (auto const& assigned_node : slot_element->assigned_nodes())
+                HTML::assign_slottables_if_needed(*slot_element);
+                for (auto const& assigned_node : HTML::assigned_nodes_internal(*slot_element))
                     child_nodes.append(*assigned_node);
             }
 
@@ -3312,6 +3324,12 @@ public:
         (void)node->ensure_rare_data();
     }
 
+    static Bindings::GCAllocatedWrappable* create_collection(Node* root, RustFFI::CollectionScope scope, RustFFI::CollectionFilter filter)
+    {
+        auto collection = HTMLCollection::create(as<ParentNode>(*root), static_cast<HTMLCollection::Scope>(to_underlying(scope)), HTMLCollection::BuiltinFilter { .filter = filter });
+        return collection.ptr();
+    }
+
     // https://dom.spec.whatwg.org/#concept-attach-a-shadow-root
     static bool custom_element_definition_disables_shadow(Node* node)
     {
@@ -3466,6 +3484,220 @@ public:
         return to_underlying(as<Element>(*element).box_kind());
     }
 
+    static void document_title_changed(Node* document_node)
+    {
+        auto& document = as<Document>(*document_node);
+        auto navigable = document.navigable();
+        if (navigable && navigable->is_traversable())
+            navigable->page().client().page_did_change_title(document.title());
+    }
+
+    static void image_map_areas_need_publication(Node* document_node)
+    {
+        as<Document>(*document_node).set_image_map_areas_need_publication();
+    }
+
+    static void obtain_theme_color(Node* document_node)
+    {
+        auto& document = as<Document>(*document_node);
+        Layout::ForcedReadScope read { document };
+        document.obtain_theme_color(read);
+    }
+
+    static void obtain_supported_color_schemes(Node* document)
+    {
+        as<Document>(*document).obtain_supported_color_schemes();
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+    static void set_referrer_policy_from_meta_content(Node* document, size_t raw_content)
+    {
+        auto content = Utf16String::from_raw(raw_content);
+
+        // 4. Let value be the value of element's content attribute, converted to ASCII lowercase.
+        auto value = content.utf16_view();
+
+        // 5. If value is one of the values given in the first column of the following table, then set value to the value given in the second column:
+        ReferrerPolicy::ReferrerPolicy policy;
+        if (value.equals_ignoring_ascii_case(u"never"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::NoReferrer;
+        else if (value.equals_ignoring_ascii_case(u"default"sv))
+            policy = ReferrerPolicy::DEFAULT_REFERRER_POLICY;
+        else if (value.equals_ignoring_ascii_case(u"always"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::UnsafeURL;
+        else if (value.equals_ignoring_ascii_case(u"origin-when-crossorigin"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::OriginWhenCrossOrigin;
+        // 6. If value is a referrer policy, then...
+        else if (auto parsed_policy = ReferrerPolicy::from_string(value); parsed_policy.has_value())
+            policy = *parsed_policy;
+        else
+            return;
+
+        // 6. ...set element's node document's policy container's referrer policy to policy.
+        as<Document>(*document).policy_container()->referrer_policy = policy;
+    }
+
+    static void run_shared_declarative_refresh_steps(Node* meta_element, size_t raw_input)
+    {
+        auto input = Utf16String::from_raw(raw_input);
+        auto& element = as<HTML::HTMLMetaElement>(*meta_element);
+        element.document().shared_declarative_refresh_steps(input, &element);
+    }
+
+    static void set_pragma_set_default_language(Node* document_node, size_t raw_candidate)
+    {
+        auto& document = as<Document>(*document_node);
+        // 9. Set the pragma-set default language to candidate.
+        document.set_pragma_set_default_language(Utf16String::from_raw(raw_candidate));
+        CSS::Invalidation::invalidate_style_after_language_change(*document.document_element());
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+    static void enforce_meta_content_security_policy(Node* document_node, size_t raw_input)
+    {
+        auto& document = as<Document>(*document_node);
+        auto input = Utf16String::from_raw(raw_input);
+
+        // 3. Let policy be the result of executing Content Security Policy's parse a serialized Content Security
+        //    Policy algorithm on the meta element's content attribute's value, with a source of "meta", and a
+        //    disposition of "enforce".
+        auto policy = ContentSecurityPolicy::Policy::parse_a_serialized_csp(input, ContentSecurityPolicy::Policy::Source::Meta, ContentSecurityPolicy::Policy::Disposition::Enforce);
+
+        // 4. Remove all occurrences of the report-uri, frame-ancestors, and sandbox directives from policy.
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::ReportUri);
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::FrameAncestors);
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::Sandbox);
+
+        // FIXME: File spec issue stating the policy's self origin isn't set here.
+        policy->set_self_origin(document.origin());
+
+        // 5. Enforce the policy policy.
+        // NB: This goes in the document's own policy container, which for a document with a browsing context is
+        //     its settings object's too. A document without one, e.g. from DOMParser, shares its relevant settings
+        //     object with the document that created it, which a policy in its markup must never reach.
+        document.policy_container()->csp_list.enforce_policy(policy);
+
+        // NB: A process hosting a child navigable reads its container's node document's CSP list from the
+        //     container's state: Its frame-src governs where the child navigable can be navigated to, and a
+        //     document created in the child navigable inherits its insecure requests policy.
+        document.report_container_state_of_child_navigables();
+    }
+
+    static void first_base_elements_changed(Node* document, Node* first_base_element_with_href, Node* first_base_element_with_target, bool href_of_first_base_element_with_href_changed)
+    {
+        auto base_element = [](Node* node) -> HTML::HTMLBaseElement* { return node ? &as<HTML::HTMLBaseElement>(*node) : nullptr; };
+        as<Document>(*document).first_base_elements_changed(base_element(first_base_element_with_href), base_element(first_base_element_with_target), href_of_first_base_element_with_href_changed);
+    }
+
+    static void refresh_disabled_state_of_descendant_form_controls(Node* field_set)
+    {
+        as<HTML::HTMLFieldSetElement>(*field_set).refresh_disabled_state_of_descendant_form_controls();
+    }
+
+    static Node* create_table_element(Node* document, RustFFI::TableElementName name)
+    {
+        auto local_name = [&] {
+            switch (name) {
+            case RustFFI::TableElementName::Caption:
+                return HTML::TagNames::caption;
+            case RustFFI::TableElementName::THead:
+                return HTML::TagNames::thead;
+            case RustFFI::TableElementName::TBody:
+                return HTML::TagNames::tbody;
+            case RustFFI::TableElementName::TFoot:
+                return HTML::TagNames::tfoot;
+            case RustFFI::TableElementName::Tr:
+                return HTML::TagNames::tr;
+            case RustFFI::TableElementName::Td:
+                return HTML::TagNames::td;
+            }
+            VERIFY_NOT_REACHED();
+        }();
+        // NB: No custom element definition has the name of a table element, so creating one runs no script, and throws
+        //     nothing.
+        return MUST(DOM::create_element(as<Document>(*document), local_name, Namespace::HTML)).ptr();
+    }
+
+    static bool encoding_parse_and_serialize_url(Node* node, size_t raw_url, size_t* serialized)
+    {
+        auto url_string = Utf16String::from_raw(raw_url);
+        auto url = node->document().encoding_parse_and_serialize_url(url_string);
+        if (!url.has_value())
+            return false;
+        *serialized = static_cast<size_t>(move(*url).into_raw());
+        return true;
+    }
+
+    static void set_link_color(Node* document, RustFFI::LinkColor kind, bool has_color, u32 color)
+    {
+        auto& node_document = as<Document>(*document);
+        Optional<Color> value;
+        if (has_color)
+            value = Color::from_bgra(color);
+        switch (kind) {
+        case RustFFI::LinkColor::Normal:
+            node_document.set_normal_link_color(value);
+            return;
+        case RustFFI::LinkColor::Active:
+            node_document.set_active_link_color(value);
+            return;
+        case RustFFI::LinkColor::Visited:
+            node_document.set_visited_link_color(value);
+            return;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    static void event_handler_content_attribute_changed(Node* element, QualifiedName::Impl* name_parts, size_t raw_value, bool has_value)
+    {
+        QualifiedName name { *name_parts };
+        Optional<Utf16String> value;
+        if (has_value)
+            value = Utf16String::from_raw(raw_value);
+        element->element_event_handler_attribute_changed(name.local_name(), value);
+    }
+
+    static Node* navigable_container(Node* node)
+    {
+        auto navigable = node->document().navigable();
+        if (!navigable)
+            return nullptr;
+        return navigable->container().ptr();
+    }
+
+    static Node* appropriate_template_contents_owner_document(Node* document)
+    {
+        return as<Document>(*document).appropriate_template_contents_owner_document().ptr();
+    }
+
+    static SlottableMixin& slottable_mixin_of(Node& node)
+    {
+        if (auto* element = as_if<Element>(node))
+            return *element;
+        return as<Text>(node);
+    }
+
+    static Node* manual_slot_assignment(Node* slottable)
+    {
+        return slottable_mixin_of(*slottable).manual_slot_assignment().ptr();
+    }
+
+    static void set_manual_slot_assignment(Node* slottable, Node* slot)
+    {
+        slottable_mixin_of(*slottable).set_manual_slot_assignment(slot ? &as<HTML::HTMLSlotElement>(*slot) : nullptr);
+    }
+
+    static void invalidate_cached_accessibility_data(Node* node)
+    {
+        if (node->document().page().accessibility_interested())
+            node->document().invalidate_cached_accessibility_data(*node);
+    }
+
+    static Node* form_owner_of_field_set(Node* field_set)
+    {
+        return as<HTML::HTMLFieldSetElement>(*field_set).form();
+    }
+
     static void append_presentational_hints(void* list, ReadonlySpan<RustFFI::FfiPresentationalHint> hints)
     {
         auto& list_hints = *static_cast<Vector<CSS::PresentationalHint>*>(list);
@@ -3519,6 +3751,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .call_node_filter = RustDOMHooks::call_node_filter,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
+    .create_collection = RustDOMHooks::create_collection,
     .mutation_side_effects = RustDOMHooks::mutation_side_effects,
     .enqueue_mutation_records = RustDOMHooks::enqueue_mutation_records,
     .transient_registered_observer_added = RustDOMHooks::transient_registered_observer_added,
@@ -3537,6 +3770,28 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .append_presentational_hints = RustDOMHooks::append_presentational_hints,
     },
     .box_kind = RustDOMHooks::box_kind,
+    .element_steps = {
+        .document_title_changed = RustDOMHooks::document_title_changed,
+        .image_map_areas_need_publication = RustDOMHooks::image_map_areas_need_publication,
+        .refresh_disabled_state_of_descendant_form_controls = RustDOMHooks::refresh_disabled_state_of_descendant_form_controls,
+        .form_owner_of_field_set = RustDOMHooks::form_owner_of_field_set,
+        .create_table_element = RustDOMHooks::create_table_element,
+        .obtain_theme_color = RustDOMHooks::obtain_theme_color,
+        .obtain_supported_color_schemes = RustDOMHooks::obtain_supported_color_schemes,
+        .set_referrer_policy_from_meta_content = RustDOMHooks::set_referrer_policy_from_meta_content,
+        .run_shared_declarative_refresh_steps = RustDOMHooks::run_shared_declarative_refresh_steps,
+        .set_pragma_set_default_language = RustDOMHooks::set_pragma_set_default_language,
+        .enforce_meta_content_security_policy = RustDOMHooks::enforce_meta_content_security_policy,
+        .first_base_elements_changed = RustDOMHooks::first_base_elements_changed,
+        .encoding_parse_and_serialize_url = RustDOMHooks::encoding_parse_and_serialize_url,
+        .navigable_container = RustDOMHooks::navigable_container,
+        .appropriate_template_contents_owner_document = RustDOMHooks::appropriate_template_contents_owner_document,
+        .manual_slot_assignment = RustDOMHooks::manual_slot_assignment,
+        .set_manual_slot_assignment = RustDOMHooks::set_manual_slot_assignment,
+        .invalidate_cached_accessibility_data = RustDOMHooks::invalidate_cached_accessibility_data,
+        .set_link_color = RustDOMHooks::set_link_color,
+        .event_handler_content_attribute_changed = RustDOMHooks::event_handler_content_attribute_changed,
+    },
 };
 
 static struct RustDOMHooksRegistration {
