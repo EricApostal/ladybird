@@ -1897,6 +1897,14 @@ public:
     bool content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf16FlyString const* id, ReadonlySpan<Utf16FlyString> class_names);
 
     void exit_pointer_lock();
+    GC::Ptr<Element> retargeted_pointer_lock_element() const;
+    // Whether this document gave the pointer up itself, which lets it take it back without a gesture.
+    bool may_lock_pointer_without_activation() const { return m_may_lock_pointer_without_activation; }
+    void set_may_lock_pointer_without_activation(bool value) { m_may_lock_pointer_without_activation = value; }
+    [[nodiscard]] WebIDL::CallbackType* onpointerlockchange();
+    void set_onpointerlockchange(WebIDL::CallbackType*);
+    [[nodiscard]] WebIDL::CallbackType* onpointerlockerror();
+    void set_onpointerlockerror(WebIDL::CallbackType*);
 
     RefPtr<SelectorQuery const> selector_query_for(Utf16String const&) const;
     QuerySelectorResultCache& query_selector_result_cache();
@@ -2368,6 +2376,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/origin.html#active-sandboxing-flag-set
     HTML::SandboxingFlagSet m_active_sandboxing_flag_set;
+    bool m_may_lock_pointer_without_activation { false };
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-permissions-policy
     PermissionsPolicy::PermissionsPolicy m_permissions_policy { PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };

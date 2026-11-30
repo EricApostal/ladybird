@@ -594,6 +594,17 @@ public:
     void set_marked_text_from_input_method(Utf16String const& text);
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0);
     void unmark_text_from_input_method();
+    // Moves the selection as a keyboard does, to offsets from the cursor in the text around it.
+    void set_selection_from_input_method(i32 anchor_offset, i32 focus_offset);
+    // Fills fields of the focused document, by the ids focused_field() gave them.
+    void autofill_fields(Vector<u64> element_ids, Vector<Utf16String> values);
+
+    // Takes the pointer back from the page that holds its lock, as when the user leaves it.
+    void exit_pointer_lock();
+    void did_change_pointer_lock(Badge<WebContentPage>, WebContentPage&, bool locked);
+    // A page locked the pointer, which the embedder is to hide and keep still while reporting how the mouse moves, or
+    // gave it back.
+    Function<void(bool locked)> on_pointer_lock_change;
     InputMethodState const& input_method_state() const { return m_input_method_state; }
     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
     // AD-HOC: What the focused field takes, as JSON, or empty where nothing that takes text has the focus. It is up to
@@ -1319,6 +1330,8 @@ protected:
 
     // Most recent input-method state pushed by WebContent. Used for platform IME callbacks without a sync IPC.
     InputMethodState m_input_method_state;
+    // The page holding the pointer lock, which another process than the view's own may host.
+    RefPtr<WebContentPage> m_pointer_lock_page;
     String m_focused_field;
 
     Web::ViewportIsFullscreen m_is_fullscreen { Web::ViewportIsFullscreen::No };

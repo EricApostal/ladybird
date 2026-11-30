@@ -281,6 +281,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
     // AD-HOC: What the focused field takes, as JSON, for an on-screen keyboard to suit itself to.
     did_update_focused_field(Web::PageId page_id, String description) =|
+    did_change_pointer_lock(Web::PageId page_id, bool locked) =|
     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|
 

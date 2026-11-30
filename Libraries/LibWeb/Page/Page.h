@@ -204,6 +204,10 @@ public:
 
     PictureInPicture::PictureInPictureController& picture_in_picture_controller() const { return *m_picture_in_picture_controller; }
 
+    // https://w3c.github.io/pointerlock/ The element every mouse event goes to, if one holds the lock.
+    GC::Ptr<DOM::Element> pointer_lock_element() const { return m_pointer_lock_element; }
+    void set_pointer_lock_element(GC::Ptr<DOM::Element> element) { m_pointer_lock_element = element; }
+
     GC::Ptr<HTML::Navigable> focused_navigable() const;
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
     void set_focused_navigable(HTML::Navigable&);
@@ -662,6 +666,7 @@ private:
 
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
     GC::Ref<PictureInPicture::PictureInPictureController> m_picture_in_picture_controller;
+    GC::Ptr<DOM::Element> m_pointer_lock_element;
 
     struct ScreenshotTask {
         Optional<UniqueNodeID> node_id;
@@ -939,6 +944,8 @@ public:
     // Fired when a document's focused area changes, so the UI process can re-push the input method state (and with it
     // the caret rect) for a field that was focused without the user touching it, e.g. autofocus.
     virtual void page_did_change_focused_editable_element() { }
+    // The embedder is to hide the system's pointer and report how the mouse moves, or to give the pointer back.
+    virtual void page_did_change_pointer_lock(bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_certificate_warning(URL::URL const&, HTML::CrossProcessId) { }
     virtual void page_did_request_resize_window(Gfx::IntSize, u64) { }

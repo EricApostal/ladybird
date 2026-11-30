@@ -106,6 +106,9 @@ public:
     void set_user_validity(bool);
 
     void commit_pending_changes();
+    // AD-HOC: Replaces the value as the user typing it would, with the events that go with that, for the browser filling
+    //         a form in.
+    void fill_from_user_agent(Utf16View);
     void clear_search_value(Badge<HTMLButtonElement>);
     bool has_uncommitted_changes() { return m_has_uncommitted_changes; }
 

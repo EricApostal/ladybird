@@ -291,6 +291,8 @@ public:
     void redo();
     void set_marked_text_from_input_method(Utf16View text);
     void commit_text_from_input_method(Utf16View text, i32 replacement_start = 0, i32 replacement_length = 0);
+    // AD-HOC: Moves the selection as an on-screen keyboard does, to offsets from the caret within its text node.
+    void set_selection_from_input_method(i32 anchor_offset, i32 focus_offset);
     void unmark_text_from_input_method();
 
     Web::EventHandler& event_handler() { return m_event_handler; }

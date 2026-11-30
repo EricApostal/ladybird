@@ -6667,6 +6667,27 @@ void LocalNavigable::commit_text_from_input_method(Utf16View text, i32 replaceme
     end_input_method_composition(text);
 }
 
+void LocalNavigable::set_selection_from_input_method(i32 anchor_offset, i32 focus_offset)
+{
+    auto document = active_document();
+    if (!document || !document->is_fully_active())
+        return;
+    auto* target = document->active_input_events_target();
+    auto caret = document->cursor_position();
+    if (!target || !caret)
+        return;
+
+    auto node = GC::Ref<DOM::Node> { *caret->node() };
+    auto caret_offset = static_cast<i64>(caret->offset());
+    auto offset_in_node = [&](i32 offset_from_caret) {
+        return static_cast<size_t>(clamp<i64>(caret_offset + offset_from_caret, 0, node->length()));
+    };
+    auto anchor = offset_in_node(anchor_offset);
+    auto focus = offset_in_node(focus_offset);
+    target->set_selection_anchor(*node, anchor);
+    target->set_selection_focus(*node, focus);
+}
+
 void LocalNavigable::unmark_text_from_input_method()
 {
     // The input method has finished the composition — leaving the current marked text in place. End the composition

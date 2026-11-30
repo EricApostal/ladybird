@@ -27,6 +27,7 @@
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
@@ -92,6 +93,11 @@ void ShadowRoot::set_style_node_id(CSS::StyleNodeID style_node_id)
     // the node that held it before left behind.
     if (auto* arena = document().layout_node_arena_if_created(); arena && style_node_id != 0)
         Layout::RustFFI::render_state_clear_layout_tree_update_marks(arena->host(), style_node_id.value());
+}
+
+GC::Ptr<Element> ShadowRoot::retargeted_pointer_lock_element() const
+{
+    return PointerLock::retargeted_element(const_cast<ShadowRoot&>(*this));
 }
 
 // https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement

@@ -79,6 +79,7 @@
 #include <LibWeb/Painting/ChromeWidget.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/ScrollSnap.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/InputEvent.h>
@@ -2009,6 +2010,12 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     // Super held, doesn't count.
     if (!(modifiers & (UIEvents::KeyModifier::Mod_Alt | UIEvents::KeyModifier::Mod_Ctrl | UIEvents::KeyModifier::Mod_Super)))
         m_navigable->active_document()->note_keyboard_interaction();
+
+    // Escape takes the pointer back from the page, which does not hear of the key.
+    if (key == UIEvents::KeyCode::Key_Escape && m_navigable->page().pointer_lock_element()) {
+        PointerLock::exit_by_user(m_navigable->page());
+        return EventResult::Handled;
+    }
 
     if (should_ignore_device_input_event() && m_mousedown_target_is_drag_candidate && key == UIEvents::KeyCode::Key_Escape)
         return cancel_drag_and_drop_event(m_last_known_mouse_visual_viewport_position.value_or({}), m_last_known_mouse_screen_position, UIEvents::MouseButton::Primary, m_last_known_mouse_buttons, modifiers);
@@ -5333,6 +5340,21 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
     //        held in another WebContent process, to its owning EventHandler.
     if (auto* container = as_if<HTML::NavigableContainer>(pointer.nested_target.ptr().ptr())) {
         auto* child = as_if<HTML::LocalNavigable>(container->content_navigable().ptr());
+        // AD-HOC: A touch that began over a frame another process hosts goes on to that frame, as one over a frame of
+        //         this process does. Without this its moves and its release stop below, and no tap in such a frame ends.
+        if (!child && is_touch && container->content_navigable()) {
+            if (auto* container_layout = container->layout_node(read)) {
+                auto result = dispatch_event_to_nested_navigable(*this, *container_layout, container, visual_viewport_position, remote_target, [](EventHandler&, CSSPixelPoint) {
+                    return EventResult::Dropped;
+                });
+                if (result.has_value()) {
+                    pointer.active = false;
+                    if (cancelled || (input.type == Web::MouseEvent::Type::MouseUp && pointer.buttons == 0))
+                        m_additional_pointers.remove(properties->pointer_id);
+                    return *result;
+                }
+            }
+        }
         if (child && (is_touch || child->event_handler().has_pointer_capture_in_subtree(properties->pointer_id))) {
             if (auto* container_layout = container->layout_node(read)) {
                 auto result = dispatch_event_to_nested_navigable(*this, *container_layout, container, visual_viewport_position, remote_target, [&](EventHandler& handler, CSSPixelPoint position) {
@@ -5929,11 +5951,22 @@ static void set_node_and_ancestors_being_activated(GC::Ptr<DOM::Node> node, bool
     }
 }
 
+void EventHandler::set_pointer_lock_target(GC::Ptr<DOM::Element> element)
+{
+    // Both at once, so that no gotpointercapture or lostpointercapture is fired: this is not the page's capture.
+    m_mouse_pointer.capture_target = GC::Ptr<DOM::Node> { element };
+    m_mouse_pointer.pending_capture_target = element;
+}
+
 // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
 EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const& read, PointerEventType type, GC::Ptr<DOM::Node> hit_test_target, RefPtr<Painting::ChromeWidget> chrome_widget, MouseEventCoordinates coordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count)
 {
     auto& document = *m_navigable->active_document();
     auto& relevant_global_object = HTML::relevant_global_object(document);
+
+    // AD-HOC: A release ends a capture, but not a lock on the pointer, so a held lock directs each event anew.
+    if (auto locked = m_navigable->page().pointer_lock_element(); locked && &locked->document() == &document)
+        set_pointer_lock_target(locked);
 
     // https://w3c.github.io/pointerevents/#firing-events-using-the-pointerevent-interface
     // 1. If the event is not a gotpointercapture, lostpointercapture, click, auxclick or contextmenu event, run the

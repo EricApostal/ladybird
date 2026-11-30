@@ -248,6 +248,7 @@
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Painting/SvgPaintResources.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/ResizeObserver/ResizeObserver.h>
 #include <LibWeb/ResizeObserver/ResizeObserverEntry.h>
@@ -6371,6 +6372,7 @@ void Document::run_unloading_cleanup_steps()
 
     FileAPI::run_unloading_cleanup_steps(*this);
     fully_exit_fullscreen();
+    PointerLock::document_was_unloaded(*this);
     PictureInPicture::run_unloading_cleanup_steps(*this);
     WebLocks::run_unloading_cleanup_steps(*this);
 
@@ -6393,6 +6395,7 @@ void Document::destroy()
 {
     page().active_media_session_tracker().document_became_inactive(*this);
     page().cancel_web_authentication_requests_of_document(id());
+    PointerLock::document_was_unloaded(*this);
 
     // AD-HOC: Let the embedder release what it holds for this document, such as content script worlds.
     if (auto* hooks = HTML::ExtensionHooks::the())
@@ -12353,7 +12356,32 @@ void Document::remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, Nonn
 
 void Document::exit_pointer_lock()
 {
-    dbgln("FIXME: exit_pointer_lock()");
+    PointerLock::exit_by_script(*this);
+}
+
+GC::Ptr<Element> Document::retargeted_pointer_lock_element() const
+{
+    return PointerLock::retargeted_element(const_cast<Document&>(*this));
+}
+
+WebIDL::CallbackType* Document::onpointerlockchange()
+{
+    return event_handler_attribute(HTML::EventNames::pointerlockchange);
+}
+
+void Document::set_onpointerlockchange(WebIDL::CallbackType* value)
+{
+    set_event_handler_attribute(HTML::EventNames::pointerlockchange, value);
+}
+
+WebIDL::CallbackType* Document::onpointerlockerror()
+{
+    return event_handler_attribute(HTML::EventNames::pointerlockerror);
+}
+
+void Document::set_onpointerlockerror(WebIDL::CallbackType* value)
+{
+    set_event_handler_attribute(HTML::EventNames::pointerlockerror, value);
 }
 
 static bool contains_named_namespace(CSS::SelectorList const& selectors)

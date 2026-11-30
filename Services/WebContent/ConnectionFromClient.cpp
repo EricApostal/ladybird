@@ -102,6 +102,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -3385,6 +3386,21 @@ void ConnectionFromClient::commit_text_from_input_method(Web::PageId page_id, Ut
     update_input_method_state(page_id);
 }
 
+void ConnectionFromClient::set_selection_from_input_method(Web::PageId page_id, i32 anchor_offset, i32 focus_offset)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto navigable = page->page().hosted_focused_navigable())
+            navigable->set_selection_from_input_method(anchor_offset, focus_offset);
+    }
+    update_input_method_state(page_id);
+}
+
+void ConnectionFromClient::exit_pointer_lock(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        Web::PointerLock::exit_by_user(page->page());
+}
+
 void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
@@ -3408,9 +3424,59 @@ static bool takes_typed_text(Web::DOM::Node const& node)
     return text_area && text_area->is_mutable();
 }
 
+// AD-HOC: One field of the form that has the focus, as a password manager is told of it.
+static JsonObject describe_form_field(Web::HTML::HTMLInputElement& input, Web::Page& page)
+{
+    JsonObject field;
+    field.set("id"sv, input.unique_id().value());
+    field.set("type"sv, input.type().to_utf16_string().to_utf8());
+    auto add_attribute = [&](StringView key, Utf16FlyString const& name) {
+        auto value = input.get_attribute_value(name);
+        if (!value.is_empty())
+            field.set(key, value.to_utf8());
+    };
+    add_attribute("name"sv, Web::HTML::AttributeNames::name);
+    add_attribute("htmlId"sv, Web::HTML::AttributeNames::id);
+    add_attribute("autocomplete"sv, Web::HTML::AttributeNames::autocomplete);
+    add_attribute("placeholder"sv, Web::HTML::AttributeNames::placeholder);
+    add_attribute("label"sv, "aria-label"_utf16_fly_string);
+    field.set("value"sv, input.value().to_utf8());
+
+    auto rect = page.enclosing_device_rect(input.get_bounding_client_rect());
+    JsonArray bounds;
+    bounds.must_append(rect.x().value());
+    bounds.must_append(rect.y().value());
+    bounds.must_append(rect.width().value());
+    bounds.must_append(rect.height().value());
+    field.set("rect"sv, move(bounds));
+    return field;
+}
+
+// AD-HOC: The fields that are filled in together with the focused one: those of its form, or, for one that is in no
+//         form, the others that are in none. Only ones that can be seen and typed into.
+static JsonArray describe_form(Web::HTML::HTMLInputElement& focused, Web::Page& page)
+{
+    static constexpr size_t maximum_form_fields = 40;
+
+    JsonArray fields;
+    auto form = GC::Ptr<Web::HTML::HTMLFormElement> { focused.form() };
+    focused.document().for_each_in_subtree_of_type<Web::HTML::HTMLInputElement>([&](Web::HTML::HTMLInputElement& input) {
+        if (input.form() != form.ptr() || !takes_typed_text(input))
+            return Web::TraversalDecision::Continue;
+        if (&input != &focused) {
+            auto rect = input.get_bounding_client_rect();
+            if (rect.width() <= 0 || rect.height() <= 0)
+                return Web::TraversalDecision::Continue;
+        }
+        fields.must_append(describe_form_field(input, page));
+        return fields.size() < maximum_form_fields ? Web::TraversalDecision::Continue : Web::TraversalDecision::Break;
+    });
+    return fields;
+}
+
 // AD-HOC: What the focused field takes and what the page says of it, which an on-screen keyboard suits itself to. JSON,
 //         or an empty string where nothing that takes text has the focus.
-static String describe_focused_field(Web::DOM::Document& document)
+static String describe_focused_field(Web::DOM::Document& document, Web::Page& page)
 {
     auto focused_area = document.focused_area();
     auto* element = as_if<Web::DOM::Element>(focused_area.ptr());
@@ -3422,6 +3488,12 @@ static String describe_focused_field(Web::DOM::Document& document)
         field.set("tag"sv, "input"sv);
         field.set("type"sv, input->type().to_utf16_string().to_utf8());
         field.set("editable"sv, input->is_mutable());
+        if (takes_typed_text(*input)) {
+            // Whose logins a password manager is to offer: the origin of the document the field is in, which for a
+            // field in a frame is the frame's.
+            field.set("origin"sv, document.origin().serialize());
+            field.set("form"sv, describe_form(*input, page));
+        }
         if (auto* form = input->form()) {
             field.set("inForm"sv, true);
             for (auto* node = element->next_in_pre_order(); node && form->is_inclusive_ancestor_of(*node); node = node->next_in_pre_order()) {
@@ -3453,6 +3525,30 @@ static String describe_focused_field(Web::DOM::Document& document)
     add_attribute("autocorrect"sv, Web::HTML::AttributeNames::autocorrect);
     add_attribute("autocapitalize"sv, Web::HTML::AttributeNames::autocapitalize);
     return field.serialized();
+}
+
+// AD-HOC: Fills the fields a password manager chose values for, as its user typing them would, so that the page hears
+//         of each value. Only fields of the document that has the focus are filled: the values are for its origin.
+void ConnectionFromClient::autofill_fields(Web::PageId page_id, Vector<u64> element_ids, Vector<Utf16String> values)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || element_ids.size() != values.size())
+        return;
+    auto navigable = page->page().hosted_focused_navigable();
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document)
+        return;
+
+    for (size_t i = 0; i < element_ids.size(); ++i) {
+        // The page runs script as each field changes, which may remove or move the ones still to be filled.
+        auto* node = Web::DOM::Node::from_unique_id(element_ids[i]);
+        auto* input = node ? as_if<Web::HTML::HTMLInputElement>(*node) : nullptr;
+        if (!input || &input->document() != document.ptr() || !input->is_connected() || !takes_typed_text(*input))
+            continue;
+        GC::Root input_root { *input };
+        input->fill_from_user_agent(values[i]);
+    }
+    update_input_method_state(page_id);
 }
 
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
@@ -3529,7 +3625,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     // Sent first, so that whoever hears of the new state knows which field it is of.
     String focused_field;
     if (auto document = navigable ? navigable->active_document() : nullptr)
-        focused_field = describe_focused_field(*document);
+        focused_field = describe_focused_field(*document, page->page());
     async_did_update_focused_field(page_id, move(focused_field));
     async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
 }

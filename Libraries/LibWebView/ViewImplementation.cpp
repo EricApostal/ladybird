@@ -3505,6 +3505,34 @@ void ViewImplementation::commit_text_from_input_method(Utf16String const& text, 
     host.async_commit_text_from_input_method(text, replacement_start, replacement_length);
 }
 
+void ViewImplementation::set_selection_from_input_method(i32 anchor_offset, i32 focus_offset)
+{
+    focused_navigable_host().async_set_selection_from_input_method(anchor_offset, focus_offset);
+}
+
+void ViewImplementation::autofill_fields(Vector<u64> element_ids, Vector<Utf16String> values)
+{
+    focused_navigable_host().async_autofill_fields(move(element_ids), move(values));
+}
+
+void ViewImplementation::did_change_pointer_lock(Badge<WebContentPage>, WebContentPage& page, bool locked)
+{
+    if (locked)
+        m_pointer_lock_page = page;
+    else if (m_pointer_lock_page == &page)
+        m_pointer_lock_page = nullptr;
+    else
+        return;
+    if (on_pointer_lock_change)
+        on_pointer_lock_change(locked);
+}
+
+void ViewImplementation::exit_pointer_lock()
+{
+    if (m_pointer_lock_page)
+        m_pointer_lock_page->async_exit_pointer_lock();
+}
+
 void ViewImplementation::allow_text_replacement_request_for(u32 typed_code_point)
 {
     static constexpr Array<u32, 10> word_enders { ' ', '\t', '\n', 0xA0, '.', ',', ';', ':', '!', '?' };

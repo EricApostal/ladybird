@@ -1057,6 +1057,11 @@ void PageClient::page_did_update_editing_history_state(bool can_undo, bool can_r
     client().async_did_update_editing_history_state(m_id, can_undo, can_redo);
 }
 
+void PageClient::page_did_change_pointer_lock(bool locked)
+{
+    client().async_did_change_pointer_lock(m_id, locked);
+}
+
 void PageClient::page_did_change_focused_editable_element()
 {
     client().update_input_method_state(m_id);

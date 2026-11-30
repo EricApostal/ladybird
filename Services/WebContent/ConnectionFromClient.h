@@ -359,6 +359,9 @@ private:
     virtual void paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) override;
     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
     virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
+    virtual void set_selection_from_input_method(Web::PageId, i32 anchor_offset, i32 focus_offset) override;
+    virtual void autofill_fields(Web::PageId, Vector<u64> element_ids, Vector<Utf16String> values) override;
+    virtual void exit_pointer_lock(Web::PageId) override;
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
 
     virtual void system_time_zone_changed() override;

@@ -19,6 +19,7 @@
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibJS/HostClassBuilder.h>
+#include <AK/Tuple.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -40,6 +41,7 @@
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/AudioTrackList.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -168,6 +170,7 @@ void Page::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_navigables_being_destroyed);
     visitor.visit(m_history_executor);
     visitor.visit(m_picture_in_picture_controller);
+    visitor.visit(m_pointer_lock_element);
     visitor.visit(m_client);
     m_active_media_session_tracker->visit_edges(visitor);
     visitor.visit(m_window_rect_observer);
@@ -2320,24 +2323,63 @@ GC::Ptr<HTML::HTMLVideoElement> Page::video_in_picture_in_picture()
     return found;
 }
 
-// AD-HOC: The video the embedder's button floats: one that is playing before one that is not, and then the one with
-//         the most picture.
+// AD-HOC: Whether a video is one the embedder's button offers to float, and how large it is shown if so. Pages are full
+//         of video that nobody watches as video: animated stickers and "GIFs", previews that play on hover, backgrounds.
+//         This is the rule Firefox documents for showing its toggle over a video: it has sound, it is longer than 45
+//         seconds, and it is not tiny. Its context menu, like ours, floats any video the page allows.
+//         https://support.mozilla.org/en-US/kb/about-picture-picture-firefox
+static Optional<CSSPixelRect> shown_rect_of_video_to_offer(HTML::HTMLVideoElement& video)
+{
+    static constexpr double shortest_duration_in_seconds = 45;
+    static constexpr int smallest_width = 160;
+    static constexpr int smallest_height = 90;
+
+    if (!video.document().is_fully_active() || !video.can_enter_picture_in_picture())
+        return {};
+    // Asking to float a video its document may not float is refused, which would leave the button doing nothing.
+    if (!video.document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::PictureInPicture))
+        return {};
+    if (video.audio_tracks()->length() == 0)
+        return {};
+    // A live stream's duration is infinite, and one that is not yet known is not a number.
+    if (!(video.duration() > shortest_duration_in_seconds))
+        return {};
+    auto rect = video.get_bounding_client_rect();
+    if (rect.width() < smallest_width || rect.height() < smallest_height)
+        return {};
+    return rect;
+}
+
+// AD-HOC: The video the embedder's button floats: one that is playing before one that is not, then one that is in view
+//         before one that is scrolled away, and then the one shown largest.
 GC::Ptr<HTML::HTMLVideoElement> Page::best_video_for_picture_in_picture()
 {
     GC::Ptr<HTML::HTMLVideoElement> best;
-    bool best_is_playing = false;
-    u64 best_area = 0;
+    Optional<Tuple<bool, bool, double>> best_rank;
     for_each_media_element([&](HTML::HTMLMediaElement& media_element) {
         auto* video = as_if<HTML::HTMLVideoElement>(media_element);
-        if (!video || !video->document().is_fully_active() || !video->can_enter_picture_in_picture())
+        if (!video)
             return;
-        auto is_playing = !video->paused();
-        auto area = static_cast<u64>(video->video_width()) * video->video_height();
-        if (best && (best_is_playing > is_playing || (best_is_playing == is_playing && best_area >= area)))
+        auto rect = shown_rect_of_video_to_offer(*video);
+        if (!rect.has_value())
             return;
+        auto viewport = video->document().viewport_rect();
+        bool is_in_view = rect->bottom() > 0 && rect->top() < viewport.height() && rect->right() > 0 && rect->left() < viewport.width();
+        Tuple<bool, bool, double> rank { !video->paused(), is_in_view, rect->width().to_double() * rect->height().to_double() };
+        if (best_rank.has_value()) {
+            auto const& other = *best_rank;
+            if (rank.get<0>() != other.get<0>()) {
+                if (!rank.get<0>())
+                    return;
+            } else if (rank.get<1>() != other.get<1>()) {
+                if (!rank.get<1>())
+                    return;
+            } else if (rank.get<2>() <= other.get<2>()) {
+                return;
+            }
+        }
         best = *video;
-        best_is_playing = is_playing;
-        best_area = area;
+        best_rank = rank;
     });
     return best;
 }

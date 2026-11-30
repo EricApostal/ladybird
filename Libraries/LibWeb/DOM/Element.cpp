@@ -155,6 +155,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGAElement.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
@@ -2488,6 +2489,8 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
 
     play_or_cancel_animations_after_display_property_change();
     exit_fullscreen_on_element_removal();
+    if (old_root.is_connected())
+        PointerLock::element_was_removed(*this);
 
     if (has_style()) {
         Layout::ForcedReadScope read { document() };
@@ -6480,10 +6483,9 @@ GC::Ref<CSS::StylePropertyMapReadOnly> Element::computed_style_map()
     return *computed_style_map_cache;
 }
 
-WebIDL::ExceptionOr<void> Element::request_pointer_lock(PointerLockOptions const&)
+WebIDL::ExceptionOr<void> Element::request_pointer_lock(PointerLockOptions const& options)
 {
-    dbgln("FIXME: request_pointer_lock()");
-    return WebIDL::NotSupportedError::create("request_pointer_lock() is not implemented"_utf16);
+    return PointerLock::request(*this, options.unadjusted_movement);
 }
 
 // The element to inherit style from.

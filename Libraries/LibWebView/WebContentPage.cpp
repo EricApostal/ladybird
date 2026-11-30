@@ -2690,6 +2690,11 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
     view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
 }
 
+void WebContentPage::did_change_pointer_lock(bool locked)
+{
+    view().did_change_pointer_lock({}, *this, locked);
+}
+
 void WebContentPage::did_update_focused_field(String description)
 {
     // As for the input method state, the page hosting the focused navigable is the one that describes it.

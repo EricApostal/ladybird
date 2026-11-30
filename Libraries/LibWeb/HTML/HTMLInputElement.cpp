@@ -1694,6 +1694,15 @@ void HTMLInputElement::end_slider_drag()
     m_slider_drag_mouseup_listener = nullptr;
 }
 
+void HTMLInputElement::fill_from_user_agent(Utf16View value)
+{
+    if (!is_mutable() || relevant_value() == value)
+        return;
+    set_the_selection_range(0, static_cast<WebIDL::UnsignedLong>(relevant_value().length_in_code_units()));
+    handle_insert(UIEvents::InputTypes::insertReplacementText, value);
+    commit_pending_changes();
+}
+
 void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString const& input_type, Optional<Utf16String> const& data)
 {
     // NB: Range interactions bypass text editing; keep their pending change for focus loss.
