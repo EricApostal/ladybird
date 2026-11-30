@@ -20,7 +20,6 @@ use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
 use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
 use crate::remote_layers::ShowingLayer;
-use crate::rubisco_diag;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
@@ -807,20 +806,6 @@ impl ContextPresenting {
 
     pub fn did_submit_prepared_frame(&mut self, viewport_rect: IntRect) {
         self.presented_frame = Some(viewport_rect);
-    }
-
-    /// TEMPORARY, for RubiscoDiag: reports why a frame that waits to be drawn can't be.
-    pub(crate) fn report_why_present_is_blocked(&self) {
-        if !self.has_pending_present_frame() {
-            return;
-        }
-        if self.backing_stores.is_rendering() {
-            rubisco_diag::event(rubisco_diag::BLOCKED_BY_RENDERING);
-        } else if self.frame_without_store_in_flight {
-            rubisco_diag::event(rubisco_diag::BLOCKED_BY_FRAME_IN_FLIGHT);
-        } else if !self.backing_stores.has_available_store() {
-            rubisco_diag::event(rubisco_diag::BLOCKED_WITH_NO_FREE_STORE);
-        }
     }
 
     fn is_present_blocked(&self) -> bool {

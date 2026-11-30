@@ -38,7 +38,6 @@
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/DisplayListRasterCache.h>
-#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <LibCompositing/DisplayList/DisplayListCommand.h>
@@ -50,17 +49,6 @@
 namespace Compositor {
 
 using namespace Compositing;
-
-// TEMPORARY, for RubiscoDiag: reports a layer that is about to be opened on the canvas.
-static void report_layer(SkCanvas const& canvas, char const* kind, SkImageFilter const* filter, SkRect const* content_bounds = nullptr)
-{
-    auto clip = canvas.getDeviceClipBounds();
-    auto mapped_bounds = SkRect::MakeEmpty();
-    if (content_bounds)
-        mapped_bounds = canvas.getTotalMatrix().mapRect(*content_bounds);
-    RubiscoDiag::layer_opened(kind, filter ? filter->getTypeName() : nullptr, clip.width(), clip.height(),
-        static_cast<int>(mapped_bounds.width()), static_cast<int>(mapped_bounds.height()));
-}
 
 struct DisplayListPlayerSkia::RasterState {
     AK_ALLOC_WITH_KMALLOC;
@@ -1051,7 +1039,6 @@ void DisplayListPlayerSkia::play_command(PaintTextShadow const& command)
         auto glyph_rect = command.rect.translated(anchor.rounded_offset);
         auto glyph_translation = command.translation + anchor.offset;
         auto glyph_bounds = glyph_run_bounds_including_antialiasing(*blob, glyph_rect, glyph_translation, command.orientation);
-        report_layer(canvas, "text-shadow", shadow_paint.getImageFilter(), &glyph_bounds);
         canvas.saveLayer(SkCanvas::SaveLayerRec(&glyph_bounds, &shadow_paint, nullptr, 0));
         SkPaint glyph_paint;
         glyph_paint.setColor(to_skia_color(anchor.color.with_alpha(255)));
@@ -1451,7 +1438,6 @@ void DisplayListPlayerSkia::begin_isolated_group(RustFFI::IsolatedGroup const& g
         group_paint.setBlender(Gfx::to_skia_blender(group.compositing_and_blending_operator));
     if (group.filter_bytes_size != 0)
         group_paint.setImageFilter(image_filter_from_bytes({ group.filter_bytes, group.filter_bytes_size }));
-    report_layer(canvas, "isolated-group", group_paint.getImageFilter());
     canvas.saveLayer(nullptr, &group_paint);
 }
 
@@ -1461,7 +1447,6 @@ void DisplayListPlayerSkia::begin_isolated_group_mask(Gfx::MaskKind mask_kind)
     mask_paint.setBlender(Gfx::to_skia_blender(Gfx::CompositingAndBlendingOperator::DestinationIn));
     if (mask_kind == Gfx::MaskKind::Luminance)
         mask_paint.setColorFilter(SkLumaColorFilter::Make());
-    report_layer(surface().canvas(), "isolated-group-mask", nullptr);
     surface().canvas().saveLayer(nullptr, &mask_paint);
 }
 
@@ -1677,19 +1662,11 @@ void DisplayListPlayerSkia::push_layer(ReplayLayer const& layer)
         paint_has_effects = true;
     }
 
-    char const* diagnostic_kind = "push";
-    if (layer.opacity < 1.0f)
-        diagnostic_kind = layer.blend_mode != Gfx::CompositingAndBlendingOperator::Normal ? "push-opacity-blend" : "push-opacity";
-    else if (layer.blend_mode != Gfx::CompositingAndBlendingOperator::Normal)
-        diagnostic_kind = "push-blend";
-
     if (!layer.backdrop_filter_bytes_size) {
         if (layer.content_bounds.has_value()) {
             auto content_bounds = to_skia_rect(*layer.content_bounds);
-            report_layer(canvas, diagnostic_kind, paint.getImageFilter(), &content_bounds);
             canvas.saveLayer(content_bounds, &paint);
         } else {
-            report_layer(canvas, diagnostic_kind, paint.getImageFilter());
             canvas.saveLayer(nullptr, &paint);
         }
         return;
@@ -1701,18 +1678,14 @@ void DisplayListPlayerSkia::push_layer(ReplayLayer const& layer)
         // balances the pop that closes the layer.
         canvas.save();
         clip_to_rounded_rect(canvas, layer.backdrop_region, layer.backdrop_corner_radii, SkClipOp::kIntersect);
-        auto clipped_backdrop_filter = backdrop_image_filter(layer, false);
-        report_layer(canvas, "backdrop-clipped", clipped_backdrop_filter.get());
-        canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, nullptr, clipped_backdrop_filter.get(), 0));
+        canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, nullptr, backdrop_image_filter(layer, false).get(), 0));
         canvas.restore();
         canvas.restore();
         canvas.save();
         return;
     }
 
-    auto filtered_backdrop = backdrop_image_filter(layer, true);
-    report_layer(canvas, "backdrop", filtered_backdrop.get());
-    canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, &paint, filtered_backdrop.get(), 0));
+    canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, &paint, backdrop_image_filter(layer, true).get(), 0));
 }
 
 // Replay gives the edge as the clips around the box leave it. What lies beyond the surface cannot be read, so the edge
@@ -1800,12 +1773,9 @@ void DisplayListPlayerSkia::push_mask(ReplayMask const& mask, ReplayLayer const*
             paint.setAlphaf(backdrop->opacity);
         if (backdrop->blend_mode != Gfx::CompositingAndBlendingOperator::Normal)
             paint.setBlender(Gfx::to_skia_blender(backdrop->blend_mode));
-        auto filtered_backdrop = backdrop_image_filter(*backdrop, true);
-        report_layer(canvas, "mask-backdrop", filtered_backdrop.get());
-        canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, &paint, filtered_backdrop.get(), 0));
+        canvas.saveLayer(SkCanvas::SaveLayerRec(nullptr, &paint, backdrop_image_filter(*backdrop, true).get(), 0));
         return;
     }
-    report_layer(canvas, "mask", nullptr);
     canvas.saveLayer(nullptr, nullptr);
 }
 
@@ -1816,7 +1786,6 @@ void DisplayListPlayerSkia::begin_mask_content(ReplayMask const& mask)
     paint.setBlender(Gfx::to_skia_blender(Gfx::CompositingAndBlendingOperator::DestinationIn));
     if (mask.kind == Gfx::MaskKind::Luminance)
         paint.setColorFilter(SkLumaColorFilter::Make());
-    report_layer(canvas, "mask-content", nullptr);
     canvas.saveLayer(nullptr, &paint);
     canvas.save();
     canvas.clipRect(to_skia_rect(mask.rect.to_type<float>()));

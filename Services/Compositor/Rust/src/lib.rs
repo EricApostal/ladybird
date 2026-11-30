@@ -34,7 +34,6 @@ pub mod overlays;
 pub mod presenting;
 pub mod raster_host;
 pub mod remote_layers;
-mod rubisco_diag;
 pub mod scroll_fling_controller;
 pub mod scroll_snap_controller;
 pub mod scrollbar_controller;

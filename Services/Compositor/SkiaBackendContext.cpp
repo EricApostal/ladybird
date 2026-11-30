@@ -10,7 +10,6 @@
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <Compositor/PaintingSurface.h>
-#include <Compositor/RubiscoDiag.h>
 #include <LibGfx/Bitmap.h>
 #ifdef USE_DIRECTX
 #    include <LibGfx/Direct3DContext.h>
@@ -160,30 +159,11 @@ void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
     perform_post_flush_cleanup();
 }
 
-// TEMPORARY, for RubiscoDiag: runs one way of emptying the cache, and reports what it freed.
-template<typename Cleanup>
-static void report_cleanup(GrDirectContext& context, char const* kind, Cleanup cleanup)
-{
-    size_t bytes_before = 0;
-    context.getResourceCacheUsage(nullptr, &bytes_before);
-    auto started = Compositor::RubiscoDiag::now_microseconds();
-    cleanup();
-    auto took = Compositor::RubiscoDiag::now_microseconds() - started;
-    size_t bytes_after = 0;
-    context.getResourceCacheUsage(nullptr, &bytes_after);
-    Compositor::RubiscoDiag::cache_cleanup(kind, bytes_before, bytes_after, took);
-}
-
 void SkiaBackendContext::perform_post_flush_cleanup()
 {
     auto* context = sk_context();
     if (!context)
         return;
-
-    int diagnostic_resource_count = 0;
-    size_t diagnostic_resource_bytes = 0;
-    context->getResourceCacheUsage(&diagnostic_resource_count, &diagnostic_resource_bytes);
-    Compositor::RubiscoDiag::cache_usage(diagnostic_resource_bytes, diagnostic_resource_count, context->getResourceCachePurgeableBytes(), context->getResourceCacheLimit());
 
     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
@@ -193,13 +173,13 @@ void SkiaBackendContext::perform_post_flush_cleanup()
         return;
 
     s_last_deferred_cleanup = now;
-    report_cleanup(*context, "unused-for-5s", [&] { context->performDeferredCleanup(skia_deferred_cleanup_resource_age); });
+    context->performDeferredCleanup(skia_deferred_cleanup_resource_age);
 
     if (!m_idle_cleanup_timer) {
         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
             auto& context = *sk_context();
             context.checkAsyncWorkCompletion();
-            report_cleanup(context, "idle-everything", [&] { context.purgeUnlockedResources(GrPurgeResourceOptions::kAllResources); });
+            context.purgeUnlockedResources(GrPurgeResourceOptions::kAllResources);
         });
     }
     m_idle_cleanup_timer->restart();
@@ -212,10 +192,10 @@ void SkiaBackendContext::perform_post_flush_cleanup()
         return;
 
     s_last_aggressive_cleanup = now;
-    report_cleanup(*context, "over-high-watermark", [&] { context->performDeferredCleanup(std::chrono::milliseconds(0)); });
+    context->performDeferredCleanup(std::chrono::milliseconds(0));
     context->getResourceCacheUsage(nullptr, &resource_bytes);
     if (resource_bytes >= skia_resource_cache_critical_watermark)
-        report_cleanup(*context, "over-critical-watermark", [&] { context->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly); });
+        context->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
 }
 
 size_t SkiaBackendContext::resource_cache_bytes() const

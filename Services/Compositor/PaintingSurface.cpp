@@ -7,7 +7,6 @@
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
-#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaUtils.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
@@ -220,12 +219,9 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
         // NB: Dynamic MSAA lets Skia render complex antialiased paths on the GPU instead of
         //     rasterizing coverage masks on the CPU and uploading them as textures.
         auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDynamicMSAA_Flag, text_antialiasing == TextAntialiasing::LCD);
-        auto started = Compositor::RubiscoDiag::now_microseconds();
         auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &properties);
-        if (surface) {
-            Compositor::RubiscoDiag::surface_created(size.width(), size.height(), Compositor::RubiscoDiag::now_microseconds() - started);
+        if (surface)
             return adopt_impl(size, make<Impl>(context, surface, nullptr));
-        }
         dbgln("Unable to create GPU surface for size {}x{}, falling back to CPU", size.width(), size.height());
         context = nullptr;
     }

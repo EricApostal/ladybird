@@ -10,7 +10,6 @@
 #include <AK/ScopeGuard.h>
 #include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/FontSkia.h>
-#include <Compositor/RubiscoDiag.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
@@ -241,18 +240,9 @@ void DisplayListRasterCache::keep_only_layer_filters(ReadonlySpan<u64> drawn_lay
 
 static sk_sp<SkImage> create_skia_image(Gfx::DecodedImageFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
 {
-    // TEMPORARY, for RubiscoDiag.
-    auto started = Compositor::RubiscoDiag::now_microseconds();
-    auto report = [&](sk_sp<SkImage> const& image, bool copied_into_a_texture) {
-        if (image)
-            Compositor::RubiscoDiag::image_prepared(image->width(), image->height(), copied_into_a_texture, Compositor::RubiscoDiag::now_microseconds() - started);
-    };
-
     if (skia_backend_context) {
-        if (auto image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context)) {
-            report(image, false);
+        if (auto image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context))
             return image;
-        }
     }
 
     auto raster_image = Gfx::sk_image_from_decoded_image_frame(frame);
@@ -261,11 +251,8 @@ static sk_sp<SkImage> create_skia_image(Gfx::DecodedImageFrame const& frame, Ref
         return raster_image;
 
     auto texture_image = SkImages::TextureFromImage(gr_context, raster_image.get(), skgpu::Mipmapped::kNo, skgpu::Budgeted::kYes);
-    if (texture_image) {
-        report(texture_image, true);
+    if (texture_image)
         return texture_image;
-    }
-    report(raster_image, false);
     return raster_image;
 }
 
