@@ -563,8 +563,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
         }
 
         // NB: The browser process answers for the page that asked. A load with no page, such as a worker's, has none.
-        auto* page = request.page().ptr();
-        if (!hooks || !page || !page->has_top_level_traversable()) {
+        if (!page || !page->has_top_level_traversable()) {
             on_complete(false, {}, "Extensions are not available here"sv, {});
             return nullptr;
         }
