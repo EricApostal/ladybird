@@ -216,9 +216,17 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
     auto image_info = SkImageInfo::Make(size.width(), size.height(), sk_color_type, sk_alpha_type, skia_color_space_of_pixels(color_space));
 
     if (context) {
+#ifdef AK_OS_ANDROID
+        // NB: Not Dynamic MSAA on Android. On an Adreno 740 it took real memory at four samples a pixel for the
+        //     surfaces and layers that drew with it, about 100 MiB for one the size of a large tile raster, and
+        //     allocating and freeing that as layers came and went held up frames by tens of milliseconds.
+        constexpr u32 antialiasing_flags = SkSurfaceProps::kDefault_Flag;
+#else
         // NB: Dynamic MSAA lets Skia render complex antialiased paths on the GPU instead of
         //     rasterizing coverage masks on the CPU and uploading them as textures.
-        auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDynamicMSAA_Flag, text_antialiasing == TextAntialiasing::LCD);
+        constexpr u32 antialiasing_flags = SkSurfaceProps::kDynamicMSAA_Flag;
+#endif
+        auto properties = Compositor::skia_text_surface_properties(antialiasing_flags, text_antialiasing == TextAntialiasing::LCD);
         auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &properties);
         if (surface)
             return adopt_impl(size, make<Impl>(context, surface, nullptr));

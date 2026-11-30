@@ -54,8 +54,15 @@ static constexpr size_t skia_resource_cache_limit = 256 * MiB;
 #endif
 static constexpr auto skia_deferred_cleanup_interval = AK::Duration::from_seconds(1);
 static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(5);
+#ifdef AK_OS_ANDROID
+// NB: Longer on Android, where taking memory back from the driver costs frames tens of milliseconds, and a pause to read
+//     is often longer than a few seconds. The cache's limit still bounds what is held meanwhile.
+static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(30);
+static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(31);
+#else
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(5);
 static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(6);
+#endif
 static constexpr auto skia_resource_cache_high_watermark = 384 * MiB;
 static constexpr auto skia_resource_cache_critical_watermark = 512 * MiB;
 

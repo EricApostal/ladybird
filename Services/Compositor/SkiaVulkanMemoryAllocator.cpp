@@ -174,9 +174,17 @@ sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanCo
     info.device = vulkan_context.logical_device;
     info.instance = vulkan_context.instance;
     info.vulkanApiVersion = vulkan_context.api_version;
+#ifdef AK_OS_ANDROID
+    // Android's drivers are slow to allocate memory, a 128 MiB allocation taking some 35 ms on an Adreno 740, and an
+    // allocation of more than half a block gets memory of its own, which goes back to the driver as soon as it is
+    // freed. Scrolling makes and drops surfaces of tens of MiB, so blocks are large enough for those to reuse what is
+    // already allocated. VMA keeps one block that has emptied, which bounds what this holds beyond what is in use.
+    info.preferredLargeHeapBlockSize = 128 * 1024 * 1024;
+#else
     // Matches the block size Skia's own allocator used: a compromise between not wasting
     // unused allocated space and not making too many small allocations.
     info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
+#endif
     info.pVulkanFunctions = &functions;
 
     VmaAllocator allocator;
