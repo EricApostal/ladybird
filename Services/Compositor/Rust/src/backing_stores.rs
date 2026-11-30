@@ -256,8 +256,10 @@ const RESIZE_PADDING: i32 = 256;
 // A store shown on screen is let go of when the next one is shown, but on macOS the window server is handed the surface
 // itself, and keeps reading it until it has composited the replacement. A third store lets the compositor keep
 // rendering through that window instead of waiting for it.
+// AD-HOC: On Android the embedder lets go of a store only once the next frame has reached it, which is often after the
+//         display's next tick. A third store lets the frame due then be rendered anyway.
 fn backing_store_count_for(publication: StorePublication) -> usize {
-    if cfg!(target_os = "macos") && publication != StorePublication::Unpublished {
+    if cfg!(any(target_os = "macos", target_os = "android")) && publication != StorePublication::Unpublished {
         return 3;
     }
     2
