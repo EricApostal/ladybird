@@ -28,6 +28,9 @@ public:
 
     virtual NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double) override;
 
+    // FIXME: Say when the output is lost, which AAudio's error callback hears of.
+    virtual void set_on_output_lost(Function<void()>) override { }
+
 private:
     explicit PlaybackStreamAAudio(NonnullRefPtr<AudioState>);
     ~PlaybackStreamAAudio();
