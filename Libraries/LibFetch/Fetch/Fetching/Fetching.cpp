@@ -64,6 +64,26 @@
 
 namespace Web::Fetch::Fetching {
 
+// AD-HOC: The fetch's loader, which is what reaches browser extensions, while main fetch runs, and null once it has
+//         ended. A fetch lets its loader go as it ends, which it can while a request of it waits for an extension, as
+//         when its page moves on. So the loader is asked for again after every wait.
+static RefPtr<Engine::NetworkLoader> network_loader_while_main_fetch_runs(Infrastructure::FetchParams const& fetch_params)
+{
+    auto* engine_record = fetch_params.engine_record();
+    if (!engine_record || engine_record->main_fetch_has_ended())
+        return nullptr;
+    return engine_record->network_loader();
+}
+
+// AD-HOC: Whether the fetch was stopped, or has ended, while it waited for an extension. Stopping is not cancelling. A
+//         request sent for a stopped fetch ends it at once, and nothing may be loaded for one that has ended.
+static bool fetch_was_stopped_while_waiting(Infrastructure::FetchParams const& fetch_params)
+{
+    return fetch_params.control_block().is_stopped()
+        || fetch_params.engine_record()->is_stopped()
+        || !network_loader_while_main_fetch_runs(fetch_params);
+}
+
 // AD-HOC: Whether `request` is a content script reading a file of its own extension, which it may whether or not the file
 //         is web accessible.
 static bool is_content_script_reading_its_own_extension(Infrastructure::Request const& request)
@@ -362,8 +382,11 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
 
     // AD-HOC: A browser extension's own pages read from the hosts the extension was granted as if they were of the
     //         same origin, without CORS, as in Firefox.
-    auto is_permitted_extension_request = origin && !origin->is_opaque() && origin->scheme() == "moz-extension"sv
-        && fetch_params.engine_record()->network_loader().allows_cross_origin_extension_request(*origin, request->current_url());
+    auto is_permitted_extension_request = false;
+    if (origin && !origin->is_opaque() && origin->scheme() == "moz-extension"sv) {
+        auto loader = network_loader_while_main_fetch_runs(fetch_params);
+        is_permitted_extension_request = loader && loader->allows_cross_origin_extension_request(*origin, request->current_url());
+    }
 
     if (
         (origin && request->current_url().origin().is_same_origin(*origin) && request->response_tainting() == Infrastructure::Request::ResponseTainting::Basic)
@@ -1143,7 +1166,8 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
         if (!browser_initiated_navigation) {
             auto const* origin = request->origin().get_pointer<URL::Origin>();
             auto is_own_file = is_content_script_reading_its_own_extension(*request);
-            if (!is_own_file && !fetch_params.engine_record()->network_loader().allows_extension_resource(request->current_url(), origin)) {
+            auto loader = network_loader_while_main_fetch_runs(fetch_params);
+            if (!is_own_file && !(loader && loader->allows_extension_resource(request->current_url(), origin))) {
                 dbgln("Fetch: a request for {} was not allowed (mode {}, origin {})", request->current_url(), to_underlying(request->mode()), origin ? origin->serialize() : "not an origin"_string);
                 return error;
             }
@@ -1773,13 +1797,14 @@ static Engine::ExtensionInterceptedRequest extension_intercepted_request(Infrast
 //         send the request elsewhere.
 static NonnullRefPtr<PendingResponse> let_extensions_see_response(Infrastructure::FetchParams const& fetch_params, NonnullRefPtr<Infrastructure::FetchParams const> http_fetch_params, NonnullRefPtr<PendingResponse> pending_response)
 {
-    if (!fetch_params.engine_record()->network_loader().wants_extension_response_interception())
+    if (auto loader = network_loader_while_main_fetch_runs(fetch_params); !loader || !loader->wants_extension_response_interception())
         return pending_response;
 
     auto returned_pending_response = PendingResponse::create(fetch_params);
     pending_response->when_loaded([fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) {
         auto http_request = http_fetch_params->request();
-        if (response->is_network_error() || fetch_params->is_canceled()
+        auto loader = network_loader_while_main_fetch_runs(*fetch_params);
+        if (!loader || response->is_network_error() || fetch_params->is_canceled()
             || !http_request->current_url().scheme().is_one_of("http"sv, "https"sv)) {
             returned_pending_response->resolve(response);
             return;
@@ -1791,9 +1816,14 @@ static NonnullRefPtr<PendingResponse> let_extensions_see_response(Infrastructure
             intercepted.response_headers.append(header);
 
         // NB: The extensions answer from another process, and the continuation holds what it needs until they do.
-        fetch_params->engine_record()->network_loader().intercept_for_extensions(*http_request, move(intercepted), [fetch_params, response, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
+        loader->intercept_for_extensions(*http_request, move(intercepted), [fetch_params, response, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
             if (fetch_params->is_canceled()) {
                 returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
+                return;
+            }
+            // NB: A redirect the extensions asked for would be followed with a request of its own.
+            if (fetch_was_stopped_while_waiting(*fetch_params)) {
+                returned_pending_response->resolve(Infrastructure::Response::network_error("The fetch was stopped while extensions decided about its response"_string));
                 return;
             }
             if (verdict.cancel) {
@@ -2080,15 +2110,20 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
     }
 
     // AD-HOC: A browser extension can block a request before it is sent, send it somewhere else, or change its headers.
-    if (is_authentication_fetch == IsAuthenticationFetch::No && http_request->current_url().scheme().is_one_of("http"sv, "https"sv)
-        && fetch_params.engine_record()->network_loader().wants_extension_request_interception()) {
+    if (auto loader = network_loader_while_main_fetch_runs(fetch_params);
+        loader && loader->wants_extension_request_interception()
+        && is_authentication_fetch == IsAuthenticationFetch::No && http_request->current_url().scheme().is_one_of("http"sv, "https"sv)) {
         auto returned_pending_response = PendingResponse::create(fetch_params);
 
         // NB: The extensions answer from another process, and the continuation holds what it needs until they do.
-        fetch_params.engine_record()->network_loader().intercept_for_extensions(*http_request, extension_intercepted_request(*http_request), [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
+        loader->intercept_for_extensions(*http_request, extension_intercepted_request(*http_request), [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
             // The fetch can be canceled while its request waits for the extensions.
             if (fetch_params->is_canceled()) {
                 returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
+                return;
+            }
+            if (fetch_was_stopped_while_waiting(*fetch_params)) {
+                returned_pending_response->resolve(Infrastructure::Response::network_error("The fetch was stopped while extensions decided about its request"_string));
                 return;
             }
             if (verdict.cancel) {
