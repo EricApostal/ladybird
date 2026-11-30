@@ -294,6 +294,11 @@ if("ladybird-components" IN_LIST FEATURES)
     if("vulkan" IN_LIST FEATURES)
         set(OPTIONS "${OPTIONS} --enable-decoder=av1 --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
     endif()
+    # AD-HOC: H.264, H.265 and AAC through the decoders Android itself has, as the other platforms' are used for them.
+    #         Nothing that decodes them is built in.
+    if(VCPKG_TARGET_IS_ANDROID)
+        set(OPTIONS "${OPTIONS} --enable-decoder=h264_mediacodec,hevc_mediacodec,aac_mediacodec")
+    endif()
 endif()
 
 if("swscale" IN_LIST FEATURES)

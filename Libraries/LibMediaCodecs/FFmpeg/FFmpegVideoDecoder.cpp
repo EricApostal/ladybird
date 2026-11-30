@@ -42,6 +42,7 @@ DecoderErrorOr<NonnullOwnPtr<FFmpegVideoDecoder>> FFmpegVideoDecoder::try_create
     auto const* codec = functions.avcodec_find_decoder(functions.ffmpeg_codec_id(codec_id));
     if (!codec)
         return DecoderError::format(DecoderErrorCategory::NotImplemented, "Could not find FFmpeg decoder for codec {}", codec_id);
+    prepare_for_platform_decoders();
 
     codec_context = functions.avcodec_alloc_context3(codec);
     if (!codec_context)
@@ -119,12 +120,16 @@ void FFmpegVideoDecoder::signal_end_of_stream()
     m_packet->dts = 0;
 
     auto result = m_functions.avcodec_send_packet(m_codec_context, m_packet);
-    VERIFY(result == 0 || result == AVERROR_EOF);
+    // AD-HOC: A decoder that is still holding a packet, as Android's can be, takes the end once frames have been taken.
+    m_end_of_stream_is_waiting = result == AVERROR(EAGAIN);
+    VERIFY(result == 0 || result == AVERROR_EOF || result == AVERROR(EAGAIN));
 }
 
 DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegVideoDecoder::take_next_output(ColorMetadata const& container_color_metadata, [[maybe_unused]] Optional<AK::Duration> target)
 {
     while (!m_pending_frame.has_value()) {
+        if (m_end_of_stream_is_waiting)
+            signal_end_of_stream();
         auto result = m_functions.avcodec_receive_frame(m_codec_context, m_frame);
 
         switch (result) {
@@ -165,6 +170,8 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegVideoDecoder::take_next_output(C
         case AV_PIX_FMT_YUVJ444P:
         case AV_PIX_FMT_GBRP:
         case AV_PIX_FMT_GRAY8:
+        // What most Android decoders hand back: luma, then the two chromas interleaved.
+        case AV_PIX_FMT_NV12:
             return 8;
         case AV_PIX_FMT_YUV420P10:
         case AV_PIX_FMT_YUV422P10:
@@ -191,6 +198,7 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegVideoDecoder::take_next_output(C
         case AV_PIX_FMT_YUV420P10:
         case AV_PIX_FMT_YUV420P12:
         case AV_PIX_FMT_YUVJ420P:
+        case AV_PIX_FMT_NV12:
         // A picture with no chroma is given the smallest chroma planes there are.
         case AV_PIX_FMT_GRAY8:
         case AV_PIX_FMT_GRAY10:
@@ -252,6 +260,24 @@ DecoderErrorOr<void> FFmpegVideoDecoder::copy_pending_frame_into(Gfx::YUVData& y
             continue;
         }
 
+        if (plane > 0 && pixel_format == AV_PIX_FMT_NV12) {
+            // The one chroma plane holds a U and a V byte for each sample, which are wanted apart.
+            VERIFY(m_frame->linesize[1] > 0);
+            auto plane_size = plane_sizes[plane];
+            VERIFY(plane_size.width() * 2 <= static_cast<size_t>(m_frame->linesize[1]));
+            auto destination = buffers[plane];
+            VERIFY(destination.size() >= plane_size.width() * plane_size.height());
+            auto const* row = m_frame->data[1] + (plane - 1);
+            auto* output = destination.data();
+            for (size_t y = 0; y < plane_size.height(); y++) {
+                for (size_t x = 0; x < plane_size.width(); x++)
+                    output[x] = row[x * 2];
+                row += m_frame->linesize[1];
+                output += plane_size.width();
+            }
+            continue;
+        }
+
         VERIFY(m_frame->linesize[plane] != 0);
         if (m_frame->linesize[plane] < 0)
             return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "Reversed scanlines are not supported"sv);
@@ -279,6 +305,7 @@ DecoderErrorOr<void> FFmpegVideoDecoder::copy_pending_frame_into(Gfx::YUVData& y
 void FFmpegVideoDecoder::flush()
 {
     m_functions.avcodec_flush_buffers(m_codec_context);
+    m_end_of_stream_is_waiting = false;
     m_pending_frame.clear();
     m_frames_awaiting_output.flush();
 }

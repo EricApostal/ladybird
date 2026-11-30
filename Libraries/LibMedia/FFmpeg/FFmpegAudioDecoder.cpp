@@ -71,6 +71,8 @@ DecoderErrorOr<NonnullOwnPtr<FFmpegAudioDecoder>> FFmpegAudioDecoder::try_create
     if (!codec_context)
         return DecoderError::format(DecoderErrorCategory::Memory, "Failed to allocate FFmpeg codec context for codec {}", codec_id);
 
+    prepare_for_platform_decoders();
+
     auto replacement_initialization_data = TRY(maybe_remove_aac_sbr_when_extension_sampling_frequency_is_invalid(codec_id, codec_initialization_data));
     if (replacement_initialization_data.has_value())
         codec_initialization_data = replacement_initialization_data->span();

@@ -15,6 +15,18 @@ static constexpr u64 MAXIMUM_FRAMES_AWAITING_OUTPUT = 256;
 
 DecoderErrorOr<u64> VideoFramesAwaitingOutput::add(CodedFrame const& coded_frame, DecodeIntent intent)
 {
+#ifdef AK_OS_ANDROID
+    // AD-HOC: Android's decoders take what is handed to them as a time, and some order or pace their output by it. So
+    //         the key is the frame's own time, offset to stay positive, and nudged where two frames share one.
+    static constexpr i64 key_offset = 1'000'000'000;
+    auto key = static_cast<u64>(max<i64>(0, coded_frame.presentation_timestamp().to_microseconds() + key_offset));
+    while (m_frames.contains(key))
+        ++key;
+    if (m_frames.size() >= MAXIMUM_FRAMES_AWAITING_OUTPUT) {
+        dbgln("FFmpeg: {} frames were never output", m_frames.size());
+        m_frames.clear();
+    }
+#else
     auto key = m_next_key++;
     if (m_frames.size() >= MAXIMUM_FRAMES_AWAITING_OUTPUT) {
         auto stale_frame_count = m_frames.size();
@@ -23,6 +35,7 @@ DecoderErrorOr<u64> VideoFramesAwaitingOutput::add(CodedFrame const& coded_frame
         if (stale_frame_count > 0)
             dbgln("FFmpeg: {} frames were never output", stale_frame_count);
     }
+#endif
     auto const& high_dynamic_range_metadata = m_high_dynamic_range_metadata_tracker.apply_coded_frame(coded_frame);
     DECODER_TRY_ALLOC(m_frames.try_set(key, { coded_frame.presentation_timestamp(), coded_frame.duration(), intent, high_dynamic_range_metadata }));
     return key;

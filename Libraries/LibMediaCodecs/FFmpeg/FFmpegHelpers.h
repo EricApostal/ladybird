@@ -297,4 +297,9 @@ constexpr StringView av_error_code_to_string(int error)
     VERIFY_NOT_REACHED();
 }
 
+// AD-HOC: Before Android's decoders are used in a process that Java did not start, as the engine's are: from Android 15
+//         on, MediaCodec's replies arrive only if the process takes calls from the system, on a binder thread pool. This
+//         does nothing elsewhere, or after the first call.
+MEDIACODECS_API void prepare_for_platform_decoders();
+
 }

@@ -5,6 +5,10 @@
  */
 
 #include <AK/ScopeGuard.h>
+#ifdef AK_OS_ANDROID
+#    include <dlfcn.h>
+#    include <pthread.h>
+#endif
 #include <LibMediaCodecs/CodedFrame.h>
 
 #include "FFmpegHelpers.h"
@@ -101,6 +105,30 @@ CodingIndependentCodePoints coding_independent_code_points_of(FFmpegFunctions co
     auto cicp = container_cicp;
     cicp.adopt_specified_values({ color_primaries, transfer_characteristics, matrix_coefficients, color_range });
     return cicp;
+}
+
+void prepare_for_platform_decoders()
+{
+#ifdef AK_OS_ANDROID
+    // NB: Looked up at run time, as FFmpeg's own tools do it: these functions are not among those the NDK declares.
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+        auto* library = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+        if (!library) {
+            dbgln("Unable to load libbinder_ndk.so; Android's decoders may not answer: {}", dlerror());
+            return;
+        }
+        auto set_maximum_thread_count = reinterpret_cast<bool (*)(u32)>(dlsym(library, "ABinderProcess_setThreadPoolMaxThreadCount"));
+        auto start_thread_pool = reinterpret_cast<void (*)()>(dlsym(library, "ABinderProcess_startThreadPool"));
+        if (!start_thread_pool) {
+            dbgln("libbinder_ndk.so has no thread pool to start; Android's decoders may not answer");
+            return;
+        }
+        if (set_maximum_thread_count)
+            set_maximum_thread_count(1);
+        start_thread_pool();
+    });
+#endif
 }
 
 }

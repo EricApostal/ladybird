@@ -49,6 +49,7 @@ private:
     NonnullRefPtr<VideoFramePool> m_frame_pool;
     Optional<VideoFramesAwaitingOutput::Frame> m_pending_frame;
     VideoFramesAwaitingOutput m_frames_awaiting_output;
+    bool m_end_of_stream_is_waiting { false };
 };
 
 }
