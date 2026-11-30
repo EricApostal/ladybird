@@ -364,10 +364,8 @@ try_select_again:
         for (size_t i = 1; i < thread_data.poll_fds.size(); ++i) {
             auto& notifier = *thread_data.notifiers[i];
 
-#ifdef AK_OS_ANDROID
-            // FIXME: Make the check work under Android, perhaps use ALooper.
-            ThreadEventQueue::current().post_event(&notifier, Core::Event::Type::NotifierActivation);
-#else
+            // NB: Android as well. Dispatching to every notifier there whenever any descriptor was ready told each
+            //     WebSocket's error notifier of an error, which closed the socket as soon as anything arrived.
             auto revents = thread_data.poll_fds[i].revents;
 
             NotificationType type = NotificationType::None;
@@ -384,7 +382,6 @@ try_select_again:
 
             if (type != NotificationType::None)
                 ThreadEventQueue::current().post_event(&notifier, Core::Event::Type::NotifierActivation);
-#endif
         }
     }
 
