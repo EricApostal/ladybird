@@ -10,6 +10,7 @@
 #define AK_DONT_REPLACE_STD
 
 #include <AK/Assertions.h>
+#include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <Compositor/SkiaVulkanMemoryAllocator.h>
 #include <gpu/vk/VulkanTypes.h>
@@ -25,13 +26,20 @@ class SkiaVulkanMemoryAllocator final : public skgpu::VulkanMemoryAllocator {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit SkiaVulkanMemoryAllocator(VmaAllocator allocator)
+    SkiaVulkanMemoryAllocator(VmaAllocator allocator, [[maybe_unused]] VkDevice device)
         : m_allocator(allocator)
+#ifdef AK_OS_ANDROID
+        , m_device(device)
+#endif
     {
     }
 
     ~SkiaVulkanMemoryAllocator() override
     {
+#ifdef AK_OS_ANDROID
+        for (auto const& entry : m_image_pools)
+            vmaDestroyPool(m_allocator, entry.pool);
+#endif
         vmaDestroyAllocator(m_allocator);
     }
 
@@ -49,6 +57,22 @@ public:
             info.requiredFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
 
         VmaAllocation allocation;
+#ifdef AK_OS_ANDROID
+        // AD-HOC: Images take their memory from large blocks, so that the surfaces of tens of MiB that scrolling makes and
+        //         drops reuse memory instead of going to the driver. Nothing else needs blocks that large.
+        if (!(allocation_property_flags & (kDedicatedAllocation_AllocationPropertyFlag | kLazyAllocation_AllocationPropertyFlag | kProtected_AllocationPropertyFlag))) {
+            if (auto pool = image_pool_for(image, info); pool != VK_NULL_HANDLE) {
+                auto in_pool = info;
+                in_pool.pool = pool;
+                VkResult pooled = vmaAllocateMemoryForImage(m_allocator, image, &in_pool, &allocation, nullptr);
+                if (pooled == VK_SUCCESS) {
+                    *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
+                    return pooled;
+                }
+                // NB: A pool does not try smaller blocks when memory is short, as the allocator's own do.
+            }
+        }
+#endif
         VkResult result = vmaAllocateMemoryForImage(m_allocator, image, &info, &allocation, nullptr);
         if (result == VK_SUCCESS)
             *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
@@ -158,6 +182,46 @@ public:
 
 private:
     VmaAllocator m_allocator { VK_NULL_HANDLE };
+
+#ifdef AK_OS_ANDROID
+    // Android's drivers are slow to allocate memory, a 128 MiB allocation taking some 35 ms on an Adreno 740, and an
+    // allocation of more than half a block gets memory of its own, which goes back to the driver as soon as it is
+    // freed. Blocks of this size are for the images only: the allocator keeps one block that has emptied for each pool,
+    // so giving every kind of memory such blocks held some 300 MB while idle that the images did not need.
+    static constexpr VkDeviceSize image_block_size = 128 * 1024 * 1024;
+
+    // The pool of the images that go in a memory type, made when the first one does.
+    VmaPool image_pool_for(VkImage image, VmaAllocationCreateInfo const& info)
+    {
+        VkMemoryRequirements requirements;
+        vkGetImageMemoryRequirements(m_device, image, &requirements);
+
+        uint32_t memory_type_index = 0;
+        if (vmaFindMemoryTypeIndex(m_allocator, requirements.memoryTypeBits, &info, &memory_type_index) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+
+        for (auto const& entry : m_image_pools) {
+            if (entry.memory_type_index == memory_type_index)
+                return entry.pool;
+        }
+
+        VmaPoolCreateInfo pool_info = {};
+        pool_info.memoryTypeIndex = memory_type_index;
+        pool_info.blockSize = image_block_size;
+        VmaPool pool = VK_NULL_HANDLE;
+        if (vmaCreatePool(m_allocator, &pool_info, &pool) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        m_image_pools.append({ memory_type_index, pool });
+        return pool;
+    }
+
+    struct ImagePool {
+        uint32_t memory_type_index { 0 };
+        VmaPool pool { VK_NULL_HANDLE };
+    };
+    VkDevice m_device { VK_NULL_HANDLE };
+    Vector<ImagePool> m_image_pools;
+#endif
 };
 
 sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanContext const& vulkan_context)
@@ -174,24 +238,17 @@ sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanCo
     info.device = vulkan_context.logical_device;
     info.instance = vulkan_context.instance;
     info.vulkanApiVersion = vulkan_context.api_version;
-#ifdef AK_OS_ANDROID
-    // Android's drivers are slow to allocate memory, a 128 MiB allocation taking some 35 ms on an Adreno 740, and an
-    // allocation of more than half a block gets memory of its own, which goes back to the driver as soon as it is
-    // freed. Scrolling makes and drops surfaces of tens of MiB, so blocks are large enough for those to reuse what is
-    // already allocated. VMA keeps one block that has emptied, which bounds what this holds beyond what is in use.
-    info.preferredLargeHeapBlockSize = 128 * 1024 * 1024;
-#else
     // Matches the block size Skia's own allocator used: a compromise between not wasting
-    // unused allocated space and not making too many small allocations.
+    // unused allocated space and not making too many small allocations. Android has pools of larger blocks for images
+    // (see SkiaVulkanMemoryAllocator).
     info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
-#endif
     info.pVulkanFunctions = &functions;
 
     VmaAllocator allocator;
     if (vmaCreateAllocator(&info, &allocator) != VK_SUCCESS)
         return nullptr;
 
-    return sk_sp<SkiaVulkanMemoryAllocator>(new SkiaVulkanMemoryAllocator(allocator));
+    return sk_sp<SkiaVulkanMemoryAllocator>(new SkiaVulkanMemoryAllocator(allocator, vulkan_context.logical_device));
 }
 
 }
