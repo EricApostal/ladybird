@@ -14,6 +14,7 @@
 #include <LibMediaCodecs/FFmpeg/FFmpegFunctions.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
 #include <LibMediaCodecs/Limits.h>
+#include <LibMediaCodecs/ParameterSetDimensions.h>
 
 namespace Media::FFmpeg {
 
@@ -49,6 +50,16 @@ DecoderErrorOr<NonnullOwnPtr<FFmpegVideoDecoder>> FFmpegVideoDecoder::try_create
         return DecoderError::format(DecoderErrorCategory::Memory, "Failed to allocate FFmpeg codec context for codec {}", codec_id);
 
     TRY(set_codec_initialization_data(functions, *codec_context, codec_id, codec_initialization_data));
+    // AD-HOC: Android's decoders take the size of the video from whoever opens them, and refuse one of 0 by 0. The
+    //         decoders built in find it in the data that sets them up, which is where this does.
+    if (StringView { codec->name, __builtin_strlen(codec->name) }.ends_with("_mediacodec"sv) && (codec_context->width == 0 || codec_context->height == 0)) {
+        if (auto size = video_size_from_codec_initialization_data(codec_id, codec_initialization_data); size.has_value()) {
+            codec_context->width = static_cast<int>(size->width);
+            codec_context->height = static_cast<int>(size->height);
+            codec_context->coded_width = codec_context->width;
+            codec_context->coded_height = codec_context->height;
+        }
+    }
     VERIFY(functions.av_opt_set_int(codec_context, "threads", min(Core::System::hardware_concurrency(), 4u), 0) == 0);
     if (latency == DecoderLatency::Low) {
         // Frame threading delays output until later frames arrive. Use slice threading where the codec supports it.
