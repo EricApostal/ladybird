@@ -9,7 +9,8 @@
 
 namespace WebView {
 
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)
+// AD-HOC: Android defines AK_OS_LINUX too, and builds neither scanner.
+#if !defined(AK_OS_MACOS) && (!defined(AK_OS_LINUX) || defined(AK_OS_ANDROID))
 // FIXME: Scan with the Windows Runtime on Windows.
 bool BluetoothAdvertScanner::is_supported()
 {
