@@ -54,6 +54,7 @@
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/ExtensionBridge.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
 #include <LibWebView/HSTSStore.h>
@@ -1186,8 +1187,11 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
 
     auto client = TRY(WebView::launch_web_content_process(session, initial_page_id, root_navigable_id));
     // A process launched while there is no Compositor is connected to it along with every other process once it is up.
-    if (m_compositor_client)
-        TRY(connect_web_content_to_compositor(*client));
+    // That goes for a Compositor that died too, whether we know of its death yet or learn of it from this connection.
+    if (m_compositor_client && m_compositor_client->is_open()) {
+        if (auto result = connect_web_content_to_compositor(*client); result.is_error() && m_compositor_client && m_compositor_client->is_open())
+            return result.release_error();
+    }
 
     // A tab's first process creates its traversable from this entry. A process hosting a navigable of an existing tab
     // stands in for the canonical current entry.
@@ -1987,6 +1991,18 @@ ErrorOr<void> Application::launch_services()
 
     m_default_session->blob_url_store = make<BlobURLStore>();
 
+    // NB: The entries of the origin private file systems are kept with the profile, unless nothing of it is.
+    auto file_system_store = m_browser_options.disable_sql_database == DisableSQLDatabase::No
+        ? FileSystemStore::create(LexicalPath::join(profile().paths().data, "FileSystem"sv).string())
+        : FileSystemStore::create_temporary();
+    // NB: A browser that is already running on the profile has its store, as a headless run finds, for one.
+    if (file_system_store.is_error() && m_browser_options.disable_sql_database == DisableSQLDatabase::No)
+        file_system_store = FileSystemStore::create_temporary();
+    if (file_system_store.is_error())
+        warnln("Unable to create the file system store, so pages get no origin private file system: {}", file_system_store.error());
+    else
+        m_default_session->file_system_store = file_system_store.release_value();
+
     m_file_downloader.adopt_download_store({}, *m_download_store);
 
 #if !defined(AK_OS_WINDOWS)
@@ -2039,7 +2055,7 @@ ErrorOr<void> Application::launch_services()
     return {};
 }
 
-static constexpr u32 system_facts_cache_format = 2;
+static constexpr u32 system_facts_cache_format = 3;
 
 static ByteString platform_features_cache_path()
 {
@@ -2889,6 +2905,11 @@ NonnullRefPtr<Core::Promise<Application::BrowsingDataSizes>> Application::estima
         ->when_resolved([this, promise, since](Requests::CacheSizes cache_sizes) {
             auto cookie_sizes = m_default_session->cookie_jar->estimate_storage_size_accessed_since(since);
             auto storage_sizes = m_default_session->storage_jar->estimate_storage_size_accessed_since(since);
+            if (auto& store = m_default_session->file_system_store) {
+                auto file_system_sizes = store->estimate_storage_size_modified_since(since);
+                storage_sizes.since_requested_time += file_system_sizes.since_requested_time;
+                storage_sizes.total += file_system_sizes.total;
+            }
 
             BrowsingDataSizes sizes;
 
@@ -2942,11 +2963,15 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
                 dbgln("Unable to remove IndexedDB databases: {}", result.error());
         }
         m_default_session->hsts_store->remove_policies_observed_since(options.since);
+        if (auto& store = m_default_session->file_system_store)
+            store->remove_storage_keys_modified_since(options.since);
 
         if (auto private_session = m_private_session.strong_ref()) {
             private_session->cookie_jar->expire_cookies_accessed_since(options.since);
             private_session->storage_jar->remove_items_accessed_since(options.since);
             private_session->hsts_store->remove_policies_observed_since(options.since);
+            if (auto& store = private_session->file_system_store)
+                store->remove_storage_keys_modified_since(options.since);
         }
     }
 

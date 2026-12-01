@@ -15,6 +15,7 @@
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibJS/Runtime/NativeFunction.h>
@@ -42,7 +43,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -96,7 +96,7 @@ static void convert_to_xml_error_document(DOM::Document& document, Utf16String e
 }
 
 // https://www.rfc-editor.org/rfc/rfc7303#section-3.2
-static StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
+StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
 {
     // NB: A BOM takes precedence over the transport charset, followed by the XML declaration. Return canonical
     //     encoding labels so that these views do not refer to the temporary sniffing results.
@@ -491,7 +491,7 @@ static GC::Ref<DOM::Document> load_pdf_document(HTML::NavigationParams const& na
     auto policy_container = HTML::PolicyContainer::create();
     if (navigation_params.navigable->parent()) {
         auto container_state = navigation_params.navigable->container_state();
-        policy_container->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        policy_container->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
     }
     document->set_policy_container(policy_container);
 

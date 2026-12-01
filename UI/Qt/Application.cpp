@@ -560,7 +560,7 @@ public:
         m_inspect_menu = create_application_menu(*m_application_widget, application.inspect_menu());
         m_debug_menu = create_application_menu(*m_application_widget, application.debug_menu());
 
-        m_help_menu = new QMenu("Help", m_application_widget);
+        m_help_menu = new QMenu("&Help", m_application_widget);
         // The ways to send feedback are those of the toolbar's feedback panel.
         auto* send_feedback_menu = m_help_menu->addMenu("Send Feedback");
         send_feedback_menu->addAction(create_application_action(*m_application_widget, application.report_website_issue_action(), IncludeActionIcon::No));
@@ -1093,6 +1093,9 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_appearance_changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::reduced_motion_changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::contrast_changed, send_ui_info);
+    // Pages take the font of system-ui from the application font, which can arrive from the desktop's settings portal
+    // after startup.
+    QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_font_changed, send_ui_info);
     // The Hub may have started with what we told it before a change that came in the meantime.
     send_ui_info();
     s_browser_has_started = true;

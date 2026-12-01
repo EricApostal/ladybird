@@ -281,11 +281,15 @@ static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<U
     return ReferrerPolicy::from_string(value.value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
 }
 
-void HTMLImageElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void HTMLImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
     // https://html.spec.whatwg.org/multipage/embedded-content.html#attr-img-loading
     // When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-    if (!namespace_.has_value() && name == HTML::AttributeNames::loading && lazy_loading_state(old_value) == LazyLoading::Lazy && lazy_loading_state(value) == LazyLoading::Eager) {
+    if (name == HTML::AttributeNames::loading && lazy_loading_state(old_value) == LazyLoading::Lazy && lazy_loading_state(value) == LazyLoading::Eager) {
         // 1. Let resumptionSteps be the img element's lazy load resumption steps.
         // 3. Set the img's lazy load resumption steps to null.
         auto resumption_steps = take_lazy_load_resumption_steps_internal();
@@ -800,6 +804,31 @@ static GC::Ptr<HTMLMapElement> parse_hash_name_reference_to_map_element(Utf16Vie
 }
 
 // https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
+GC::Ptr<HTMLImageElement> HTMLImageElement::first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate)
+{
+    VERIFY(area.is_html_area_element());
+    auto const* map_element = area.first_ancestor_of_type<HTMLMapElement>();
+    if (!map_element)
+        return {};
+
+    GC::Ptr<HTMLImageElement> first_image;
+    const_cast<DOM::Node&>(map_element->root()).for_each_in_inclusive_subtree_of_type<HTMLImageElement>([&](HTMLImageElement& image_element) {
+        if (image_element.associated_map_element().ptr() != map_element || !predicate(image_element))
+            return TraversalDecision::Continue;
+        first_image = image_element;
+        return TraversalDecision::Break;
+    });
+    return first_image;
+}
+
+void HTMLImageElement::repaint_images_associated_with_area(HTMLElement const& area)
+{
+    first_associated_with_area(area, [](HTMLImageElement& image_element) {
+        image_element.set_needs_repaint();
+        return false;
+    });
+}
+
 GC::Ptr<HTMLMapElement> HTMLImageElement::associated_map_element()
 {
     // If an img element has a usemap attribute specified, user agents must process it as follows:

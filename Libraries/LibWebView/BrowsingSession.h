@@ -46,6 +46,8 @@ public:
     // NB: Null for a session that keeps nothing on disk, whose databases live in the memory of its processes.
     OwnPtr<IndexedDBStore> indexed_db_store;
     OwnPtr<BlobURLStore> blob_url_store;
+    // NB: Null if the store could not be created, which leaves the session without an origin private file system.
+    OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
     OwnPtr<PermissionManager> permission_manager;
 

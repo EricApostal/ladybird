@@ -5,6 +5,7 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibCore/ElapsedTimer.h>
@@ -12,6 +13,7 @@
 #include <LibCore/StatsLog.h>
 #include <LibCore/Timer.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
+#include <LibWakeLock/SystemSleepInhibitor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
@@ -30,6 +32,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/NavigationLoader.h>
@@ -53,6 +56,39 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+// Audible pages with the same reason share an inhibition, so that the desktop lists each site once.
+class SharedSystemSleepInhibitor : public RefCounted<SharedSystemSleepInhibitor> {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    static NonnullRefPtr<SharedSystemSleepInhibitor> for_reason(ByteString const& reason)
+    {
+        if (auto existing = inhibitors().get(reason); existing.has_value())
+            return *existing.value();
+        auto shared = adopt_ref(*new SharedSystemSleepInhibitor(reason));
+        inhibitors().set(reason, shared.ptr());
+        return shared;
+    }
+
+    ~SharedSystemSleepInhibitor() { inhibitors().remove(m_reason); }
+
+private:
+    explicit SharedSystemSleepInhibitor(ByteString const& reason)
+        : m_reason(reason)
+        , m_inhibitor(WakeLock::SystemSleepInhibitor::create(reason))
+    {
+    }
+
+    static HashMap<ByteString, SharedSystemSleepInhibitor*>& inhibitors()
+    {
+        static auto* inhibitors = new HashMap<ByteString, SharedSystemSleepInhibitor*>;
+        return *inhibitors;
+    }
+
+    ByteString m_reason;
+    WakeLock::SystemSleepInhibitor m_inhibitor;
+};
 
 static JsonObject parse_json(StringView json, StringView name)
 {
@@ -252,6 +288,23 @@ Optional<CanonicalNavigable&> WebContentPage::hosted_navigable(Web::HTML::CrossP
     if (!navigable.has_value() || !traversable().hosts(*navigable, *this))
         return {};
     return *navigable;
+}
+
+Optional<CanonicalNavigable&> WebContentPage::hosted_or_populating_navigable(Web::HTML::CrossProcessId navigable_id) const
+{
+    if (auto navigable = hosted_navigable(navigable_id); navigable.has_value())
+        return navigable;
+    auto navigable = traversable().find(navigable_id);
+    if (!navigable.has_value())
+        return {};
+    bool populating = false;
+    navigable->for_each_populated_document_state([&](CanonicalDocumentState const& document_state) {
+        if (document_state.populated_document->document->host() == this)
+            populating = true;
+    });
+    if (!populating)
+        return {};
+    return navigable;
 }
 
 // A page standing in for a lost document hosts its navigable, but not the document.
@@ -1018,7 +1071,7 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
     }
 
     hosted_state.container.document_active_sandboxing_flag_set = container_document->active_sandboxing_flag_set();
-    hosted_state.container.document_embedder_policy = container_document->embedder_policy();
+    hosted_state.container.document_policy_container.embedder_policy = container_document->embedder_policy();
     hosted_state.container.document_permissions_policy = container_document->permissions_policy();
     traversable.adopt_nested_history_for_created_child(*parent_navigable, *container_document, frame_id);
 
@@ -2746,10 +2799,30 @@ void WebContentPage::set_audibility(Audio::Audibility audibility)
     if (m_audibility == audibility)
         return;
     m_audibility = audibility;
+    update_system_sleep_inhibitor();
     if (m_traversable) {
         if (auto view = m_traversable->view(); view.has_value())
             view->update_audibility({});
     }
+}
+
+// The AudioServer judges audibility from what the page actually plays, so the page's own process has no say in it.
+void WebContentPage::update_system_sleep_inhibitor()
+{
+    if (m_audibility == Audio::Audibility::Inaudible || Application::browser_options().headless_mode.has_value()) {
+        m_system_sleep_inhibitor = nullptr;
+        return;
+    }
+    if (m_system_sleep_inhibitor)
+        return;
+
+    // The reason names the tab's site rather than the page's, which may be an isolated iframe.
+    ByteString reason = "Playing audio"sv;
+    if (m_traversable) {
+        if (auto view = m_traversable->view(); view.has_value())
+            reason = sleep_inhibition_reason("Playing audio"sv, view->url(), view->is_private());
+    }
+    m_system_sleep_inhibitor = SharedSystemSleepInhibitor::for_reason(reason);
 }
 
 void WebContentPage::set_capturing_audio(bool capturing)
@@ -4158,7 +4231,10 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
     auto canonical_key = canonical_storage_key(environment_id);
     if (!canonical_key.has_value())
         return 0;
-    return client().session().storage_jar->usage(*canonical_key);
+    auto usage = client().session().storage_jar->usage(*canonical_key);
+    if (auto* store = client().session().file_system_store.ptr())
+        usage += store->usage(*canonical_key);
+    return usage;
 }
 
 void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
@@ -4365,6 +4441,16 @@ Messages::WebContentTestClient::DidRequestReportedSessionHistoryForTestingRespon
     if (displays_tab())
         return { view().reported_session_history_for_testing({}) };
     return { "{}"_string };
+}
+
+Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage::did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
+{
+    // NB: The storage key is the one of the environment as this process knows it, not one that the page names.
+    auto canonical_key = canonical_storage_key(environment_id);
+    auto* store = client().session().file_system_store.ptr();
+    if (!canonical_key.has_value() || !store)
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }
 
 // https://w3c.github.io/FileAPI/#add-an-entry

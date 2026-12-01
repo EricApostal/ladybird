@@ -18,7 +18,6 @@
 #include <LibWeb/HTML/AutocompleteElement.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/PopoverTargetAttributes.h>
 #include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
@@ -64,7 +63,6 @@ class WEB_API HTMLInputElement final
     : public HTMLElement
     , public FormAssociatedTextControlElement
     , public Layout::ImageProvider
-    , public PopoverTargetAttributes
     , public AutocompleteElement {
     WEB_WRAPPABLE(HTMLInputElement, HTMLElement);
     AUTOCOMPLETE_ELEMENT(HTMLElement, HTMLInputElement);
@@ -75,14 +73,14 @@ public:
     virtual CSS::ElementBoxKind box_kind() const override;
     virtual void set_being_activated(bool) override;
 
-    enum class TypeAttributeState {
+    enum class TypeAttributeState : u8 {
 #define __ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTE(_, state) state,
         ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTES
 #undef __ENUMERATE_HTML_INPUT_TYPE_ATTRIBUTE
     };
 
     Utf16FlyString type() const;
-    TypeAttributeState type_state() const { return m_type; }
+    TypeAttributeState type_state() const { return static_cast<TypeAttributeState>(class_state()); }
     void set_type(Utf16View);
 
     Utf16String default_value() const { return get_attribute_value(HTML::AttributeNames::value); }
@@ -109,7 +107,7 @@ public:
     // AD-HOC: Replaces the value as the user typing it would, with the events that go with that, for the browser filling
     //         a form in.
     void fill_from_user_agent(Utf16View);
-    void clear_search_value(Badge<HTMLButtonElement>);
+    void clear_search_value();
     bool has_uncommitted_changes() { return m_has_uncommitted_changes; }
 
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { create_shadow_tree_if_needed(); }
@@ -162,6 +160,8 @@ public:
 
     GC::Ptr<FileAPI::FileList> files();
     void set_files(GC::Ptr<FileAPI::FileList>);
+
+    bool should_apply_middle_ellipsis() const;
 
     FileFilter parse_accept_attribute() const;
 
@@ -221,26 +221,8 @@ public:
     // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
     virtual bool is_focusable() const override;
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
-    virtual bool is_submittable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    virtual bool is_resettable() const override { return true; }
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    virtual bool is_autocapitalize_and_autocorrect_inheriting() const override { return true; }
-
     // https://html.spec.whatwg.org/multipage/forms.html#concept-button
-    virtual bool is_button() const override;
-
     // https://html.spec.whatwg.org/multipage/forms.html#concept-submit-button
-    virtual bool is_submit_button() const override;
     static bool is_submit_button(TypeAttributeState);
 
     bool is_single_line() const;
@@ -248,17 +230,15 @@ public:
     virtual void reset_algorithm() override;
     virtual void clear_algorithm() override;
 
-    virtual void form_associated_element_was_inserted() override;
-    virtual void form_associated_element_was_removed(DOM::Node*) override;
-    virtual void form_associated_element_was_moved(GC::Ptr<DOM::Node>) override;
-    virtual void form_associated_element_form_owner_changed() override;
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void inserted() override;
+    virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
+    virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
+
+    // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
+    void form_owner_changed();
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
-
-    // ^HTMLElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-label
-    virtual bool is_labelable() const override { return type_state() != TypeAttributeState::Hidden; }
 
     virtual Optional<ARIA::Role> default_role() const override;
 
@@ -323,7 +303,6 @@ public:
 
     virtual bool is_mutable() const override;
     virtual bool uses_button_layout() const override;
-    virtual bool is_devolvable_widget() const override;
     bool is_allowed_to_be_readonly() const;
 
 private:
@@ -513,7 +492,6 @@ private:
     // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
     GC::Ptr<FileAPI::FileList> m_selected_files;
 
-    TypeAttributeState m_type { TypeAttributeState::Text };
     Utf16String m_value;
 
     Utf16String m_last_src_value;

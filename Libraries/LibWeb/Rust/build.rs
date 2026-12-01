@@ -911,6 +911,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         "font-size",
         "font-size-adjust",
         "font-style",
+        "font-synthesis-small-caps",
         "font-synthesis-style",
         "font-synthesis-weight",
         "font-variant-alternates",
@@ -2573,6 +2574,8 @@ struct NodeClass {
     shell: Option<ShellInterface>,
     /// The steps that Rust has for the class, which its shell forwards to.
     forwarded_steps: Vec<ForwardedStep>,
+    /// Whether the shell has named properties, whose supported property names Rust works out.
+    has_named_properties: bool,
     /// Whether the shell of the class ends by including the handwritten {name}Inlines.h next to it, which holds the
     /// inline functions that need the class to be complete, which DOM/NodeClasses.json says with "inlines".
     has_inlines: bool,
@@ -2587,6 +2590,7 @@ enum ForwardedStep {
     Insertion,
     Removing,
     Moving,
+    PostConnection,
     ChildrenChanged,
     Adopting,
     ActivationBehavior,
@@ -2598,6 +2602,7 @@ impl ForwardedStep {
             "insertion steps" => Some(Self::Insertion),
             "removing steps" => Some(Self::Removing),
             "moving steps" => Some(Self::Moving),
+            "post-connection steps" => Some(Self::PostConnection),
             "children changed steps" => Some(Self::ChildrenChanged),
             "adopting steps" => Some(Self::Adopting),
             "activation behavior" => Some(Self::ActivationBehavior),
@@ -2611,6 +2616,7 @@ impl ForwardedStep {
             Self::Insertion => "NODE_CLASS_HAS_INSERTION_STEPS",
             Self::Removing => "NODE_CLASS_HAS_REMOVING_STEPS",
             Self::Moving => "NODE_CLASS_HAS_MOVING_STEPS",
+            Self::PostConnection => "NODE_CLASS_HAS_POST_CONNECTION_STEPS",
             Self::ChildrenChanged => "NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS",
             Self::Adopting => "NODE_CLASS_HAS_ADOPTING_STEPS",
             Self::ActivationBehavior => "NODE_CLASS_HAS_ACTIVATION_BEHAVIOR",
@@ -2641,11 +2647,18 @@ impl ForwardedStep {
                  DOM::RustFFI::rust_dom_run_class_moving_steps(this, is_subtree_root, old_ancestor.ptr());\n    \
                  }\n"
             }
+            Self::PostConnection => {
+                "    virtual void post_connection() override\n    \
+                 {\n        \
+                 Base::post_connection();\n        \
+                 DOM::RustFFI::rust_dom_run_class_post_connection_steps(this);\n    \
+                 }\n"
+            }
             Self::ChildrenChanged => {
                 "    virtual void children_changed(ChildrenChangedMetadata const& metadata) override\n    \
                  {\n        \
                  Base::children_changed(metadata);\n        \
-                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this);\n    \
+                 DOM::RustFFI::rust_dom_run_class_children_changed_steps(this, metadata.type == ChildrenChangedMetadata::Type::Removal ? metadata.node.ptr() : nullptr);\n    \
                  }\n"
             }
             Self::Adopting => {
@@ -2660,12 +2673,26 @@ impl ForwardedStep {
             Self::ActivationBehavior => {
                 "    virtual bool has_activation_behavior() const override\n    \
                  {\n        \
-                 return true;\n    \
+                 return DOM::RustFFI::rust_dom_has_activation_behavior(this);\n    \
                  }\n"
             }
         }
     }
 }
+
+/// The overrides of the Bindings::Wrappable functions of a shell with named properties, which forward to Rust.
+const NAMED_PROPERTY_FORWARDERS: &str = "    virtual bool is_supported_property_name(Utf16FlyString const& name) const override\n    \
+     {\n        \
+     return DOM::RustFFI::rust_dom_is_supported_property_name(this, name.raw_identity());\n    \
+     }\n\n    \
+     virtual Vector<Utf16FlyString> supported_property_names() const override\n    \
+     {\n        \
+     Vector<Utf16FlyString> names;\n        \
+     DOM::RustFFI::rust_dom_supported_property_names(this, &names, [](void* names, size_t name) {\n            \
+     static_cast<Vector<Utf16FlyString>*>(names)->append(Utf16FlyString::from_raw(name));\n        \
+     });\n        \
+     return names;\n    \
+     }\n";
 
 /// Whether the shell of a class of elements has an IDL interface of its own, which DOM/NodeClasses.json says by listing
 /// the class as "shell" or as "non-IDL shell" rather than with its subclasses.
@@ -2700,6 +2727,7 @@ fn collect_node_classes(
             _ => None,
         };
         let mut has_inlines = false;
+        let mut has_named_properties = false;
         let (subclasses, shell, forwarded_steps) = match subclasses {
             serde_json::Value::Object(subclasses) => (subclasses, None, Vec::new()),
             serde_json::Value::String(kind) if shell_kind(kind).is_some() => (&empty, shell_kind(kind), Vec::new()),
@@ -2711,9 +2739,12 @@ fn collect_node_classes(
                     .is_some() =>
             {
                 has_inlines = entries[1..].iter().any(|entry| entry.as_str() == Some("inlines"));
+                has_named_properties = entries[1..]
+                    .iter()
+                    .any(|entry| entry.as_str() == Some("named properties"));
                 let steps = entries[1..]
                     .iter()
-                    .filter(|entry| entry.as_str() != Some("inlines"))
+                    .filter(|entry| !matches!(entry.as_str(), Some("inlines" | "named properties")))
                     .map(|step| step.as_str().and_then(ForwardedStep::from_name))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| {
@@ -2738,6 +2769,7 @@ fn collect_node_classes(
             rust_owned,
             shell,
             forwarded_steps,
+            has_named_properties,
             has_inlines,
         });
         collect_node_classes(subclasses, Some(index), list)?;
@@ -2959,6 +2991,11 @@ fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), 
                 .forwarded_steps
                 .iter()
                 .map(|step| format!("\n{}", step.forwarder()))
+                .chain(
+                    class
+                        .has_named_properties
+                        .then(|| format!("\n{NAMED_PROPERTY_FORWARDERS}"))
+                )
                 .collect::<String>(),
             inlines = if class.has_inlines {
                 format!("\n#include <LibWeb/{}/{name}Inlines.h>\n", class.namespace)
@@ -3155,6 +3192,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "CollectionNames".to_string(),
         "RootedNodeListCore".to_string(),
         "SlotCore".to_string(),
+        "OptionCore".to_string(),
+        "SelectCore".to_string(),
         "ShadowRootCore".to_string(),
         "ToggleAttributeForce".to_string(),
         "LocatedNamespace".to_string(),
@@ -3226,6 +3265,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .rename
             .insert(rust_name.to_string(), cpp_name.to_string());
     }
+    // NB: C++ declares the table of the categories of HTML elements itself, whose length names the count of classes
+    //     that cbindgen does not see.
+    dom_config
+        .export
+        .exclude
+        .push("ladybird_html_element_categories".to_string());
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
         "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
     );
@@ -3262,6 +3307,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/prefix.rs"),
             manifest_dir.join("src/dom/range.rs"),
             manifest_dir.join("src/dom/range_contents.rs"),
+            manifest_dir.join("src/dom/rare_extras.rs"),
             manifest_dir.join("src/dom/remove.rs"),
             manifest_dir.join("src/dom/replace.rs"),
             manifest_dir.join("src/dom/clone.rs"),
@@ -3274,6 +3320,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
+            manifest_dir.join("src/html/attr_associated.rs"),
+            manifest_dir.join("src/html/button.rs"),
+            manifest_dir.join("src/html/data_list.rs"),
+            manifest_dir.join("src/html/dialog.rs"),
+            manifest_dir.join("src/html/form_controls.rs"),
+            manifest_dir.join("src/html/form.rs"),
+            manifest_dir.join("src/html/form_owner.rs"),
+            manifest_dir.join("src/html/frameset.rs"),
+            manifest_dir.join("src/html/gauges.rs"),
+            manifest_dir.join("src/html/hyperlink.rs"),
+            manifest_dir.join("src/html/label.rs"),
+            manifest_dir.join("src/html/option.rs"),
+            manifest_dir.join("src/html/options_collection.rs"),
+            manifest_dir.join("src/html/popover.rs"),
+            manifest_dir.join("src/html/select.rs"),
+            manifest_dir.join("src/html/selected_content.rs"),
             manifest_dir.join("src/html/summary.rs"),
             manifest_dir.join("src/html/template.rs"),
             manifest_dir.join("src/html/title.rs"),
@@ -3496,8 +3558,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     style_engine_config.namespaces = Some(vec!["Web".to_string(), "CSS".to_string(), "StyleEngineFFI".to_string()]);
     style_engine_config.export.include = vec![
         // Taken only by an entry of the boundary table, which cbindgen does not see.
-        "FfiFrameSetDimension".to_string(),
-        "FfiFrameSetBorder".to_string(),
         // Named by no exported signature: a replaced content input crosses as its raw values.
         "FfiReplacedContentInputKind".to_string(),
         "FfiReplacedContentInputPresent".to_string(),
@@ -3509,6 +3569,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "FfiFontResolutionRequest".to_string(),
         "FfiResolvedFont".to_string(),
         "FontResolutionFeatureInput".to_string(),
+        // Record demands cross as their raw values, as rustc assumes a narrower parameter arrives zero-extended.
+        "FfiRecordDemand".to_string(),
+        "FfiPseudoElementRecordDemand".to_string(),
+        "FfiDemandedPseudoElement".to_string(),
     ];
     // A published effect's composite operation is the one the animation sampler composes with.
     style_engine_config.export.rename.insert(

@@ -1508,9 +1508,6 @@ public:
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
 
-    void add_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-    void remove_form_associated_element_with_form_attribute(HTML::FormAssociatedElement&);
-
     HTML::RadioButtonGroupRegistry& ensure_radio_button_group_registry();
 
     bool design_mode_enabled_state() const { return m_design_mode_enabled; }
@@ -1633,23 +1630,6 @@ public:
 
     OrderedHashTable<GC::Ref<Element>> const& top_layer_elements() const { return m_top_layer_elements; }
     bool top_layer_pending_removals_contains(GC::Ref<Element> element) const { return m_top_layer_pending_removals.contains(element); }
-
-    // AD-HOC: These lists are managed dynamically instead of being generated as needed.
-    // Spec issue: https://github.com/whatwg/html/issues/11007
-    Vector<GC::Ref<HTML::HTMLElement>>& showing_auto_popover_list() { return m_showing_auto_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>>& showing_hint_popover_list() { return m_showing_hint_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>> const& showing_auto_popover_list() const { return m_showing_auto_popover_list; }
-    Vector<GC::Ref<HTML::HTMLElement>> const& showing_hint_popover_list() const { return m_showing_hint_popover_list; }
-
-    GC::Ptr<HTML::HTMLElement> topmost_auto_or_hint_popover();
-
-    void set_popover_pointerdown_target(GC::Ptr<HTML::HTMLElement> target) { m_popover_pointerdown_target = target; }
-    GC::Ptr<HTML::HTMLElement> popover_pointerdown_target() { return m_popover_pointerdown_target; }
-
-    Vector<GC::Ref<HTML::HTMLDialogElement>>& open_dialogs_list() { return m_open_dialogs_list; }
-
-    void set_dialog_pointerdown_target(GC::Ptr<HTML::HTMLDialogElement> target) { m_dialog_pointerdown_target = target; }
-    GC::Ptr<HTML::HTMLDialogElement> dialog_pointerdown_target() { return m_dialog_pointerdown_target; }
 
     size_t transition_generation() const { return m_transition_generation; }
     void begin_style_stabilization_epoch();
@@ -1910,7 +1890,7 @@ public:
     QuerySelectorResultCache& query_selector_result_cache();
 
     // Whether the aria-labelledby or aria-describedby of an element in the tree of root references id.
-    bool tree_references_id_from_aria(Node const& root, Utf16FlyString const& id) const;
+    bool tree_references_element_from_aria(Node const& root, Element const&) const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
@@ -2535,8 +2515,6 @@ private:
     bool m_ready_to_run_scripts { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
 
-    Vector<HTML::FormAssociatedElement*> m_form_associated_elements_with_form_attribute;
-
     GC::Ptr<HTML::RadioButtonGroupRegistry> m_radio_button_group_registry;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
@@ -2621,14 +2599,6 @@ private:
     OrderedHashTable<GC::Ref<Element>> m_top_layer_elements;
     OrderedHashTable<GC::Ref<Element>> m_top_layer_pending_removals;
     Vector<GC::Ref<Element>> m_elements_with_pending_top_layer_membership_change;
-
-    Vector<GC::Ref<HTML::HTMLElement>> m_showing_auto_popover_list;
-    Vector<GC::Ref<HTML::HTMLElement>> m_showing_hint_popover_list;
-
-    GC::Ptr<HTML::HTMLElement> m_popover_pointerdown_target;
-
-    Vector<GC::Ref<HTML::HTMLDialogElement>> m_open_dialogs_list;
-    GC::Ptr<HTML::HTMLDialogElement> m_dialog_pointerdown_target;
 
     // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
     HTML::HTMLParser::AllowDeclarativeShadowRoots m_allow_declarative_shadow_roots { HTML::HTMLParser::AllowDeclarativeShadowRoots::No };
@@ -2728,11 +2698,12 @@ private:
 
     // The ids that aria-labelledby and aria-describedby reference in a tree, validated lazily against the tree's
     // dom_tree_version. Computing accessible names asks this for the parent and the ancestors of every text node.
-    struct IdsReferencedFromAria {
+    struct ElementsReferencedFromAria {
         u64 dom_tree_version { 0 };
         HashTable<Utf16FlyString> ids;
+        HashTable<UniqueNodeID> explicitly_set_elements;
     };
-    mutable GC::WeakHashMap<Node, IdsReferencedFromAria> m_ids_referenced_from_aria;
+    mutable GC::WeakHashMap<Node, ElementsReferencedFromAria> m_elements_referenced_from_aria;
 
     // https://fullscreen.spec.whatwg.org/#list-of-pending-fullscreen-events
     Vector<PendingFullscreenEvent> m_pending_fullscreen_events;

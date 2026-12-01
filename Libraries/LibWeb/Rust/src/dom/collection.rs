@@ -41,6 +41,8 @@ use super::node_class::NodeClassId;
 use super::node_core::COLLECTION_ATTRIBUTE_TYPE_COUNT;
 use super::node_core::NodeMember;
 use super::node_ref::NodeRef;
+use super::rare_extras::ensure_rare_extras;
+use super::rare_extras::rare_extras;
 use super::strings::FlyStringField;
 use super::strings::OptionalFlyStringField;
 use super::strings::equals_ignoring_ascii_case;
@@ -48,6 +50,8 @@ use super::strings::units_equal_ascii;
 use super::tree_version::dom_tree_version;
 use super::tree_version::last_stamp;
 use super::tree_version::take_next_stamp;
+use crate::html::form_owner::is_listed;
+use crate::html::option;
 use crate::html::table;
 use crate::stage::MainThread;
 
@@ -113,6 +117,19 @@ pub enum CollectionFilter {
     /// The rows of a table, in the order of its rows collection rather than in tree order, see html/table.rs.
     /// https://html.spec.whatwg.org/multipage/tables.html#dom-table-rows
     TableRows,
+    /// The listed elements, which the elements attribute of a fieldset element matches.
+    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-fieldset-elements
+    ListedElements,
+    /// The option elements whose cached nearest ancestor select element is the root, which the options attribute of a
+    /// select element matches.
+    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-options
+    SelectOptions,
+    /// The option elements whose cached nearest ancestor select element is the root and whose selectedness is true,
+    /// which the selectedOptions attribute of a select element matches. NB: No tree version counts a change to the
+    ///     selectedness of an option, so C++ has the collection find its nodes again as the document's option
+    ///     selectedness version changes.
+    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedoptions
+    SelectedOptions,
 }
 
 impl CollectionFilter {
@@ -137,6 +154,9 @@ impl CollectionFilter {
                 | Self::CellElements
                 | Self::TBodyElements
                 | Self::TableRows
+                | Self::ListedElements
+                | Self::SelectOptions
+                | Self::SelectedOptions
         )
     }
 }
@@ -374,6 +394,12 @@ pub struct CollectionCell {
 }
 
 impl CollectionCell {
+    /// https://dom.spec.whatwg.org/#concept-collection
+    #[inline(always)]
+    pub(crate) fn root(&self) -> NodeRef {
+        self.core().root()
+    }
+
     #[inline(always)]
     fn core(&self) -> &CollectionCore {
         // SAFETY: Every HTMLCollection and LiveNodeList embeds its core COLLECTION_CORE_OFFSET bytes into its cell, which
@@ -443,7 +469,10 @@ fn element_matches(collection: &CollectionCell, element: Element<'_>) -> bool {
         | CollectionFilter::RowElements
         | CollectionFilter::CellElements
         | CollectionFilter::TBodyElements
-        | CollectionFilter::TableRows => unreachable!("the filter is a named one"),
+        | CollectionFilter::TableRows
+        | CollectionFilter::ListedElements
+        | CollectionFilter::SelectOptions
+        | CollectionFilter::SelectedOptions => unreachable!("the filter is a named one"),
         CollectionFilter::QualifiedName => qualified_name() == name().raw_identity(),
         CollectionFilter::QualifiedNameInHtmlDocument => {
             // NB: An element is in the HTML namespace exactly when it is an HTMLElement.
@@ -505,8 +534,17 @@ fn builtin_filter_matches(main_thread: &MainThread<'_>, collection: &CollectionC
         CollectionFilter::CellElements => node.class_id() == NodeClassId::HTMLTableCellElement,
         CollectionFilter::TBodyElements => units_equal_ascii(element().local_name().units(), "tbody"),
         CollectionFilter::TableRows => unreachable!("a table's rows are found in an order of their own"),
+        CollectionFilter::ListedElements => is_listed(node),
+        CollectionFilter::SelectOptions => is_option_of_select(node, core.root()),
+        CollectionFilter::SelectedOptions => is_option_of_select(node, core.root()) && option::selectedness(node),
         _ => element_matches(collection, element()),
     }
+}
+
+/// Whether `node` is an option element whose cached nearest ancestor select element is `select`.
+#[inline(always)]
+fn is_option_of_select(node: NodeRef, select: NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLOptionElement && option::cached_nearest_ancestor_select(node) == Some(select)
 }
 
 /// The node after `node` in tree order that is in the scope of `core`, or none after the last.
@@ -591,7 +629,7 @@ fn find_backward(
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-length
 /// https://dom.spec.whatwg.org/#dom-nodelist-length
 #[inline(always)]
-fn length(main_thread: &mut MainThread<'_>, collection: &CollectionCell) -> u32 {
+pub(crate) fn length(main_thread: &mut MainThread<'_>, collection: &CollectionCell) -> u32 {
     let core = collection.core();
     if core.versions_are_current(main_thread) && core.length.get() != COLLECTION_LENGTH_UNKNOWN {
         return core.length.get();
@@ -637,7 +675,7 @@ fn count(main_thread: &mut MainThread<'_>, collection: &CollectionCell) -> u32 {
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-item
 /// https://dom.spec.whatwg.org/#dom-nodelist-item
 #[inline(always)]
-fn item(main_thread: &mut MainThread<'_>, collection: &CollectionCell, index: u32) -> Option<NodeRef> {
+pub(crate) fn item(main_thread: &mut MainThread<'_>, collection: &CollectionCell, index: u32) -> Option<NodeRef> {
     let core = collection.core();
     // NB: Asking for the nodes in turn asks for the cursor's node or the one after it.
     if core.versions_are_current(main_thread)
@@ -903,10 +941,6 @@ pub unsafe extern "C" fn rust_dom_collection_versions_are_current(collection: &C
     collection.core().versions_are_current(&main_thread)
 }
 
-/// Where Node::RareData keeps the collections its node keeps, in bytes from its start, right after the registered
-/// observer list, which Node.cpp asserts.
-pub const RARE_DATA_CACHED_COLLECTIONS_OFFSET: usize = 24;
-
 /// A field that holds an HTMLCollection, laid out as C++'s GC::Member<DOM::HTMLCollection>.
 #[repr(transparent)]
 struct CollectionMember(Cell<u32>);
@@ -921,19 +955,36 @@ pub struct CachedCollection {
 }
 
 /// The collections a node keeps, which it returns again whenever it is asked for one with the same filter, as attributes
-/// that return the same object each time do, in a buffer Rust allocates, laid out as Node::RareData keeps them: the
-/// entries, followed by one whose collection is null, which ends them. Each filter is the root's own, so the node keeps
-/// one collection with each. Only Rust writes the list, and C++ has Rust free the buffer as it destroys the rare data.
-/// The node keeps its collections alive, and they keep it alive in turn.
+/// that return the same object each time do, in a buffer Rust allocates: the entries, followed by one whose collection
+/// is null, which ends them. Each filter is the root's own, so the node keeps one collection with each. The list lives
+/// in the extras of the node's rare data, see rare_extras.rs, which free the buffer with it. The node keeps its
+/// collections alive, and they keep it alive in turn.
 // NB: Other engines keep a map of the collections of a node by their type in its rare data, as WebKit's NodeListsNodeData
 //     and Blink's NodeListsNodeData do, so that the nodes that have none spend no memory on them.
-#[repr(C)]
-pub struct CachedCollections {
+pub(crate) struct CachedCollections {
     entries: Cell<*mut CachedCollection>,
 }
 
-const _: () = assert!(size_of::<CachedCollections>() == 8 && align_of::<CachedCollections>() == 8);
 const _: () = assert!(size_of::<CachedCollection>() == 8);
+
+impl Default for CachedCollections {
+    fn default() -> Self {
+        Self {
+            entries: Cell::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+impl Drop for CachedCollections {
+    fn drop(&mut self) {
+        let count = self.entries().len();
+        let entries = self.entries.replace(core::ptr::null_mut());
+        if !entries.is_null() {
+            // SAFETY: The buffer is a boxed slice of `count` entries and the one that ends them.
+            drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(entries, count + 1)) });
+        }
+    }
+}
 
 // SAFETY: Visits the collection of every entry in place, in the buffer that the node owns, which only finding a
 //         collection that the node does not keep yet reallocates, never a finalizer or sweep callback.
@@ -1025,21 +1076,6 @@ impl CachedCollections {
     }
 }
 
-/// Frees the buffer of `collections`, for Node::RareData's destructor.
-///
-/// # Safety
-///
-/// Nothing may read the list after this.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_cached_collections_destroy(collections: &CachedCollections) {
-    let count = collections.entries().len();
-    let entries = collections.entries.replace(core::ptr::null_mut());
-    if !entries.is_null() {
-        // SAFETY: The buffer is a boxed slice of `count` entries and the one that ends them.
-        drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(entries, count + 1)) });
-    }
-}
-
 /// The collection rooted at `root` with the filter `filter`, one that the root keeps, which it makes the first time it
 /// is asked for it, with the scope that the filter has for such a collection.
 pub(crate) fn cached_collection(
@@ -1047,7 +1083,7 @@ pub(crate) fn cached_collection(
     root: NodeRef,
     filter: CollectionFilter,
 ) -> NonNull<CollectionCell> {
-    if let Some(collection) = root.rare_data().cached_collections().and_then(|list| list.find(filter)) {
+    if let Some(collection) = rare_extras(root).and_then(|extras| extras.collections.find(filter)) {
         return collection;
     }
     make_cached_collection(main_thread, root, filter)
@@ -1078,11 +1114,9 @@ fn make_cached_collection(
     root: NodeRef,
     filter: CollectionFilter,
 ) -> NonNull<CollectionCell> {
-    hooks::ensure_rare_data(main_thread, root);
     let collection = hooks::create_collection(main_thread, root, filter.scope_of_cached_collection(), filter);
-    root.rare_data()
-        .cached_collections()
-        .expect("a node has rare data once it was ensured")
+    ensure_rare_extras(main_thread, root)
+        .collections
         .push(filter, collection);
     collection
 }

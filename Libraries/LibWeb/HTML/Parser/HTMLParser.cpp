@@ -405,8 +405,7 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for_rust_parser(Utf16FlyString 
         if (html_element && html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
             if ((!html_element->is_listed() || !html_element->has_attribute(HTML::AttributeNames::form))
                 && &intended_parent.root() == &form_element->root()) {
-                html_element->set_form(form_element.ptr());
-                html_element->set_parser_inserted({});
+                DOM::RustFFI::rust_html_associate_with_parser_form(html_element, form_element.ptr());
             }
         }
     }
@@ -1357,8 +1356,10 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
         if (html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
             // 20. If element is a resettable element and not a form-associated custom element, then invoke its reset algorithm.
             //     (This initializes the element's value and checkedness based on the element's attributes.)
+            // NB: libweb_rust invokes the reset algorithm, which the class of the element defines in either language, see
+            //     Rust/src/html/form_controls.rs.
             if (html_element->is_resettable())
-                html_element->reset_algorithm();
+                DOM::RustFFI::rust_html_run_reset_algorithm(html_element);
         }
     }
 
@@ -1582,17 +1583,19 @@ public:
             case RustFfiHtmlFragmentOperationKind::OpenElement:
             case RustFfiHtmlFragmentOperationKind::AppendVoidElement: {
                 auto element = MUST(DOM::create_element(document, Utf16FlyString::from_raw(operation.tag_name), Namespace::HTML, {}, {}, false, registry));
-                element->ensure_attribute_capacity(operation.length);
-                for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
-                    auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
-                    auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
-                        return utf16_string_from_span(code_units, is_ascii);
-                    });
-                    element->append_attribute(DOM::QualifiedName { attribute_name(attribute), {}, {} }, move(value));
+                if (operation.length > 0) {
+                    element->ensure_attribute_capacity(operation.length);
+                    for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
+                        auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
+                        auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
+                            return utf16_string_from_span(code_units, is_ascii);
+                        });
+                        element->append_attribute(DOM::QualifiedName { attribute_name(attribute), {}, {} }, move(value));
+                    }
                 }
                 auto& html_element = as<HTMLElement>(*element);
                 if (html_element.is_form_associated_element() && html_element.is_resettable())
-                    html_element.reset_algorithm();
+                    DOM::RustFFI::rust_html_run_reset_algorithm(&html_element);
                 append(element);
                 if (operation.kind == RustFfiHtmlFragmentOperationKind::OpenElement)
                     parents.append(element);
@@ -2944,7 +2947,7 @@ extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
     // AD-HOC: The Rust tree builder flushes buffered text before invoking this hook, so the option's content is
     // up-to-date before cloning.
     if (auto* option_element = as_if<HTML::HTMLOptionElement>(node_from_html_parser_ffi(element)))
-        MUST(option_element->maybe_clone_into_selectedcontent());
+        DOM::RustFFI::rust_html_option_maybe_clone_into_selectedcontent(option_element);
 }
 
 extern "C" void ladybird_html_parser_set_script_source_line(void* parser, size_t element, size_t source_line_number)

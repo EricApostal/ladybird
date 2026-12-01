@@ -231,12 +231,11 @@ public:
 
     bool cannot_navigate() const;
 
-    HTML::HTMLHyperlinkElementUtils const* created_hyperlink() const;
     bool creates_a_hyperlink() const;
+    Utf16String hyperlink_href() const;
     void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
     void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
-    void activate_the_hyperlink(Event const&);
 
     Utf16String advisory_information() const;
 
@@ -696,6 +695,9 @@ public:
     bool should_indicate_focus() const;
     virtual bool is_focusable() const override;
 
+    // https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
+    virtual Optional<URL::Origin> extract_an_origin() const override;
+
     Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
     Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
 
@@ -936,6 +938,10 @@ public:
     // Unregisters the anchor names this element registered in the tree scope `tree_root` is the root of.
     void unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root);
 
+    // The state the element's class keeps in its core, which libweb_rust reads and writes, see
+    // Rust/src/dom/element_core.rs.
+    u8 class_state() const { return m_element_core.class_state; }
+
 protected:
     // The presentational hints of the classes whose steps are in C++, see Rust/src/dom/element_steps.rs, which
     // attribute_is_presentational_hint() and append_presentational_hints() run.
@@ -948,6 +954,8 @@ protected:
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
+
+    void set_class_state(u8 state) { m_element_core.class_state = state; }
 
     bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
     void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
@@ -983,9 +991,11 @@ protected:
 
     struct RareData;
 
+public:
+    void bump_dom_tree_version_for_attribute_change();
+
 private:
     void publish_implicit_anchor_element();
-    void bump_dom_tree_version_for_attribute_change();
     void clear_custom_highlight_styles();
 
     void install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);

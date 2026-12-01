@@ -251,6 +251,7 @@ public:
     bool is_html_anchor_element() const { return fast_is<HTML::HTMLAnchorElement>(); }
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
     bool is_html_body_element() const { return fast_is<HTML::HTMLBodyElement>(); }
+    bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
     bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
     bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
     bool is_html_media_element() const { return fast_is<HTML::HTMLMediaElement>(); }
@@ -352,7 +353,7 @@ public:
 
     GC::Ptr<Document> owner_document() const;
 
-    HTML::HTMLHyperlinkElementUtils const* enclosing_link_element() const;
+    Element const* enclosing_link_element() const;
     HTML::HTMLElement const* enclosing_html_element() const;
 
     Utf16String child_text_content() const;
@@ -627,10 +628,10 @@ protected:
         //     Rust/src/dom/mutation_observers.rs.
         RustFFI::RegisteredObserverList registered_observer_list {};
 
-        // The collections the node keeps, by their filters.
-        // NB: libweb_rust owns and traces the list, at RustFFI::RARE_DATA_CACHED_COLLECTIONS_OFFSET, see
-        //     Rust/src/dom/collection.rs.
-        RustFFI::CachedCollections cached_collections {};
+        // The state Rust keeps for the node, such as the collections it keeps and its form owner.
+        // NB: libweb_rust owns and traces the extras, at RustFFI::RARE_DATA_EXTRAS_OFFSET, see
+        //     Rust/src/dom/rare_extras.rs.
+        RustFFI::RareExtrasField rust_extras {};
 
         Optional<String> webdriver_node_id;
 
@@ -792,21 +793,15 @@ struct CellConstructionHook<T> {
         using namespace Web::DOM::RustFFI;
         using DOM::Node;
         using IsSubtreeRoot = Node::IsSubtreeRoot;
-        // NB: A form-associated class has the steps of a form-associated element, which HTML::HTMLElement runs.
-        constexpr bool is_form_associated = [] {
-            if constexpr (requires { &T::is_form_associated_element; })
-                return !IsSame<decltype(&T::is_form_associated_element), bool (HTML::FormAssociatedElement::*)() const>;
-            else
-                return false;
-        }();
-
+        // NB: libweb_rust adds the steps of a form-associated element, which HTML::HTMLElement runs, to those of each
+        //     form-associated class.
         u16 steps = 0;
-        if (is_form_associated || !IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)(), void (HTML::HTMLElement::*)()>)
+        if (!IsOneOf<decltype(&T::inserted), void (Node::*)(), void (DOM::Element::*)(), void (HTML::HTMLElement::*)()>)
             steps |= NODE_CLASS_HAS_INSERTION_STEPS;
-        if (is_form_associated || !IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&), void (HTML::HTMLElement::*)(IsSubtreeRoot, Node*, Node&)>)
+        if (!IsOneOf<decltype(&T::removed_from), void (Node::*)(IsSubtreeRoot, Node*, Node&), void (DOM::Element::*)(IsSubtreeRoot, Node*, Node&), void (HTML::HTMLElement::*)(IsSubtreeRoot, Node*, Node&)>)
             steps |= NODE_CLASS_HAS_REMOVING_STEPS;
         // NB: The moving steps of DOM::Node tell the page of a body or frameset element.
-        if (is_form_associated || !IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>), void (HTML::HTMLElement::*)(IsSubtreeRoot, GC::Ptr<Node>)>
+        if (!IsOneOf<decltype(&T::moved_from), void (Node::*)(IsSubtreeRoot, GC::Ptr<Node>), void (DOM::Element::*)(IsSubtreeRoot, GC::Ptr<Node>), void (HTML::HTMLElement::*)(IsSubtreeRoot, GC::Ptr<Node>)>
             || DOM::node_class_id_is_a<HTML::HTMLBodyElement>(DOM::NodeClassTraits<T>::id) || DOM::node_class_id_is_a<HTML::HTMLFrameSetElement>(DOM::NodeClassTraits<T>::id))
             steps |= NODE_CLASS_HAS_MOVING_STEPS;
         if (!IsSame<decltype(&T::post_connection), void (Node::*)()>)
@@ -814,7 +809,7 @@ struct CellConstructionHook<T> {
         if constexpr (IsBaseOf<DOM::Element, T>) {
             using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
             using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-            if (is_form_associated || !IsOneOf<decltype(&T::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>)
+            if (!IsOneOf<decltype(&T::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>)
                 steps |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
             if (!IsSame<decltype(&T::is_presentational_hint), bool (DOM::Element::*)(Utf16FlyString const&) const>
                 || !IsSame<decltype(&T::apply_presentational_hints), void (DOM::Element::*)(Vector<CSS::StyleProperty>&) const>)
@@ -828,6 +823,10 @@ struct CellConstructionHook<T> {
             steps |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
+        if constexpr (IsBaseOf<HTML::HTMLElement, T>) {
+            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::FormAssociatedElement::*)()>)
+                steps |= NODE_CLASS_HAS_RESET_ALGORITHM;
+        }
         return steps;
     }
 

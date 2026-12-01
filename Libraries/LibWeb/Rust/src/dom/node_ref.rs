@@ -62,6 +62,7 @@ use super::prefix::AttrPrefix;
 use super::prefix::DocumentFragmentPrefix;
 use super::prefix::DocumentPrefix;
 use super::prefix::ElementPrefix;
+use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::prefix::ShadowRootPrefix;
@@ -124,7 +125,7 @@ impl NodeRef {
     ///
     /// `cell` must be a live node, which the caller keeps alive for as long as the reference is held.
     #[inline(always)]
-    pub(super) unsafe fn from_cell_unchecked(cell: NonNull<NodeCell>) -> Self {
+    pub(crate) unsafe fn from_cell_unchecked(cell: NonNull<NodeCell>) -> Self {
         Self { cell }
     }
 
@@ -310,7 +311,7 @@ impl NodeRef {
     /// The element's core, read for as long as the reference is borrowed, during which nothing may call into C++, or
     /// none for a node that is no element.
     #[inline(always)]
-    pub(super) fn element_core(&self) -> Option<&ElementCore> {
+    pub(crate) fn element_core(&self) -> Option<&ElementCore> {
         if !self.is_element() {
             return None;
         }
@@ -438,7 +439,7 @@ impl NodeRef {
 
     /// The node after this one in tree order that is a descendant of `root`, an inclusive ancestor of it, or none.
     #[inline(always)]
-    pub(super) fn next_in_subtree(self, root: NodeRef) -> Option<NodeRef> {
+    pub(crate) fn next_in_subtree(self, root: NodeRef) -> Option<NodeRef> {
         if let Some(first_child) = self.first_child() {
             return Some(first_child);
         }
@@ -462,6 +463,17 @@ impl NodeRef {
     pub(crate) unsafe fn payload<P: RustPayload>(&self) -> &P {
         // SAFETY: Guaranteed by the caller.
         unsafe { HTMLElementObjectWithPayload::<P>::payload_at(self.pinned_cell().cast()) }
+    }
+
+    /// The prefix of an HTML element, read for as long as the reference is borrowed, or none for a node that is no HTML
+    /// element.
+    #[inline(always)]
+    pub(crate) fn html_element_prefix(&self) -> Option<&HTMLElementPrefix> {
+        if !self.class_id().is_a(NodeClassId::HTMLElement) {
+            return None;
+        }
+        // SAFETY: Every HTML element starts with an HTMLElementPrefix, which HTMLElement.cpp asserts.
+        Some(unsafe { prefix_of::<HTMLElementPrefix, _>(self.pinned_cell()) })
     }
 
     /// The core of a slot, read for as long as the reference is borrowed, during which nothing may call into C++, or

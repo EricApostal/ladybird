@@ -19,6 +19,7 @@
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
@@ -87,7 +88,6 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -126,7 +126,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
-#include <LibHTTP/HTTP.h>
+#include <LibHTTP/ContentDisposition.h>
 
 namespace Web::HTML {
 
@@ -259,227 +259,6 @@ private:
 GC_DEFINE_ALLOCATOR(InternalNavigationResult);
 
 GC_DEFINE_ALLOCATOR(PopulateSessionHistoryEntryDocumentOutput);
-
-static Vector<StringView> split_content_disposition_parameters(StringView value)
-{
-    Vector<StringView> parameters;
-    bool in_quoted_string = false;
-    bool escaped = false;
-    size_t parameter_start = 0;
-
-    for (size_t i = 0; i < value.length(); ++i) {
-        auto ch = value[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-
-        if (in_quoted_string && ch == '\\') {
-            escaped = true;
-            continue;
-        }
-
-        if (ch == '"') {
-            in_quoted_string = !in_quoted_string;
-            continue;
-        }
-
-        if (ch != ';' || in_quoted_string)
-            continue;
-
-        parameters.append(value.substring_view(parameter_start, i - parameter_start).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both));
-        parameter_start = i + 1;
-    }
-
-    parameters.append(value.substring_view(parameter_start).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both));
-    return parameters;
-}
-
-static ByteString parse_content_disposition_parameter_value(StringView value)
-{
-    value = value.trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both);
-    if (!value.starts_with('"'))
-        return value;
-
-    StringBuilder builder;
-    bool escaped = false;
-    for (size_t i = 1; i < value.length(); ++i) {
-        auto ch = value[i];
-        if (escaped) {
-            builder.append(ch);
-            escaped = false;
-            continue;
-        }
-
-        if (ch == '\\') {
-            escaped = true;
-            continue;
-        }
-
-        if (ch == '"')
-            break;
-
-        builder.append(ch);
-    }
-    return builder.to_byte_string();
-}
-
-static Optional<ByteString> parse_content_disposition_extended_filename(StringView value)
-{
-    auto decoded_value = parse_content_disposition_parameter_value(value);
-    auto decoded_view = decoded_value.view();
-    auto first_separator = decoded_view.find('\'');
-    if (!first_separator.has_value())
-        return URL::percent_decode(decoded_view);
-
-    auto second_separator = decoded_view.find('\'', *first_separator + 1);
-    if (!second_separator.has_value())
-        return {};
-
-    return URL::percent_decode(decoded_view.substring_view(*second_separator + 1));
-}
-
-struct ContentDispositionInfo {
-    bool is_attachment { false };
-    Optional<ByteString> filename;
-};
-
-static ContentDispositionInfo parse_content_disposition(HTTP::HeaderList const& headers)
-{
-    auto header = headers.get("Content-Disposition"sv);
-    if (!header.has_value())
-        return {};
-
-    auto parameters = split_content_disposition_parameters(header->view());
-    if (parameters.is_empty())
-        return {};
-
-    ContentDispositionInfo info;
-    info.is_attachment = parameters.first().equals_ignoring_ascii_case("attachment"sv);
-
-    Optional<ByteString> filename;
-    Optional<ByteString> extended_filename;
-    for (size_t i = 1; i < parameters.size(); ++i) {
-        auto parameter = parameters[i];
-        auto equals_index = parameter.find('=');
-        if (!equals_index.has_value())
-            continue;
-
-        auto name = parameter.substring_view(0, *equals_index).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both);
-        auto value = parameter.substring_view(*equals_index + 1);
-        if (name.equals_ignoring_ascii_case("filename*"sv))
-            extended_filename = parse_content_disposition_extended_filename(value);
-        else if (name.equals_ignoring_ascii_case("filename"sv))
-            filename = parse_content_disposition_parameter_value(value);
-    }
-
-    info.filename = extended_filename.has_value() ? move(extended_filename) : move(filename);
-    return info;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#getting-the-suggested-filename
-static ByteString suggested_download_filename(URL::URL const& url, HTTP::HeaderList const& headers, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin)
-{
-    // 1. Let filename be the undefined value.
-    Optional<ByteString> filename;
-
-    // 2. If response has a `Content-Disposition` header, that header specifies the attachment disposition type,
-    //    and the header includes filename information, then let filename have the value specified by the header,
-    //    and jump to the step labeled sanitize below.
-    auto content_disposition = parse_content_disposition(headers);
-    if (content_disposition.is_attachment && content_disposition.filename.has_value()) {
-        filename = content_disposition.filename.value();
-        goto sanitize;
-    }
-
-    // NB: Steps 3 to 10 are enclosed in a scope, so the jumps below may bypass the variables declared here.
-    {
-        // 3. Let interface origin be the origin of the Document in which the download or navigate action resulting
-        //    in the download was initiated, if any.
-        // NB: The interface origin is provided by the caller.
-
-        // 4. Let response origin be the origin of the URL of response, unless that URL's scheme component is data,
-        //    in which case let response origin be the same as the interface origin, if any.
-        Optional<URL::Origin> response_origin = url.scheme() == "data"sv ? interface_origin : url.origin();
-
-        // 5. If there is no interface origin, then let trusted operation be true. Otherwise, let trusted operation
-        //    be true if response origin is the same origin as interface origin, and false otherwise.
-        auto trusted_operation = !interface_origin.has_value() || response_origin->is_same_origin(*interface_origin);
-
-        // 6. If trusted operation is true and response has a `Content-Disposition` header and that header includes
-        //    filename information, then let filename have the value specified by the header, and jump to the step
-        //    labeled sanitize below.
-        if (trusted_operation && content_disposition.filename.has_value()) {
-            filename = content_disposition.filename.value();
-            goto sanitize;
-        }
-
-        // 7. If the download was not initiated from a hyperlink created by an a or area element, or if the element
-        //    of the hyperlink from which it was initiated did not have a download attribute when the download was
-        //    initiated, or if there was such an attribute but its value when the download was initiated was the
-        //    empty string, then jump to the step labeled no proposed filename.
-        if (!proposed_filename.has_value() || proposed_filename->is_empty())
-            goto no_proposed_filename;
-
-        // 8. Let proposed filename have the value of the download attribute of the element of the hyperlink that
-        //    initiated the download at the time the download was initiated.
-        // NB: The proposed filename is provided by the caller.
-
-        // 9. If trusted operation is true, let filename have the value of proposed filename, and jump to the step
-        //    labeled sanitize below.
-        if (trusted_operation) {
-            filename = proposed_filename.value();
-            goto sanitize;
-        }
-
-        // 10. If response has a `Content-Disposition` header and that header specifies the attachment disposition
-        //     type, let filename have the value of proposed filename, and jump to the step labeled sanitize below.
-        if (content_disposition.is_attachment) {
-            filename = proposed_filename.value();
-            goto sanitize;
-        }
-    }
-
-    // 11. No proposed filename: If trusted operation is true, or if the user indicated a preference for having the
-    //     response in question downloaded, let filename have a value derived from the URL of response in an
-    //     implementation-defined manner, and jump to the step labeled sanitize below.
-no_proposed_filename:
-    // 12. Let filename be set to the user's preferred filename or to a filename selected by the user agent, and
-    //     jump to the step labeled sanitize below.
-    // NB: In both cases the filename is derived from the URL of the response. URLs with an opaque path, such as
-    //     data: URLs, do not contain a usable filename, so the default filename is used instead.
-    if (!url.has_an_opaque_path())
-        filename = url.basename();
-
-    // 13. Sanitize: Optionally, allow the user to influence filename. For example, a user agent could prompt the
-    //     user for a filename, potentially providing the value of filename as determined above as a default value.
-sanitize:
-
-    // 14. Adjust filename to be suitable for the local file system.
-    filename = sanitize_suggested_download_filename(filename.value_or({})).to_byte_string();
-
-    // FIXME: 15. If the platform conventions do not in any way use extensions to determine the types of file on
-    //        the file system, then return filename as the filename.
-
-    // FIXME: 16. Let claimed type be the type given by response's Content-Type metadata, if any is known. Let
-    //        named type be the type given by filename's extension, if any is known. For the purposes of this step, a
-    //        type is a mapping of a MIME type to an extension.
-
-    // FIXME: 17. If named type is consistent with the user's preferences (e.g., because the value of filename was
-    //        determined by prompting the user), then return filename as the filename.
-
-    // FIXME: 18. If claimed type and named type are the same type (i.e., the type given by response's Content-Type
-    //        metadata is consistent with the type given by filename's extension), then return filename as the filename.
-
-    // FIXME: 19. If the claimed type is known, then alter filename to add an extension corresponding to claimed
-    //        type. Otherwise, if named type is known to be potentially dangerous (e.g. it will be treated by the
-    //        platform conventions as a native executable, shell script, HTML application, or
-    //        executable-macro-capable document), then optionally alter filename to add a known-safe extension
-    //        (e.g. ".txt").
-
-    // 20. Return filename as the filename.
-    return filename.release_value();
-}
 
 static Optional<u64> response_content_length(HTTP::HeaderList const& headers)
 {
@@ -2145,43 +1924,6 @@ bool LocalNavigable::is_familiar_with(Navigable& other)
     return false;
 }
 
-// https://html.spec.whatwg.org/multipage/browsers.html#determining-navigation-params-policy-container
-static NonnullRefPtr<PolicyContainer> determine_navigation_params_policy_container(URL::URL const& response_url,
-    RefPtr<PolicyContainer> history_policy_container,
-    RefPtr<PolicyContainer> initiator_policy_container,
-    RefPtr<PolicyContainer> parent_policy_container,
-    RefPtr<PolicyContainer> response_policy_container)
-{
-    // 1. If historyPolicyContainer is not null, then:
-    if (history_policy_container) {
-        // FIXME: 1. Assert: responseURL requires storing the policy container in history.
-
-        // 2. Return a clone of historyPolicyContainer.
-        return history_policy_container->clone();
-    }
-
-    // 2. If responseURL is about:srcdoc, then:
-    if (response_url == URL::about_srcdoc()) {
-        // 1. Assert: parentPolicyContainer is not null.
-        VERIFY(parent_policy_container);
-
-        // 2. Return a clone of parentPolicyContainer.
-        return parent_policy_container->clone();
-    }
-
-    // 3. If responseURL is local and initiatorPolicyContainer is not null, then return a clone of initiatorPolicyContainer.
-    if (Fetch::Infrastructure::is_local_url(response_url) && initiator_policy_container)
-        return initiator_policy_container->clone();
-
-    // 4. If responsePolicyContainer is not null, then return responsePolicyContainer.
-    // FIXME: File a spec issue to say "a clone of" here for consistency
-    if (response_policy_container)
-        return response_policy_container->clone();
-
-    // 5. Return a new policy container.
-    return PolicyContainer::create();
-}
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#hand-off-to-external-software
 // FIXME: `resource` can also be a response: https://fetch.spec.whatwg.org/#concept-response
 static void hand_off_to_external_software(URL::URL const& resource, GC::Ref<LocalNavigable> navigable, SandboxingFlagSet sandboxing_flags, bool has_transient_activation, URL::Origin const& initiator_origin)
@@ -2242,7 +1984,6 @@ static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource
     Variant<SerializedPolicyContainer, DocumentState::Client> const& history_policy_container_variant,
     Optional<URL::URL> const& about_base_url,
     GC::Ptr<LocalNavigable> navigable,
-    SourceSnapshotParams const& source_snapshot_params,
     TargetSnapshotParams const& target_snapshot_params,
     UserNavigationInvolvement user_involvement,
     Optional<Utf16String> navigation_id,
@@ -2288,20 +2029,11 @@ static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource
     RefPtr<PolicyContainer> history_policy_container = history_policy_container_variant.visit(
         [&](SerializedPolicyContainer const& s) -> RefPtr<PolicyContainer> { return create_a_policy_container_from_serialized_policy_container(s); },
         [](DocumentState::Client) -> RefPtr<PolicyContainer> { return {}; });
-    RefPtr<PolicyContainer> policy_container;
-    if (navigable->container()) {
-        // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
-        //       We also use srcdoc to implement load_html() for top level navigables so we need to null check container
-        //       because it might be null.
-        policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, navigable->container_document()->policy_container(), {});
-    } else if (navigable->parent()) {
-        // NB: The container document is in another process. Only its iframe element's srcdoc attribute navigates the
-        //     navigable to about:srcdoc, so the container document is the source document, whose policy container the
-        //     source snapshot params hold.
-        policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, source_snapshot_params.source_policy_container, {});
-    } else {
-        policy_container = PolicyContainer::create();
-    }
+    // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
+    //       We also use srcdoc to implement load_html() for top level navigables, whose container state holds a new
+    //       policy container.
+    auto container_document_policy_container = create_a_policy_container_from_serialized_policy_container(navigable->container_state().document_policy_container);
+    auto policy_container = determine_navigation_params_policy_container(*response->url(), history_policy_container, {}, container_document_policy_container, {});
 
     // 7. Return a new navigation params, with
     //    id: navigationId
@@ -2578,15 +2310,21 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
         // history policy container: a clone of the oldDocState's history policy container if it is non-null; null otherwise
         // request referrer: oldDocState's request referrer
         // request referrer policy: oldDocState's request referrer policy
+        // initiator origin: oldDocState's initiator origin
         // origin: oldDocState's origin
+        // about base URL: oldDocState's about base URL
         // resource: oldDocState's resource
         // ever populated: oldDocState's ever populated
+        // was created via cross-origin redirects: oldDocState's was created via cross-origin redirects
         // navigable target name: oldDocState's navigable target name
+        // FIXME: A document state has no "was created via cross-origin redirects" to carry.
         auto new_doc_state = DocumentState::create(state_holder->navigable->page().client().allocate_cross_process_id());
         new_doc_state->set_history_policy_container(state_holder->history_policy_container);
         new_doc_state->set_request_referrer(state_holder->request_referrer);
         new_doc_state->set_request_referrer_policy(state_holder->request_referrer_policy);
+        new_doc_state->set_initiator_origin(state_holder->initiator_origin);
         new_doc_state->set_origin(state_holder->origin);
+        new_doc_state->set_about_base_url(state_holder->about_base_url);
         new_doc_state->set_resource(state_holder->resource);
         new_doc_state->set_ever_populated(state_holder->ever_populated);
         new_doc_state->set_navigable_target_name(state_holder->navigable_target_name);
@@ -2594,8 +2332,6 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
         //     entry still sends Sec-Fetch-Site:none for a URL the user agent supplied.
         new_doc_state->set_user_agent_initiated(state_holder->user_agent_initiated);
         state_holder->replacement_document_state = new_doc_state;
-        state_holder->initiator_origin = {};
-        state_holder->about_base_url = {};
 
         // 20. If locationURL's scheme is not an HTTP(S) scheme, then:
         if (!Fetch::Infrastructure::is_http_or_https_scheme(state_holder->location_url.value()->scheme())) {
@@ -2724,30 +2460,7 @@ static void create_navigation_params_by_fetching(
         request->set_body(document_resource.get<POSTResource>().request_body.value());
 
         // 3. Set `Content-Type` to documentResource's request content-type in request's header list.
-        auto request_content_type = [&]() {
-            switch (post_resource->request_content_type) {
-            case POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded:
-                return "application/x-www-form-urlencoded"sv;
-            case POSTResource::RequestContentType::MultipartFormData:
-                return "multipart/form-data"sv;
-            case POSTResource::RequestContentType::TextPlain:
-                return "text/plain"sv;
-            default:
-                VERIFY_NOT_REACHED();
-            }
-        }();
-
-        StringBuilder request_content_type_buffer;
-        if (!post_resource->request_content_type_directives.is_empty()) {
-            request_content_type_buffer.append(request_content_type);
-
-            for (auto const& directive : post_resource->request_content_type_directives)
-                request_content_type_buffer.appendff("; {}={}", directive.type, directive.value);
-
-            request_content_type = request_content_type_buffer.string_view();
-        }
-
-        auto header = HTTP::Header::isomorphic_encode("Content-Type"sv, request_content_type);
+        auto header = HTTP::Header::isomorphic_encode("Content-Type"sv, request_content_type_header_value(*post_resource));
         request->header_list()->append(move(header));
     }
 
@@ -2859,7 +2572,7 @@ static void create_navigation_params_by_fetching(
             .navigation_id = navigation_id,
             .container_document_csp_list = container_document
                 ? container_document->policy_container()->csp_list
-                : ContentSecurityPolicy::PolicyList { navigable->container_state().document_csp_list },
+                : ContentSecurityPolicy::PolicyList { navigable->container_state().document_policy_container.csp_list },
         });
     }
 
@@ -3054,7 +2767,7 @@ static void create_navigation_params_for_population(
                 document_state.origin,
                 document_state.history_policy_container,
                 document_state.about_base_url,
-                &navigable, source_snapshot_params, target_snapshot_params, user_involvement, navigation_id, navigation_timing_type));
+                &navigable, target_snapshot_params, user_involvement, navigation_id, navigation_timing_type));
         }
         // 2. Otherwise, if all of the following are true:
         //    - entry's URL's scheme is a fetch scheme; and
@@ -3524,7 +3237,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
         // 5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
         //    disposition type, then:
         else if (auto nav_params = navigation_params.get<GC::Ref<NavigationParams>>();
-            parse_content_disposition(*nav_params->response->header_list()).is_attachment) {
+            HTTP::parse_content_disposition(*nav_params->response->header_list()).is_attachment) {
             output->download_handled = handle_navigation_response_as_download(nav_params, source_allows_downloading, source_interface_origin);
             output->save_extra_document_state = false;
         }
@@ -3696,20 +3409,8 @@ void LocalNavigable::continue_navigation_after_population_dispatch(PreparedNavig
         // 2. Let policyContainer be the result of determining navigation params policy container given
         //    response's URL, null, sourcePolicyContainer, navigable's container document's policy container,
         //    and null.
-        RefPtr<PolicyContainer> parent_policy_container;
-        if (auto container_document = this->container_document())
-            parent_policy_container = container_document->policy_container();
-        else if (*response_url == URL::about_srcdoc() && parent() && source_policy_container) {
-            // NB: The container document is in another process. Only its iframe element's srcdoc attribute navigates
-            //     the navigable to about:srcdoc, so the container document is the source document.
-            parent_policy_container = source_policy_container;
-        } else if (*response_url == URL::about_srcdoc()) {
-            // NOTE: Specification assumes that only navigables corresponding to iframes can be navigated to about:srcdoc.
-            //       We also use srcdoc to implement load_html() for top level navigables so we need a policy container
-            //       because the navigable might not have a container.
-            parent_policy_container = PolicyContainer::create();
-        }
-        auto policy_container = determine_navigation_params_policy_container(*response_url, {}, source_policy_container, parent_policy_container, {});
+        auto container_document_policy_container = create_a_policy_container_from_serialized_policy_container(container_state().document_policy_container);
+        auto policy_container = determine_navigation_params_policy_container(*response_url, {}, source_policy_container, container_document_policy_container, {});
 
         // 3. Let finalSandboxFlags be the union of targetSnapshotParams's sandboxing flags and
         //    policyContainer's CSP list's CSP-derived sandboxing flags.
@@ -4489,8 +4190,9 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     VERIFY(history_handling == HistoryHandlingBehavior::Replace);
 
     // 2. If targetNavigable's ongoing navigation is no longer navigationId, then return.
-    // AD-HOC: Browsers return here only for a navigation that was stopped, not for one a later navigation superseded;
-    //         see https://github.com/whatwg/html/issues/12120. Stopping loading forgets the navigation's queued task.
+    // AD-HOC: Browsers return here only for a navigation that was stopped or that a form submission cancelled, not for
+    //         one any other later navigation superseded; see https://github.com/whatwg/html/issues/12120. Stopping
+    //         loading and planning a form submission's navigation forget the navigation's queued task.
     if (!m_queued_javascript_url_navigations.remove_first_matching([&](auto const& id) { return id == navigation_id; })) {
         finish_loading_without_navigation();
         return;
@@ -4889,7 +4591,7 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page> badge, Remot
         // NB: Like a document created in a child navigable, the stand-in's document inherits the insecure requests
         //     policy that the container's process reports for its node document.
         auto const& container_state = remote_navigable.replicated_state().container;
-        document->policy_container()->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        document->policy_container()->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
 
         page.ensure_compositor_host();
     }
@@ -6172,7 +5874,7 @@ void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScroll
     for (auto const& started_user_scroll : async_scroll_updates.started_user_scrolls)
         adopt_started_user_scroll(*document, started_user_scroll);
 
-    auto device_pixels_per_css_pixel = page().client().device_pixels_per_css_pixel();
+    auto page_device_pixels_per_css_pixel = page().client().device_pixels_per_css_pixel();
     bool adopted_any_scroll_offset = false;
     for (auto const& async_scroll_offset : async_scroll_updates.scroll_offsets) {
         auto& user_input_scroll_count = m_compositor_user_input_scroll_counts.ensure(async_scroll_offset.stable_node_id);
@@ -6187,6 +5889,9 @@ void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScroll
         if (async_scroll_offset.applied_scroll_request_id < last_scroll_request_id_for(async_scroll_offset.stable_node_id))
             continue;
 
+        auto device_pixels_per_css_pixel = async_scroll_offset.device_pixels_per_css_pixel;
+        if (!isfinite(device_pixels_per_css_pixel) || device_pixels_per_css_pixel <= 0)
+            device_pixels_per_css_pixel = page_device_pixels_per_css_pixel;
         auto css_scroll_offset = async_scroll_offset_to_css_pixels(async_scroll_offset.compositor_scroll_offset, device_pixels_per_css_pixel);
         bool has_in_flight_smooth_scroll = false;
         for (auto const& pending_operation : m_pending_async_scroll_operations) {
@@ -7523,10 +7228,10 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
 {
     // A screenshot that a lost Compositor process didn't take is taken once more, from the relaunched one.
-    render_screenshot_once(target, paint_config, [weak_this = GC::Weak { *this }, target, paint_config, callback = move(callback)](auto result) mutable {
+    render_screenshot_once(target, paint_config, origin, [weak_this = GC::Weak { *this }, target, paint_config, origin, callback = move(callback)](auto result) mutable {
         if (!weak_this || weak_this->has_been_destroyed()) {
             callback(result == Compositor::ScreenshotResult::Taken ? result : Compositor::ScreenshotResult::Failed);
             return;
@@ -7539,19 +7244,19 @@ void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintC
             callback(result);
             return;
         }
-        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, callback = move(callback)]() mutable {
+        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
             if (!weak_this || weak_this->has_been_destroyed()) {
                 callback(Compositor::ScreenshotResult::Failed);
                 return;
             }
-            weak_this->render_screenshot_once(move(target), paint_config, [callback = move(callback)](auto result) {
+            weak_this->render_screenshot_once(move(target), paint_config, origin, [callback = move(callback)](auto result) {
                 callback(result == Compositor::ScreenshotResult::CompositorLost ? Compositor::ScreenshotResult::Failed : result);
             });
         });
     });
 }
 
-void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
 {
     if (!has_compositor_context()) {
         callback(Compositor::ScreenshotResult::Failed);
@@ -7564,19 +7269,19 @@ void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, P
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        render_screenshot_of_painted_subtree(move(target), paint_config, move(callback));
+        render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, target = move(target), paint_config, callback = move(callback)]() mutable {
+    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
         if (!weak_this || weak_this->has_been_destroyed() || !weak_this->has_compositor_context()) {
             callback(Compositor::ScreenshotResult::Failed);
             return;
         }
-        weak_this->render_screenshot_of_painted_subtree(move(target), paint_config, move(callback));
+        weak_this->render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
     });
 }
 
-void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
 {
     // The compositor composes the display lists this process last published for the navigables of the subtree. A
     // descendant that has not painted since it changed, such as one whose document has just loaded, would be missing
@@ -7599,7 +7304,7 @@ void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bit
     }
     // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
     main_thread_event_loop().take_committed_frames_in();
-    compositor_context().request_screenshot(move(target), move(callback));
+    compositor_context().request_screenshot(move(target), origin, move(callback));
 }
 
 void LocalNavigable::abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID stable_node_id)

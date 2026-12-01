@@ -791,8 +791,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
                 Layout::publish_table_spans(*element);
-                if (auto* frameset = as_if<HTML::HTMLFrameSetElement>(*element))
-                    frameset->publish_layout_data();
+                if (is<HTML::HTMLFrameSetElement>(*element))
+                    DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
                     element->publish_size_container_query_facts();
             } else {
@@ -1553,7 +1553,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
             break;
         }
         auto number_size = input->number_input_size_in_characters();
-        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value());
+        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value(), input->should_apply_middle_ellipsis());
         return;
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {

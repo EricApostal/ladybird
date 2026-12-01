@@ -11,8 +11,11 @@ use super::attr::attr_value;
 use super::attr::same_namespace_and_local_name;
 use super::node::Node;
 use super::node::NodeCell;
+use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::slots::is_slot;
+use super::slots::slot_finds_slottables;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::units_equal;
@@ -248,9 +251,61 @@ pub unsafe extern "C" fn rust_dom_shadow_including_root(node: &NodeCell) -> &Nod
     unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
 }
 
+/// The parent of `node` in the flat tree, as the flat tree is built from the steps below: the node that appends it to
+/// the pending nodes, if any.
+/// https://drafts.csswg.org/css-shadow-1/#flat-tree
+pub(crate) fn flat_tree_parent(node: NodeRef) -> Option<NodeRef> {
+    // AD-HOC: A shadow root is not part of the flat tree, but some walks start at one. Continue them at the host, as its
+    //         shadow-including parent.
+    if node.is_shadow_root() {
+        return node.host();
+    }
+
+    // pending node is a slot
+    //     Find slottables for pending node, and append them to pending nodes, with pending node as their associated
+    //     parent.
+    if let Some(slot) = node.assigned_slot() {
+        return Some(slot);
+    }
+
+    //     If no slottables were found for pending node, instead append its children to pending nodes, with pending
+    //     node as their associated parent.
+    let parent = node.parent()?;
+    if is_slot(parent) {
+        return (!slot_finds_slottables(parent)).then_some(parent);
+    }
+
+    // pending node is a shadow host
+    //     Append the child nodes of the shadow root of the shadow tree it hosts to pending nodes, with pending node as
+    //     their associated parent.
+    if parent.is_shadow_root() {
+        return parent.host();
+    }
+
+    // NB: Only the first matching step applies, so a shadow host does not append its own children: a child of one that
+    //     no slot found above is not part of the flat tree.
+    if parent.shadow_root().is_some() {
+        return None;
+    }
+
+    // Otherwise,
+    //     Append the child nodes of pending node's light tree to pending nodes, with pending node as their associated
+    //     parent.
+    Some(parent)
+}
+
+/// The nearest ancestor of `node` in the flat tree that is an HTML element, if any.
+pub(crate) fn flat_tree_ancestor_html_element(node: NodeRef) -> Option<NodeRef> {
+    let mut ancestor = flat_tree_parent(node)?;
+    while !ancestor.class_id().is_a(NodeClassId::HTMLElement) {
+        ancestor = flat_tree_parent(ancestor)?;
+    }
+    Some(ancestor)
+}
+
 /// Whether `node` is a shadow-including inclusive descendant of `other`.
 /// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
-fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: NodeRef) -> bool {
+pub(crate) fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: NodeRef) -> bool {
     // A shadow-including inclusive descendant is an object or one of its shadow-including descendants.
     // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
     // An object A is a shadow-including descendant of an object B, if A is a descendant of B, or A's root is a shadow
@@ -498,6 +553,13 @@ pub(super) fn text_descendants(node: NodeRef) -> impl Iterator<Item = NodeRef> {
     })
 }
 
+/// https://dom.spec.whatwg.org/#concept-descendant-text-content
+pub(crate) fn descendant_text_content(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
+    // The descendant text content of a node node is the concatenation of the data of all the Text node descendants of
+    // node, in tree order.
+    concatenated_data(main_thread, text_descendants(node))
+}
+
 /// The raw word of a reference to the descendant text content of the node, which passes to the caller.
 /// https://dom.spec.whatwg.org/#concept-descendant-text-content
 ///
@@ -510,9 +572,7 @@ pub unsafe extern "C" fn rust_dom_descendant_text_content(node: &NodeCell) -> us
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    // The descendant text content of a node node is the concatenation of the data of all the Text node descendants of
-    // node, in tree order.
-    concatenated_data(&main_thread, text_descendants(node)).into_raw()
+    descendant_text_content(&main_thread, node).into_raw()
 }
 
 /// The raw word of a reference to the child text content of the node, which passes to the caller.
@@ -883,6 +943,12 @@ pub unsafe extern "C" fn rust_dom_is_before(node: &NodeCell, other: &NodeCell) -
     let main_thread = unsafe { main_thread() };
     // SAFETY: The nodes are live.
     let [node, other] = [node, other].map(|cell| unsafe { NodeRef::from_cell(cell, &main_thread) });
+    is_before(node, other)
+}
+
+/// Whether `node` is preceding `other`.
+/// https://dom.spec.whatwg.org/#concept-tree-preceding
+pub(crate) fn is_before(node: NodeRef, other: NodeRef) -> bool {
     // An object A is preceding an object B if A and B are in the same tree and A comes before B in tree order.
     node != other
         && compare_tree_positions(node, other, false, false)
