@@ -24,6 +24,8 @@ use super::collection::CollectionScope;
 use super::element_steps::FfiPresentationalHint;
 use super::event::EventRef;
 use super::event::RawEventRef;
+use super::event_target::EventTargetRef;
+use super::event_target::RawEventTargetRef;
 use super::mutation_observers::InterestedObserver;
 use super::mutation_observers::MutationRecordFacts;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
@@ -36,6 +38,7 @@ use super::range::RangeCell;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::traversal::NodeFilterCall;
+use crate::html::close_watcher::CloseWatcherManagerField;
 use crate::stage::MainThread;
 
 /// Whether a node a removing step runs for is the root of the subtree that is removed, laid out as C++'s
@@ -489,8 +492,6 @@ pub struct ElementStepHooks {
     /// See [`parse_and_serialize_url_with_fallback_base_url`].
     pub parse_and_serialize_url_with_fallback_base_url:
         unsafe extern "C" fn(document: RawNodeRef, url: usize, serialized: &mut usize) -> bool,
-    /// See [`restamp_frameset_layout`].
-    pub restamp_frameset_layout: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`navigable_container`].
     pub navigable_container: unsafe extern "C" fn(node: RawNodeRef) -> RawNullableNodeRef,
     /// See [`appropriate_template_contents_owner_document`].
@@ -539,6 +540,12 @@ pub struct ElementStepHooks {
     pub is_fully_active: unsafe extern "C" fn(document: RawNodeRef) -> bool,
     /// See [`clear_search_input_of_cancel_button`].
     pub clear_search_input_of_cancel_button: unsafe extern "C" fn(button: RawNodeRef) -> bool,
+    /// See [`constraint_flags`].
+    pub constraint_flags: unsafe extern "C" fn(element: RawNodeRef, wanted: u16) -> u16,
+    /// See [`set_input_value`].
+    pub set_input_value: unsafe extern "C" fn(exception: &mut HookException, input: RawNodeRef, value: usize) -> bool,
+    /// See [`before_stepping_by_user_interaction`].
+    pub before_stepping_by_user_interaction: unsafe extern "C" fn(input: RawNodeRef, value: usize) -> bool,
     /// See [`form_step`].
     pub form_step:
         unsafe extern "C" fn(target: RawNodeRef, step: FormStep, other: RawNullableNodeRef, flag: bool) -> bool,
@@ -584,12 +591,22 @@ pub struct ElementStepHooks {
         old_state_is_open: bool,
         source: RawNullableNodeRef,
     ) -> bool,
-    /// See [`establish_close_watcher`].
-    pub establish_close_watcher: unsafe extern "C" fn(element: RawNodeRef, kind: CloseWatcherKind) -> NonNull<c_void>,
-    /// See [`close_watcher_step`].
-    pub close_watcher_step: unsafe extern "C" fn(close_watcher: NonNull<c_void>, step: CloseWatcherStep),
+    /// See [`close_watcher_manager`].
+    pub close_watcher_manager: unsafe extern "C" fn(window: RawEventTargetRef) -> NonNull<CloseWatcherManagerField>,
+    /// See [`window_step`].
+    pub window_step: unsafe extern "C" fn(window: RawEventTargetRef, step: WindowStep) -> bool,
+    /// See [`fire_cancel_event`].
+    pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
+    /// See [`is_editable_or_editing_host`].
+    pub is_editable_or_editing_host: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`fullscreen_step`].
+    pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
+    /// See [`fullscreen_node`].
+    pub fullscreen_node: unsafe extern "C" fn(node: RawNodeRef, which: FullscreenNode) -> RawNullableNodeRef,
     /// See [`dialog_step`].
     pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep, flag: bool),
+    /// See [`top_layer_step`].
+    pub top_layer_step: unsafe extern "C" fn(node: RawNodeRef, step: TopLayerStep) -> bool,
     /// See [`bounding_client_rect_contains`].
     pub bounding_client_rect_contains: unsafe extern "C" fn(element: RawNodeRef, x: f64, y: f64) -> bool,
     /// See [`details_step`].
@@ -897,6 +914,50 @@ pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'
     unsafe { (hooks(main_thread).element_steps.clear_search_input_of_cancel_button)(button) }
 }
 
+/// What `element`, an input or textarea element, is suffering from, as the VALIDITY_* bits of
+/// html/constraint_validation.rs but for VALIDITY_CUSTOM_ERROR and the range and step bits of an input element, which
+/// C++ works out.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn constraint_flags(main_thread: &mut MainThread<'_>, element: NodeRef, wanted: u16) -> u16 {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.constraint_flags)(element, wanted) }
+}
+
+/// Sets the value of `input`, an input element, to `value`, as the setter of its value IDL attribute does, but for
+/// forgetting the undo history. Answers false where that threw, whose exception `exception` then holds.
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+///
+/// Allocates and changes the shadow tree of `input`, and can run script through the events of its user interface.
+#[inline]
+pub(crate) fn set_input_value(
+    main_thread: &mut MainThread<'_>,
+    exception: &mut HookException,
+    input: NodeRef,
+    value: ak::Utf16String,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element, the slot of the exception, and one
+    //         reference to the string.
+    unsafe { (hooks(main_thread).element_steps.set_input_value)(exception, input, value.into_raw()) }
+}
+
+/// Fires a cancelable beforeinput event at `input`, an input element whose value the user steps to `value`, and answers
+/// whether the stepping goes ahead: whether the event was not canceled, and left the node document of `input` fully
+/// active and `input` in its type attribute state and mutable.
+///
+/// Can run script, allocate and change the tree.
+#[inline]
+pub(crate) fn before_stepping_by_user_interaction(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: ak::Utf16String,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element and one reference to the string.
+    unsafe { (hooks(main_thread).element_steps.before_stepping_by_user_interaction)(input, value.into_raw()) }
+}
+
 /// A step that C++ takes for a form element or one of its controls, whose events, constraints and rendering C++ keeps,
 /// see [`form_step`].
 #[repr(u8)]
@@ -912,10 +973,6 @@ pub enum FormStep {
     /// Fires an event named invalid at the target, with the cancelable attribute initialized to true, and answers
     /// whether the event was not canceled.
     FireInvalidEvent,
-    /// Answers whether the target, a submittable element, is a candidate for constraint validation.
-    IsCandidateForConstraintValidation,
-    /// Answers whether the target, a submittable element, satisfies its constraints.
-    SatisfiesItsConstraints,
     /// Reports the problems with the constraints of the target to the user, and answers whether it did.
     ShowValidationMessage,
     /// Sets the user validity of the target, a submittable element, to the flag, where it has one.
@@ -1205,17 +1262,6 @@ pub(crate) fn fire_command_event(
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopoverStep {
-    /// Answers the element if it is in its node document's top layer, and null otherwise.
-    IsInTopLayer,
-    /// Adds the element to the top layer.
-    /// https://drafts.csswg.org/css-position-4/#add-an-element-to-the-top-layer
-    AddToTopLayer,
-    /// Requests the element to be removed from the top layer.
-    /// https://drafts.csswg.org/css-position-4/#request-an-element-to-be-removed-from-the-top-layer
-    RequestRemovalFromTopLayer,
-    /// Removes the element from the top layer immediately.
-    /// https://drafts.csswg.org/css-position-4/#remove-an-element-from-the-top-layer-immediately
-    RemoveFromTopLayerImmediately,
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
     /// Runs the popover focusing steps given the element.
@@ -1231,12 +1277,6 @@ pub enum PopoverStep {
     VisibilityStateChangedToShowing,
     /// Tells the style engine that the popover visibility state of the element is now hidden.
     VisibilityStateChangedToHidden,
-    /// Answers the element if its node document's top layer contains it, and null otherwise.
-    /// https://drafts.csswg.org/css-position-4/#document-top-layer
-    IsContainedInTopLayer,
-    /// Answers the element if its node document's pending top layer removals contain it, and null otherwise.
-    /// https://drafts.csswg.org/css-position-4/#document-pending-top-layer-removals
-    IsPendingTopLayerRemoval,
 }
 
 /// Runs `step` for `element`, with `node`, and answers what the step answers, or none.
@@ -1279,61 +1319,129 @@ pub(crate) fn fire_beforetoggle_event(
     }
 }
 
-/// What a close watcher that C++ establishes for an element does, see [`establish_close_watcher`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseWatcherKind {
-    /// The popover close watcher of an element, whose cancelAction is to return true, whose closeAction is to call
-    /// rust_html_popover_close_watcher_closed() with the element, and whose getEnabledState is to return true.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-close-watcher
-    Popover,
-    /// The close watcher of a dialog element, whose cancelAction given canPreventClose is to return the result of
-    /// firing an event named cancel at the dialog, with the cancelable attribute initialized to canPreventClose, whose
-    /// closeAction is to call rust_html_dialog_close_watcher_closed() with the dialog, and whose getEnabledState is to
-    /// return what rust_html_dialog_close_watcher_is_enabled() answers for the dialog.
-    /// https://html.spec.whatwg.org/multipage/interactive-elements.html#set-the-dialog-close-watcher
-    Dialog,
+/// The close watcher manager field of `window`, a Window, see html/close_watcher.rs.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn close_watcher_manager(
+    main_thread: &mut MainThread<'_>,
+    window: EventTargetRef,
+) -> NonNull<CloseWatcherManagerField> {
+    // SAFETY: The callback is called on the main thread with a live window.
+    unsafe { (hooks(main_thread).element_steps.close_watcher_manager)(window) }
 }
 
-/// The result of establishing a close watcher given the relevant global object of `element`, which acts as `kind`
-/// says, as the start of its cell.
-/// https://html.spec.whatwg.org/multipage/interaction.html#establish-a-close-watcher
+/// A step that C++ takes for a Window, see [`window_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowStep {
+    /// Answers whether the associated Document of the window is fully active.
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+    AssociatedDocumentIsFullyActive,
+    /// Answers whether the window has a navigable that has been destroyed, as that of a removed iframe is.
+    NavigableHasBeenDestroyed,
+    /// Answers whether the window has history-action activation.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#history-action-activation
+    HasHistoryActionActivation,
+    /// Consumes history-action user activation given the window.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#consume-history-action-user-activation
+    ConsumeHistoryActionUserActivation,
+}
+
+/// Runs `step` for `window`, a Window, and answers what the step answers, or false.
 ///
-/// Allocates. Runs no script, and leaves the tree as it is.
+/// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn establish_close_watcher(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    kind: CloseWatcherKind,
-) -> NonNull<c_void> {
+pub(crate) fn window_step(main_thread: &mut MainThread<'_>, window: EventTargetRef, step: WindowStep) -> bool {
+    // SAFETY: The callback is called on the main thread with a live window.
+    unsafe { (hooks(main_thread).element_steps.window_step)(window, step) }
+}
+
+/// Fires an event named cancel at `dialog`, a dialog element, with the cancelable attribute initialized to
+/// `cancelable`, and answers the result of firing it.
+///
+/// Can run script, allocate and change the tree.
+#[inline]
+pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRef, cancelable: bool) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.establish_close_watcher)(element, kind) }
+    unsafe { (hooks(main_thread).element_steps.fire_cancel_event)(dialog, cancelable) }
 }
 
-/// A step that C++ takes for a close watcher, see [`close_watcher_step`].
+/// Whether `element` is editable or an editing host.
+/// https://html.spec.whatwg.org/multipage/interaction.html#editing-host
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.is_editable_or_editing_host)(element) }
+}
+
+/// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseWatcherStep {
-    /// Destroys the close watcher.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-destroy
-    Destroy,
-    /// Requests to close the close watcher with false.
-    /// https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-request-close
-    RequestClose,
+pub enum FullscreenStep {
+    /// Has the style engine respond to the fullscreen flag of the element, which changed to the flag, and, where it
+    /// was set and the element is the Picture-in-Picture element, exits Picture-in-Picture.
+    /// https://w3c.github.io/picture-in-picture/#fullscreen
+    FullscreenFlagChanged,
+    /// Unsets the iframe fullscreen flag of the element, if it is an iframe element.
+    /// https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag
+    UnsetIframeFullscreenFlag,
+    /// Answers whether the element is an iframe element whose iframe fullscreen flag is set.
+    IframeFullscreenFlagIsSet,
+    /// Has the event loop run a rendering update for the document, whose list of pending fullscreen events grew.
+    RequestRenderingUpdate,
+    /// Fires an event named fullscreenchange, or webkitfullscreenchange where the flag is true, with its bubbles and
+    /// composed attributes set to true, at the node.
+    FireChangeEvent,
+    /// Fires an event named fullscreenerror, or webkitfullscreenerror where the flag is true, with its bubbles and
+    /// composed attributes set to true, at the node.
+    FireErrorEvent,
+    /// Runs the steps of exiting fullscreen that run in parallel, for the document, without a promise, resizing where
+    /// the flag is true.
+    /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
+    RunRemainingExitStepsInParallel,
 }
 
-/// Runs `step` for the close watcher whose cell starts at `close_watcher`.
+/// Runs `step` for `node`, with `flag`, and answers what the step answers, or false.
 ///
-/// Can run script, allocate and change the tree where the step requests to close the close watcher. Destroying it runs
-/// no script, and leaves the tree as it is.
+/// Can run script, allocate and change the tree where the step fires an event. The other steps run no script, and
+/// leave the tree as it is.
 #[inline]
-pub(crate) fn close_watcher_step(
+pub(crate) fn fullscreen_step(
     main_thread: &mut MainThread<'_>,
-    close_watcher: NonNull<c_void>,
-    step: CloseWatcherStep,
-) {
-    // SAFETY: The callback is called on the main thread with a live close watcher.
-    unsafe { (hooks(main_thread).element_steps.close_watcher_step)(close_watcher, step) }
+    node: NodeRef,
+    step: FullscreenStep,
+    flag: bool,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.fullscreen_step)(node, step, flag) }
+}
+
+/// A node that C++ finds for the fullscreen algorithms in Rust, see [`fullscreen_node`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenNode {
+    /// The container of the node navigable of the document, or null.
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    ContainerOfNodeNavigable,
+    /// The active document of the top-level traversable of the node navigable of the document, where this process
+    /// holds it, or null.
+    TopLevelDocument,
+}
+
+/// The node that `which` names for `node`, or none.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn fullscreen_node(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    which: FullscreenNode,
+) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.fullscreen_node)(node, which) }.into()
 }
 
 /// A step that C++ takes for a details element, whose internal shadow tree C++ builds and styles, see [`details_step`].
@@ -1364,6 +1472,33 @@ pub(crate) fn details_step(
 ) -> Option<NodeRef> {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.details_step)(details, step, flag) }.into()
+}
+
+/// A step that C++ takes for the top layer algorithms in Rust, see [`top_layer_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopLayerStep {
+    /// Has the style engine respond to the rendered in the top layer flag of the element, which changed: it records
+    /// the facts the layout tree build reads of the element, restyles what depends on the top layer boundary, and
+    /// moves the being activated state of the flat tree ancestors of the element up to the next top layer boundary.
+    RenderedInTopLayerChanged,
+    /// Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
+    MembershipChanged,
+    /// Tells the style engine that the top layer of the document changed.
+    TopLayerChanged,
+    /// Answers whether the element is rendered.
+    /// https://html.spec.whatwg.org/multipage/rendering.html#being-rendered
+    IsRendered,
+}
+
+/// Runs `step` for `node`, an element or, for TopLayerStep::TopLayerChanged, a document, and answers what the step
+/// answers, or false.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn top_layer_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: TopLayerStep) -> bool {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.top_layer_step)(node, step) }
 }
 
 /// A step that C++ takes for a dialog element, see [`dialog_step`].
@@ -1819,15 +1954,6 @@ pub(crate) fn parse_and_serialize_url_with_fallback_base_url(
             .parse_and_serialize_url_with_fallback_base_url)(document, url.raw_identity(), &mut serialized)
         .then(|| ak::Utf16String::from_raw_owned(serialized))
     }
-}
-
-/// Has the box of `element`, a frameset element, take the layout data it published last, where it has a box.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn restamp_frameset_layout(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.restamp_frameset_layout)(element) }
 }
 
 /// The container of the node navigable of the node document of `node`, if it has one.

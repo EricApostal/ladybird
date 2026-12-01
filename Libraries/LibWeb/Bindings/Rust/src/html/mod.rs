@@ -60,6 +60,8 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod close_watcher;
+#[cfg(not(test))]
 pub(crate) mod command_event;
 #[cfg(not(test))]
 pub(crate) mod data_transfer;
@@ -219,6 +221,8 @@ pub(crate) mod text_track_cue;
 pub(crate) mod toggle_event;
 #[cfg(not(test))]
 pub(crate) mod track_event;
+#[cfg(not(test))]
+pub(crate) mod validity_state;
 #[cfg(not(test))]
 pub(crate) mod video_playback_quality;
 #[cfg(not(test))]

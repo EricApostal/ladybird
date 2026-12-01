@@ -29,6 +29,7 @@ import sys
 # `file:name` -> why a per-copy instance is harmless: a cache of a pure function, per-thread scratch,
 # or a stub in a test binary.
 ALLOWED = {
+    "Libraries/LibGfx/Rust/src/path.rs:GLYPH_OUTLINE_CACHE": "per-thread memo of a pure function keyed by process-unique FontId and glyph_id; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/text_layout.rs:SHAPING_CACHE": "per-thread memo of a pure function; a second copy costs memory, never an answer",
     "Libraries/LibGfx/Rust/src/glyph_ink.rs:INK_EXTENT_DRAW_FUNCS": "immutable HarfBuzz callback table built once; each copy builds the same table, so a second copy costs one more, never an answer",
     "AK/Rust/src/stack.rs:LOWEST_ADDRESS": "per-thread cache of the thread's stack bounds; each copy finds the same bounds, so a second copy costs only another lookup",
@@ -159,6 +160,7 @@ RENDER_STATE_ALLOWED = {
     ),
     f"{RENDER_STATE_CRATE}/src/css/parser/value_parser.rs:INITIAL_VALUES": "per-thread cache of the initial values of longhands, parsed outside any document; every thread parses the same values",
     f"{RENDER_STATE_CRATE}/src/dom/dispatch.rs:HOOKS": "the table of the C++ callbacks of event dispatch, which C++ registers before any event exists and never changes after; only the main thread, which dispatches every event, calls through it",
+    f"{RENDER_STATE_CRATE}/src/html/close_watcher.rs:SCRIPT_OPS": "the table of the operations that the Rust bindings hand over with every internal close watcher they establish, before any close watcher acts as one, and which never changes; only the main thread, which runs every close watcher, calls through it",
     f"{RENDER_STATE_CRATE}/src/html/form_submission.rs:OPS": "the table of the entry list operations of the Rust bindings, which they register before any form exists and never change after; only the main thread, which constructs every entry list, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/hooks.rs:HOOKS": "the table of the DOM's C++ callbacks, which C++ registers before any node exists and never changes after; only the main thread, which owns the DOM, calls through it",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:TEXT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every Text node with",

@@ -131,10 +131,9 @@ pub(crate) enum LayoutChange {
     },
     /// A layout committed: the text find in page searches is mapped again.
     InvalidateSearchableText,
-    /// The frameset the row was built for published another layout: the row takes it, and lays out again where it
-    /// changed.
+    /// The frameset published another layout: the row it is bound to takes it, and lays out again where it changed.
     RestampFrameSetLayout {
-        node: NodeSlotId,
+        element: StyleNodeID,
     },
     /// The element the row was built for published other table spans: the row takes them, and lays out again where
     /// they changed.
@@ -337,7 +336,8 @@ impl LayoutChange {
                 }
             }
             Self::InvalidateSearchableText => arena.invalidate_searchable_text(),
-            Self::RestampFrameSetLayout { node } => {
+            Self::RestampFrameSetLayout { element } => {
+                let node = arena.bound_row(element);
                 if arena.slot_is_live(node) && arena.restamp_frameset_layout(node) {
                     arena.set_needs_layout_update(node, true);
                 }
@@ -403,6 +403,8 @@ pub(crate) enum LayoutWrite<'a> {
     PropagateRootStylesToViewport,
     /// Prepares every row of the subtree the row heads for leaving the layout tree.
     PrepareSubtreeForDetach { root: NodeSlotId },
+    /// Prepares the rows of the subtree `root` heads for leaving the layout tree, detaches it and frees it.
+    RetireSubtree { root: NodeSlotId },
 }
 
 /// What a write answers: whether the subtree it dropped was attached, and what it owes the host.
@@ -467,6 +469,14 @@ impl LayoutWrite<'_> {
             }
             Self::PrepareSubtreeForDetach { root } => {
                 super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
+                false
+            }
+            Self::RetireSubtree { root } => {
+                if arena.slot_is_live(root) {
+                    super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
+                    arena.detach_from_parent(root);
+                    host_calls.free_subtree(arena, root);
+                }
                 false
             }
         };
@@ -776,11 +786,6 @@ pub extern "C" fn render_state_set_owned_image_natural_size(
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_invalidate_searchable_text(host: &DocumentHost) {
     queue(host, LayoutChange::InvalidateSearchableText);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_restamp_frameset_layout(host: &DocumentHost, node: NodeSlotId) {
-    queue(host, LayoutChange::RestampFrameSetLayout { node });
 }
 
 #[unsafe(no_mangle)]

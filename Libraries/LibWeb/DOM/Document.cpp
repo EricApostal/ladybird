@@ -58,7 +58,6 @@
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/HighlightRegistry.h>
-#include <LibWeb/CSS/HypotheticalElement.h>
 #include <LibWeb/CSS/Invalidation/AdoptedStyleSheetInvalidator.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/LinkInvalidator.h>
@@ -190,7 +189,6 @@
 #include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/MessagePort.h>
@@ -315,11 +313,6 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/animations/animation.rs.
 void web_animation_dispatch_pending_animation_events(JSVM*, Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*);
-}
-
-void PendingFullscreenEvent::visit_edges(GC::Cell::Visitor& visitor) const
-{
-    visitor.visit(element);
 }
 
 void Document::PendingScrollEvent::visit_edges(GC::Cell::Visitor& visitor) const
@@ -935,8 +928,26 @@ void Document::mark_style_attribute_dirty(Element& element)
         m_elements_with_dirty_style_attributes.set(element);
 }
 
+void Document::mark_svg_presentation_attribute_style_dirty(SVG::SVGElement& element)
+{
+    if (element.is_connected())
+        m_elements_with_dirty_svg_presentation_attribute_style.set(element);
+}
+
+void Document::flush_dirty_svg_presentation_attribute_styles()
+{
+    if (m_elements_with_dirty_svg_presentation_attribute_style.is_empty())
+        return;
+    auto elements = move(m_elements_with_dirty_svg_presentation_attribute_style);
+    for (auto& element : elements) {
+        if (element.is_connected() && &element.document() == this)
+            element.publish_presentation_attribute_style();
+    }
+}
+
 void Document::synchronize_dirty_style_attributes()
 {
+    flush_dirty_svg_presentation_attribute_styles();
     // OPTIMIZATION: A style update synchronizes the style attribute of an element whose declarations script changed
     //               only for the selectors and attr()s of the style engine. Where none reads the attribute, it is
     //               synchronized as the DOM reads it, which tells the engine then, and the elements left out are
@@ -1200,10 +1211,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
 
     Animations::RustFFI::animations_document_animations_visit_edges(m_animations, &visitor, Animations::visit_host_cell);
 
-    for (auto& event : m_pending_fullscreen_events) {
-        visitor.visit(event.element);
-    }
-
     visitor.visit(m_adopted_style_sheets);
     visitor.visit(m_script_blocking_style_sheet_set);
 
@@ -1213,11 +1220,9 @@ void Document::visit_edges(Cell::Visitor& visitor)
     for (auto& view_transition : m_update_callback_queue)
         visitor.visit(view_transition);
 
-    visitor.visit(m_top_layer_elements);
     visitor.visit(m_elements_whose_assigned_slot_changed);
     visitor.visit(m_elements_whose_assigned_slot_change_flew_past);
     visitor.visit(m_picture_in_picture_element);
-    visitor.visit(m_top_layer_pending_removals);
     visitor.visit(m_elements_with_pending_top_layer_membership_change);
     visitor.visit(m_console_client);
     visitor.visit(m_previously_repainted_cursor_position);
@@ -1941,28 +1946,6 @@ GC::Ptr<HTML::HTMLTitleElement> Document::title_element()
     return title_element;
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
-Utf16FlyString Document::dir() const
-{
-    // The dir IDL attribute on Document objects must reflect the dir content attribute of the html
-    // element, if any, limited to only known values. If there is no such element, then the
-    // attribute must return the empty string and do nothing on setting.
-    if (auto html = html_element())
-        return html->dir();
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-dir
-void Document::set_dir(Utf16View dir)
-{
-    // The dir IDL attribute on Document objects must reflect the dir content attribute of the html
-    // element, if any, limited to only known values. If there is no such element, then the
-    // attribute must return the empty string and do nothing on setting.
-    if (auto html = html_element())
-        html->set_dir(dir);
-}
-
 void Document::update_has_mutation_listener()
 {
     auto& page = this->page();
@@ -2613,6 +2596,7 @@ bool Document::is_clean_for_layout_geometry_read(Layout::BegunRead const& read) 
     return m_has_completed_style_update
         && layout_is_up_to_date()
         && m_elements_with_dirty_style_attributes.is_empty()
+        && m_elements_with_dirty_svg_presentation_attribute_style.is_empty()
         && !style_computer().style_engine().has_pending_transaction(read)
         && !m_needs_media_rule_evaluation
         && !m_needs_animated_style_update
@@ -8744,19 +8728,9 @@ struct CompositorAnimationUpdatePass {
     Layout::BegunRead const& read;
     Layout::RustFFI::FfiViewportMapping viewport_mapping {};
     GC::RootVector<Animations::AnimationRef> animations;
-    GC::RootHashMap<GC::Ref<Layout::Node>, bool> previous_content_retention;
-    GC::RootHashTable<GC::Ref<Layout::Node>> retained_this_pass;
     GC::RootHashMap<GC::Ptr<Element>, CSSPixelRect> observation_target_rect_cache;
     GC::RootHashTable<GC::Ref<Element>> elements_with_intersection_observation_descendants;
     GC::RootHashTable<GC::Ref<Element>> elements_with_visibility_observation_descendants;
-    Vector<Compositing::RustFFI::NodeSlotId> layout_nodes_with_stale_forced_effects_layer;
-    Vector<Compositing::RustFFI::NodeSlotId> layout_nodes_with_stale_forced_background_color_frame;
-    // OPTIMIZATION: The slot indices of the stale lists above, and of the frames this pass kept, so that keeping a
-    //               frame does not scan the lists. A stale frame that this pass kept is no longer stale.
-    HashTable<u32> stale_forced_effects_layer_slots;
-    HashTable<u32> stale_forced_background_color_frame_slots;
-    HashTable<u32> kept_effects_layer_slots;
-    HashTable<u32> kept_background_color_frame_slots;
     // The target the keyframes of the compositor animation being built resolve their values against.
     Optional<AbstractElement> keyframe_target;
 
@@ -8771,31 +8745,6 @@ struct CompositorAnimationUpdatePass {
     }
 
     Layout::Node* node(Compositing::RustFFI::NodeSlotId slot) const { return document->layout_node_arena().node_if_live(read, slot); }
-
-    Vector<Compositing::RustFFI::NodeSlotId>& forced_frames(Animations::RustFFI::FfiCompositorFrameKind kind) const
-    {
-        return kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer ? document->m_layout_nodes_with_forced_compositor_effects_layer : document->m_layout_nodes_with_forced_compositor_background_color_frame;
-    }
-
-    HashTable<u32>& stale_forced_frame_slots(Animations::RustFFI::FfiCompositorFrameKind kind)
-    {
-        return kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer ? stale_forced_effects_layer_slots : stale_forced_background_color_frame_slots;
-    }
-
-    HashTable<u32>& kept_frame_slots(Animations::RustFFI::FfiCompositorFrameKind kind)
-    {
-        return kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer ? kept_effects_layer_slots : kept_background_color_frame_slots;
-    }
-
-    void take_forced_frames_as_stale()
-    {
-        layout_nodes_with_stale_forced_effects_layer = move(document->m_layout_nodes_with_forced_compositor_effects_layer);
-        layout_nodes_with_stale_forced_background_color_frame = move(document->m_layout_nodes_with_forced_compositor_background_color_frame);
-        for (auto slot : layout_nodes_with_stale_forced_effects_layer)
-            stale_forced_effects_layer_slots.set(slot.index);
-        for (auto slot : layout_nodes_with_stale_forced_background_color_frame)
-            stale_forced_background_color_frame_slots.set(slot.index);
-    }
 
     bool transform_subtree_is_clipped_outside(Element const& animated_target, CSSPixelRect const& root_bounds, IntersectionObserver::IntersectionObserver const* observer = nullptr, Layout::Node const* intersection_root = nullptr) const
     {
@@ -8812,18 +8761,13 @@ struct CompositorAnimationUpdatePass {
         return Layout::Node::slot_id(target_of(target).unsafe_layout_node(of(context).read));
     }
 
-    static void note_target_layout_node(void* context, Compositing::RustFFI::NodeSlotId slot)
+    static void set_retains_animated_content(void* context, Compositing::RustFFI::NodeSlotId slot, bool retains)
     {
-        auto& pass = of(context);
-        if (auto* layout_node = pass.node(slot))
-            pass.previous_content_retention.ensure(*layout_node, [&] { return layout_node->retains_compositor_animated_content(); });
-    }
-
-    static void note_retained_layout_node(void* context, Compositing::RustFFI::NodeSlotId slot)
-    {
-        auto& pass = of(context);
-        if (auto* layout_node = pass.node(slot))
-            pass.retained_this_pass.set(*layout_node);
+        auto* layout_node = of(context).node(slot);
+        if (!layout_node)
+            return;
+        layout_node->set_retains_compositor_animated_content(retains);
+        Painting::set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommandsAndHitTestList);
     }
 
     static bool visibility_is_observed(void* context, void* element)
@@ -8843,45 +8787,36 @@ struct CompositorAnimationUpdatePass {
         return pass.transform_subtree_is_clipped_outside(*static_cast<Element*>(element), viewport_bounds);
     }
 
-    static bool background_color_can_be_compositor_animated(void* context, Compositing::RustFFI::NodeSlotId slot)
+    static void set_needs_frame(Layout::Node& layout_node, Animations::RustFFI::FfiCompositorFrameKind kind, bool needs_frame)
     {
-        auto* layout_node = of(context).node(slot);
-        return layout_node && Painting::rust_background_color_can_be_compositor_animated(*layout_node);
+        if (kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer)
+            layout_node.set_needs_compositor_effects_layer(needs_frame);
+        else
+            layout_node.set_needs_compositor_background_color_frame(needs_frame);
+        layout_node.document().schedule_accumulated_visual_context_update(layout_node, Document::AccumulatedVisualContextUpdateScope::Structure);
+        CSS::RequiredInvalidationAfterStyleChange invalidation;
+        invalidation.ensure_at_least(CSS::InvalidationLevel::Repaint);
+        Painting::repaint_after_style_change(layout_node, invalidation);
     }
 
     static bool request_frame(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
     {
-        auto& pass = of(context);
-        auto* layout_node = pass.node(slot);
+        auto* layout_node = of(context).node(slot);
         if (!layout_node)
             return false;
-        if (kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer) {
-            if (layout_node->needs_compositor_effects_layer())
-                return false;
-            layout_node->set_needs_compositor_effects_layer(true);
-        } else {
-            if (layout_node->needs_compositor_background_color_frame())
-                return false;
-            layout_node->set_needs_compositor_background_color_frame(true);
-        }
-        pass.document->schedule_accumulated_visual_context_update(*layout_node, Document::AccumulatedVisualContextUpdateScope::Structure);
-        CSS::RequiredInvalidationAfterStyleChange invalidation;
-        invalidation.ensure_at_least(CSS::InvalidationLevel::Repaint);
-        Painting::repaint_after_style_change(*layout_node, invalidation);
+        bool const needs_frame = kind == Animations::RustFFI::FfiCompositorFrameKind::EffectsLayer
+            ? layout_node->needs_compositor_effects_layer()
+            : layout_node->needs_compositor_background_color_frame();
+        if (needs_frame)
+            return false;
+        set_needs_frame(*layout_node, kind, true);
         return true;
     }
 
-    static void keep_frame(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
+    static void release_frame(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
     {
-        auto& pass = of(context);
-        if (pass.kept_frame_slots(kind).set(slot.index) == HashSetResult::InsertedNewEntry)
-            pass.forced_frames(kind).append(slot);
-    }
-
-    static bool frame_was_kept(void* context, Compositing::RustFFI::NodeSlotId slot, Animations::RustFFI::FfiCompositorFrameKind kind)
-    {
-        auto& pass = of(context);
-        return pass.stale_forced_frame_slots(kind).contains(slot.index) && !pass.kept_frame_slots(kind).contains(slot.index);
+        if (auto* layout_node = of(context).node(slot))
+            set_needs_frame(*layout_node, kind, false);
     }
 
     static void refresh_viewport_mapping(void* context)
@@ -9251,7 +9186,6 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
     CompositorAnimationUpdatePass pass { *this, read };
     pass.viewport_mapping = Painting::viewport_mapping(*this);
     paint_state().begin_compositor_animation_update();
-    pass.take_forced_frames_as_stale();
 
     auto index_shadow_including_element_ancestors = [](Node& node, GC::RootHashTable<GC::Ref<Element>>& index) {
         for (auto* ancestor = &node; ancestor; ancestor = ancestor->parent_or_shadow_host()) {
@@ -9283,6 +9217,7 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
     Animations::RustFFI::FfiCompositorUpdateHost host {
         .context = &pass,
         .document_host = layout_node_arena().host(),
+        .read = &read,
         .force_dark_applies = navigable && navigable->force_dark_applies_to_active_document(),
         .has_throttled_animation_style_update = m_has_throttled_animation_style_update,
         .time_origin = relevant_settings_object().time_origin(),
@@ -9291,57 +9226,18 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
         .keep_alive = CompositorAnimationUpdatePass::keep_alive,
         .tree_order = Animations::compare_elements_in_tree_order_for_composite_order,
         .layout_node = CompositorAnimationUpdatePass::layout_node,
-        .note_target_layout_node = CompositorAnimationUpdatePass::note_target_layout_node,
-        .note_retained_layout_node = CompositorAnimationUpdatePass::note_retained_layout_node,
+        .set_retains_animated_content = CompositorAnimationUpdatePass::set_retains_animated_content,
         .visibility_is_observed = CompositorAnimationUpdatePass::visibility_is_observed,
         .prepare_compositor_animation = CompositorAnimationUpdatePass::prepare_compositor_animation,
         .paint_is_offscreen = CompositorAnimationUpdatePass::paint_is_offscreen,
         .transform_affects_intersection_observation = CompositorAnimationUpdatePass::transform_affects_intersection_observation,
         .transform_subtree_is_clipped_outside_viewport = CompositorAnimationUpdatePass::transform_subtree_is_clipped_outside_viewport,
-        .background_color_can_be_compositor_animated = CompositorAnimationUpdatePass::background_color_can_be_compositor_animated,
         .request_frame = CompositorAnimationUpdatePass::request_frame,
-        .keep_frame = CompositorAnimationUpdatePass::keep_frame,
-        .frame_was_kept = CompositorAnimationUpdatePass::frame_was_kept,
+        .release_frame = CompositorAnimationUpdatePass::release_frame,
         .refresh_viewport_mapping = CompositorAnimationUpdatePass::refresh_viewport_mapping,
         .note_throttled_animation_style_update = CompositorAnimationUpdatePass::note_throttled_animation_style_update,
     };
     auto outcome = Animations::RustFFI::animations_document_update_compositor_animations(m_animations, &host);
-
-    // Retention changes whether zero-opacity or singular-transform content is recorded. The
-    // flag is written once the pass is complete, so an animation that stays on the compositor
-    // changes nothing.
-    for (auto const& [layout_node, retained_before] : pass.previous_content_retention) {
-        bool const retained_now = pass.retained_this_pass.contains(layout_node);
-        if (retained_now == retained_before)
-            continue;
-        layout_node->set_retains_compositor_animated_content(retained_now);
-        Painting::set_needs_repaint(*layout_node, InvalidateDisplayList::PaintCommandsAndHitTestList);
-    }
-
-    for (auto stale_slot : pass.layout_nodes_with_stale_forced_effects_layer) {
-        if (pass.kept_effects_layer_slots.contains(stale_slot.index))
-            continue;
-        auto* layout_node = layout_node_arena().node_if_live(read, stale_slot);
-        if (!layout_node)
-            continue;
-        layout_node->set_needs_compositor_effects_layer(false);
-        schedule_accumulated_visual_context_update(*layout_node, AccumulatedVisualContextUpdateScope::Structure);
-        CSS::RequiredInvalidationAfterStyleChange invalidation;
-        invalidation.ensure_at_least(CSS::InvalidationLevel::Repaint);
-        Painting::repaint_after_style_change(*layout_node, invalidation);
-    }
-    for (auto stale_slot : pass.layout_nodes_with_stale_forced_background_color_frame) {
-        if (pass.kept_background_color_frame_slots.contains(stale_slot.index))
-            continue;
-        auto* layout_node = layout_node_arena().node_if_live(read, stale_slot);
-        if (!layout_node)
-            continue;
-        layout_node->set_needs_compositor_background_color_frame(false);
-        schedule_accumulated_visual_context_update(*layout_node, AccumulatedVisualContextUpdateScope::Structure);
-        CSS::RequiredInvalidationAfterStyleChange invalidation;
-        invalidation.ensure_at_least(CSS::InvalidationLevel::Repaint);
-        Painting::repaint_after_style_change(*layout_node, invalidation);
-    }
 
     if (m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing) {
         m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing = false;
@@ -10306,95 +10202,15 @@ void Document::publish_animation_keyframes_for_style_update()
     auto* host = style_computer().style_engine().host();
     for (auto const& departed : m_departed_animation_keyframes) {
         if (departed.has_animation_keyframes)
-            CSS::StyleEngineFFI::style_engine_set_tree_scope_animation_keyframes(host, departed.tree_scope.value(), {}, {}, {});
+            CSS::StyleEngineFFI::style_engine_give_up_animation_keyframes(host, departed.tree_scope.value());
         if (departed.has_position_try_rules)
-            CSS::StyleEngineFFI::style_engine_set_tree_scope_position_try_rules(host, departed.tree_scope.value(), {}, {}, {});
+            CSS::StyleEngineFFI::style_engine_give_up_position_try_rules(host, departed.tree_scope.value());
     }
     m_departed_animation_keyframes.clear();
     style_scope().build_rule_cache_if_needed();
     for_each_shadow_root([](DOM::ShadowRoot& shadow_root) {
         shadow_root.style_scope().build_rule_cache_if_needed();
     });
-}
-
-// https://drafts.csswg.org/css-position-4/#add-an-element-to-the-top-layer
-void Document::add_an_element_to_the_top_layer(GC::Ref<Element> element)
-{
-    // 1. Let doc be el’s node document.
-
-    // 2. If el is already contained in doc’s top layer:
-    if (m_top_layer_elements.contains(element)) {
-        // Assert: el is also in doc’s pending top layer removals. (Otherwise, this is a spec error.)
-        VERIFY(m_top_layer_pending_removals.contains(element));
-
-        // Remove el from both doc’s top layer and pending top layer removals.
-        m_top_layer_elements.remove(element);
-        m_top_layer_pending_removals.remove(element);
-    }
-
-    // 3. Append el to doc’s top layer.
-    m_top_layer_elements.set(element);
-    element->set_in_top_layer(true);
-
-    // FIXME: 4. At the UA !important cascade origin, add a rule targeting el containing an overlay: auto declaration.
-    element->set_rendered_in_top_layer(true);
-    m_elements_with_pending_top_layer_membership_change.append(element);
-    CSS::record_top_layer_changed(*this);
-}
-
-// https://drafts.csswg.org/css-position-4/#request-an-element-to-be-removed-from-the-top-layer
-void Document::request_an_element_to_be_remove_from_the_top_layer(GC::Ref<Element> element)
-{
-    // 1. Let doc be el’s node document.
-
-    // 2. If el is not contained doc’s top layer, or el is already contained in doc’s pending top layer removals, return.
-    if (!m_top_layer_elements.contains(element) || m_top_layer_pending_removals.contains(element))
-        return;
-
-    // FIXME: 3. Remove the UA !important overlay: auto rule targeting el.
-    element->set_rendered_in_top_layer(false);
-    m_elements_with_pending_top_layer_membership_change.append(element);
-
-    // 4. Append el to doc’s pending top layer removals.
-    m_top_layer_pending_removals.set(element);
-    element->set_in_top_layer(false);
-}
-
-// https://drafts.csswg.org/css-position-4/#remove-an-element-from-the-top-layer-immediately
-void Document::remove_an_element_from_the_top_layer_immediately(GC::Ref<Element> element)
-{
-    // 1. Let doc be el’s node document.
-
-    // 2. Remove el from doc’s top layer and pending top layer removals.
-    m_top_layer_elements.remove(element);
-    element->set_in_top_layer(false);
-
-    // FIXME: 3. Remove the UA !important overlay: auto rule targeting el, if it exists.
-    element->set_rendered_in_top_layer(false);
-
-    m_elements_with_pending_top_layer_membership_change.append(element);
-    CSS::record_top_layer_changed(*this);
-}
-
-// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
-void Document::process_top_layer_removals()
-{
-    // 1. For each element el in doc’s pending top layer removals: if el’s computed value of overlay is none, or el is
-    //    not rendered, remove el from doc’s top layer and pending top layer removals.
-    GC::RootVector<GC::Ref<Element>> elements_to_remove;
-    // NB: Called during top layer processing.
-    for (auto& element : m_top_layer_pending_removals) {
-        // FIXME: Implement overlay property
-        if (!element->is_rendered())
-            elements_to_remove.append(element);
-    }
-
-    for (auto& element : elements_to_remove) {
-        m_top_layer_elements.remove(element);
-        m_top_layer_pending_removals.remove(element);
-    }
-    if (!elements_to_remove.is_empty())
-        CSS::record_top_layer_changed(*this);
 }
 
 // A membership change builds the element's box again: the layout tree build plans the child list of the viewport, where
@@ -10557,80 +10373,32 @@ void Document::remove_render_blocking_element(GC::Ref<Element> element)
     page().client().request_frame_for(*this);
 }
 
+static_assert(to_underlying(Fullscreen::RequestType::Standard) == to_underlying(RustFFI::FullscreenRequestType::Standard));
+static_assert(to_underlying(Fullscreen::RequestType::WebKit) == to_underlying(RustFFI::FullscreenRequestType::WebKit));
+
 // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
 void Document::run_fullscreen_steps()
 {
-    // 1. Let pendingEvents be document’s list of pending fullscreen events.
-    GC::RootVector<PendingFullscreenEvent> pending_events;
-    pending_events.extend(m_pending_fullscreen_events);
-
-    // 2. Empty document’s list of pending fullscreen events.
-    m_pending_fullscreen_events.clear();
-
-    // 3. For each (type, element) in pendingEvents:
-    for (auto const& [type, element, request_type] : pending_events) {
-        // 1. Let target be element if element is connected and its node document is document, and otherwise let target be document.
-        GC::Ref<Node> target { *this };
-        if (element->is_connected() && &element->document() == this)
-            target = element;
-
-        // 2. Fire an event named type, with its bubbles and composed attributes set to true, at target.
-        switch (type) {
-        case PendingFullscreenEvent::Type::Change:
-            target->dispatch_event(Event::create_bubbling_composed(
-                request_type == Fullscreen::RequestType::WebKit ? HTML::EventNames::webkitfullscreenchange : HTML::EventNames::fullscreenchange,
-                HighResolutionTime::current_high_resolution_time(relevant_global_object(*this))));
-            break;
-        case PendingFullscreenEvent::Type::Error:
-            target->dispatch_event(Event::create_bubbling_composed(
-                request_type == Fullscreen::RequestType::WebKit ? HTML::EventNames::webkitfullscreenerror : HTML::EventNames::fullscreenerror,
-                HighResolutionTime::current_high_resolution_time(relevant_global_object(*this))));
-            break;
-        }
-    }
+    RustFFI::rust_dom_run_the_fullscreen_steps(this);
 }
 
-void Document::append_pending_fullscreen_change(PendingFullscreenEvent::Type type, GC::Ref<Element> element, Fullscreen::RequestType request_type)
+void Document::append_pending_fullscreen_change(RustFFI::PendingFullscreenEventType type, GC::Ref<Element> element, Fullscreen::RequestType request_type)
 {
-    m_pending_fullscreen_events.append(PendingFullscreenEvent { type, element, request_type });
-    set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    page().client().request_frame_for(*this);
+    RustFFI::rust_dom_append_pending_fullscreen_event(this, type, element.ptr(), static_cast<RustFFI::FullscreenRequestType>(request_type));
 }
 
 // https://fullscreen.spec.whatwg.org/#fullscreen-an-element
 void Document::fullscreen_element_within_doc(GC::Ref<Element> element, Fullscreen::RequestType request_type)
 {
-    // FIXME: Spec issue:  Finding topmost popover ancestor algorithm takes different parameters than those described
-    //        by the fullscreen spec. Since the new algorithm takes 4 parameters, with the new "popover list", we must
-    //        also account for the auto popover list.
-    //        See: https://github.com/whatwg/fullscreen/issues/245
-    // 1. Let hideUntil be the result of running topmost popover ancestor given element, null, and false.
-    // 2. If hideUntil is null, then set hideUntil to element’s node document.
-    // 3. Run hide all popovers until given hideUntil, false, and true.
-    // NB: libweb_rust takes these steps, see Rust/src/html/popover.rs.
-    RustFFI::rust_html_hide_all_popovers_until_topmost_popover_ancestor(element.ptr());
-
-    // 4. Set element’s fullscreen flag.
-    element->set_fullscreen_flag(true);
-    element->set_fullscreen_request_type(request_type);
-
-    // 5. Remove from the top layer immediately given element.
-    remove_an_element_from_the_top_layer_immediately(element);
-
-    // 6. Add to the top layer given element.
-    add_an_element_to_the_top_layer(element);
+    RustFFI::rust_dom_fullscreen_an_element(element.ptr(), static_cast<RustFFI::FullscreenRequestType>(request_type));
 }
 
 // https://fullscreen.spec.whatwg.org/#fullscreen-element
 GC::Ptr<Element> Document::fullscreen_element() const
 {
-    // All documents have an associated fullscreen element. The fullscreen element is the topmost element in the
-    // document’s top layer whose fullscreen flag is set, if any, and null otherwise.
-    for (auto const& el : top_layer_elements().in_reverse()) {
-        if (el->is_fullscreen_element())
-            return el;
-    }
-    return nullptr;
+    if (!has_top_layer_elements())
+        return nullptr;
+    return as_if<Element>(RustFFI::rust_dom_fullscreen_element(this));
 }
 
 // https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
@@ -10673,32 +10441,18 @@ bool Document::fullscreen_enabled() const
 // https://fullscreen.spec.whatwg.org/#fully-exit-fullscreen
 void Document::fully_exit_fullscreen()
 {
-    // 1. If document’s fullscreen element is null, terminate these steps.
-    GC::Ptr<Element> fullscreened_element = fullscreen_element();
-    if (!fullscreened_element)
-        return;
-
-    // 2. Unfullscreen elements whose fullscreen flag is set, within document’s top layer, except for document’s fullscreen element.
-    GC::RootVector<GC::Ref<Element>, 8> fullscreen_elements;
-    for (auto const& element : top_layer_elements()) {
-        if (element->is_fullscreen_element() && element != fullscreened_element)
-            fullscreen_elements.append(element);
-    }
-
-    for (auto const& element : fullscreen_elements)
-        unfullscreen_element(element);
-
-    // 3. Exit fullscreen document.
     HTML::TemporaryExecutionContext context { relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    exit_fullscreen(nullptr);
+    RustFFI::rust_dom_fully_exit_fullscreen(this);
 }
 
 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
 void Document::exit_fullscreen(GC::Ptr<WebIDL::Promise> promise, Optional<HTML::CrossProcessId> requesting_navigable_id)
 {
-    // 2. If doc is not fully active or doc’s fullscreen element is null, then reject promise with a TypeError exception
-    //    and return promise.
-    if (!is_fully_active() || !fullscreen_element()) {
+    // NB: libweb_rust takes steps 2 to 7, see Rust/src/dom/fullscreen.rs, and answers null where the promise is to be
+    //     rejected.
+    bool resize = false;
+    GC::Ptr<Document> doc = as_if<Document>(RustFFI::rust_dom_exit_fullscreen(this, &resize));
+    if (!doc) {
         if (promise) {
             auto& realm = WebIDL::promise_realm(*promise);
             WebIDL::reject_promise(*promise, JS::TypeError::create(realm, "Document not fully active or no fullscreen element."sv));
@@ -10706,37 +10460,8 @@ void Document::exit_fullscreen(GC::Ptr<WebIDL::Promise> promise, Optional<HTML::
         return;
     }
 
-    // 3. Let resize be false.
-    bool resize = false;
-
-    // 4. Let docs be the result of collecting documents to unfullscreen given doc.
-    auto docs = collect_documents_to_unfullscreen();
-
-    // 5. Let topLevelDoc be doc’s node navigable’s top-level traversable’s active document.
-    // NB: Another process can hold the top-level traversable, and its document is not among the ones collected here.
-    //     The steps that need it run there, once this exit reaches it through the containers above this document.
-    GC::Ptr<Document> top_level_doc;
-    if (auto* traversable = as_if<HTML::LocalTraversableNavigable>(navigable()->top_level_traversable().ptr()))
-        top_level_doc = traversable->active_document();
-
-    // 6. If topLevelDoc is in docs, and it is a simple fullscreen document, then set doc to topLevelDoc and resize to true.
-    GC::Ref<Document> doc { *this };
-    if (top_level_doc && top_level_doc->is_simple_fullscreen_document() && docs->elements().contains_slow(GC::Ref { *top_level_doc })) {
-        doc = *top_level_doc;
-        resize = true;
-    }
-
-    // 7. If doc’s fullscreen element is not connected:
-    if (auto fullscreen_element = doc->fullscreen_element(); !fullscreen_element->is_connected()) {
-        // 1. Append (fullscreenchange, doc’s fullscreen element) to doc’s list of pending fullscreen events.
-        doc->append_pending_fullscreen_change(PendingFullscreenEvent::Type::Change, *fullscreen_element, fullscreen_element->fullscreen_request_type());
-
-        // 2. Unfullscreen doc’s fullscreen element.
-        doc->unfullscreen_element(*fullscreen_element);
-    }
-
     // 8. Return promise, and run the remaining steps in parallel.
-    page().enqueue_fullscreen_exit(doc, resize, promise, requesting_navigable_id);
+    page().enqueue_fullscreen_exit(*doc, resize, promise, requesting_navigable_id);
 }
 
 void Document::webkit_exit_fullscreen()
@@ -10747,70 +10472,22 @@ void Document::webkit_exit_fullscreen()
 // https://fullscreen.spec.whatwg.org/#unfullscreen-a-document
 void Document::unfullscreen()
 {
-    // To unfullscreen a document, unfullscreen all elements, within document’s top layer, whose fullscreen flag is set.
-    // NB: This has to be a copy of the list of those elements, since unfullscreen an element immediately removes it
-    //     from the top layer, invalidating iterators.
-    auto fullscreen_elements = GC::Heap::the().allocate<GC::HeapVector<GC::Ref<Element>>>();
-    for (auto el : top_layer_elements()) {
-        if (el->is_fullscreen_element())
-            fullscreen_elements->elements().append(el);
-    }
-
-    for (auto el : fullscreen_elements->elements())
-        unfullscreen_element(el);
+    RustFFI::rust_dom_unfullscreen_a_document(this);
 }
 
 // https://fullscreen.spec.whatwg.org/#simple-fullscreen-document
 bool Document::is_simple_fullscreen_document() const
 {
-    // A document is said to be a simple fullscreen document if there is exactly one element in its top layer that has its fullscreen flag set.
-    u32 total = 0;
-    for (auto const& element : top_layer_elements()) {
-        if (element->is_fullscreen_element())
-            ++total;
-
-        if (total > 1)
-            return false;
-    }
-    return total == 1;
+    return RustFFI::rust_dom_is_simple_fullscreen_document(this);
 }
 
 // https://fullscreen.spec.whatwg.org/#collect-documents-to-unfullscreen
 GC::Ref<GC::HeapVector<GC::Ref<Document>>> Document::collect_documents_to_unfullscreen()
 {
-    // 1. Let docs be an ordered set consisting of doc.
     auto docs = GC::Heap::the().allocate<GC::HeapVector<GC::Ref<Document>>>();
-    docs->elements().append(*this);
-
-    // 2. While true:
-    while (true) {
-        // 1. Let lastDoc be docs’s last document.
-        auto last_doc = docs->elements().last();
-
-        // 2. Assert: lastDoc’s fullscreen element is not null.
-        VERIFY(last_doc->fullscreen_element());
-
-        // 3. If lastDoc is not a simple fullscreen document, break.
-        if (!last_doc->is_simple_fullscreen_document())
-            break;
-
-        // 4. Let container be lastDoc’s node navigable’s container.
-        // Note on spec: It doesn't first check if `node navigable` is null.
-        auto container = last_doc->navigable() ? last_doc->navigable()->container() : nullptr;
-
-        // 5. If container is null, then break.
-        if (!container)
-            break;
-
-        // 6. If container’s iframe fullscreen flag is set, break.
-        if (auto* iframe_element = as_if<HTML::HTMLIFrameElement>(container.ptr()); iframe_element && iframe_element->iframe_fullscreen_flag())
-            break;
-
-        // 7. Append container’s node document to docs.
-        docs->elements().append(container->document());
-    }
-
-    // 3. Return docs.
+    RustFFI::rust_dom_collect_documents_to_unfullscreen(this, docs.ptr(), [](void* context, Node const* document) {
+        static_cast<GC::HeapVector<GC::Ref<Document>>*>(context)->elements().append(const_cast<Document&>(as<Document>(*document)));
+    });
     return docs;
 }
 
@@ -10900,13 +10577,7 @@ GC::Ref<WebIDL::Promise> Document::exit_picture_in_picture()
 // https://fullscreen.spec.whatwg.org/#unfullscreen-an-element
 void Document::unfullscreen_element(GC::Ref<Element> element)
 {
-    // To unfullscreen an element, unset element’s fullscreen flag and iframe fullscreen flag (if any), and remove from
-    // the top layer immediately given element.
-    element->set_fullscreen_flag(false);
-    if (auto* iframe_element = as_if<HTML::HTMLIFrameElement>(element.ptr()))
-        iframe_element->set_iframe_fullscreen_flag(false);
-
-    remove_an_element_from_the_top_layer_immediately(element);
+    RustFFI::rust_dom_unfullscreen_an_element(element.ptr());
 }
 
 // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots

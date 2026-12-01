@@ -1,7 +1,9 @@
 set(SOURCES
     ContentSecurityPolicy/Directives/DirectiveOperations.cpp
     ContentSecurityPolicy/Directives/FetchIntegration.cpp
+    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/FetchIntegration.cpp
+    ContentSecurityPolicy/HTMLIntegration.cpp
     ContentSecurityPolicy/RequestViolation.cpp
     Fetch/Engine/FetchBodyDeliveryGate.cpp
     Fetch/Engine/FetchByteChannel.cpp
@@ -33,6 +35,7 @@ set(SOURCES
     Fetch/Infrastructure/NoSniffBlocking.cpp
     Fetch/Infrastructure/PortBlocking.cpp
     Fetch/Infrastructure/PreflightCache.cpp
+    HTML/PolicyContainerFromFetchResponse.cpp
     Loader/ContentBlocker.cpp
     Loader/GeneratedPagesLoader.cpp
     Loader/LoaderConfig.cpp

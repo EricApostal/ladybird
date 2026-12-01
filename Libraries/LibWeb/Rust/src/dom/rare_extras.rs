@@ -9,8 +9,10 @@
 //! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), and behind one
 //! more pointer, the state that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs),
 //! the explicitly set attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover
-//! lists of documents (see html/popover.rs), and the open dialogs lists of documents (see html/dialog.rs). Most nodes have none of these, so a node spends no more than the
-//! one pointer of its rare data on them.
+//! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top
+//! layers of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and
+//! the constraint validation state of submittable elements (see html/constraint_validation.rs). Most nodes have none of
+//! these, so a node spends no more than the one pointer of its rare data on them.
 //!
 //! Only Rust reads and writes the extras, and frees them as C++ destroys the rare data, which happens as the node is
 //! destroyed, never in a finalizer.
@@ -22,9 +24,12 @@ use core::ffi::c_void;
 use libgc_api::Trace;
 
 use super::collection::CachedCollections;
+use super::fullscreen::PendingFullscreenEventsField;
 use super::hooks;
 use super::node_ref::NodeRef;
+use super::top_layer::TopLayerField;
 use crate::html::attr_associated::ExplicitlySetAttrElements;
+use crate::html::constraint_validation::ConstraintValidationState;
 use crate::html::dialog::DialogListsField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
@@ -71,6 +76,13 @@ pub(crate) struct RarerExtras {
     pub(crate) popover_lists: PopoverListsField,
     /// The open dialogs list and the dialog pointerdown target of a document.
     pub(crate) dialog_lists: DialogListsField,
+    /// The top layer and the pending top layer removals of a document.
+    pub(crate) top_layer: TopLayerField,
+    /// The list of pending fullscreen events of a document.
+    pub(crate) pending_fullscreen_events: PendingFullscreenEventsField,
+    /// The custom validity error message of a submittable element, and the validity flags and the validation message
+    /// of a form-associated custom element.
+    pub(crate) constraint_validation: ConstraintValidationState,
 }
 
 impl RareExtras {
@@ -99,6 +111,8 @@ unsafe impl Trace for RareExtrasField {
                 rarer.popover.trace(visitor);
                 rarer.popover_lists.trace(visitor);
                 rarer.dialog_lists.trace(visitor);
+                rarer.top_layer.trace(visitor);
+                rarer.pending_fullscreen_events.trace(visitor);
             }
         }
     }

@@ -24,6 +24,7 @@ pub mod element_steps;
 pub mod event;
 pub mod event_listeners;
 pub mod event_target;
+pub mod fullscreen;
 pub mod hooks;
 pub mod id_map;
 pub mod insert;
@@ -54,6 +55,7 @@ mod steps;
 pub mod strings;
 #[cfg(test)]
 pub(crate) mod test_tree;
+pub mod top_layer;
 pub mod trace;
 pub mod traversal;
 mod tree;

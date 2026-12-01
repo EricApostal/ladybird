@@ -136,6 +136,19 @@ use super::strings::units_equal_ascii;
 use crate::html::attr_associated;
 pub use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::button;
+pub use crate::html::close_watcher::CloseWatcherException;
+pub use crate::html::close_watcher::CloseWatcherId;
+pub use crate::html::close_watcher::CloseWatcherScriptOps;
+pub use crate::html::close_watcher::close_for_script as close_watcher_close;
+pub use crate::html::close_watcher::destroy_for_script as close_watcher_destroy;
+pub use crate::html::close_watcher::establish_for_script as close_watcher_establish;
+pub use crate::html::close_watcher::request_to_close_for_script as close_watcher_request_close;
+use crate::html::constraint_validation;
+pub use crate::html::constraint_validation::{
+    VALIDITY_ALL, VALIDITY_BAD_INPUT, VALIDITY_CUSTOM_ERROR, VALIDITY_PATTERN_MISMATCH, VALIDITY_RANGE_OVERFLOW,
+    VALIDITY_RANGE_UNDERFLOW, VALIDITY_STEP_MISMATCH, VALIDITY_STOP_AT_FIRST, VALIDITY_TOO_LONG, VALIDITY_TOO_SHORT,
+    VALIDITY_TYPE_MISMATCH, VALIDITY_VALUE_MISSING,
+};
 use crate::html::dialog;
 pub use crate::html::dialog::DialogException;
 use crate::html::form;
@@ -147,7 +160,14 @@ pub use crate::html::form_submission::EntryListSerialization;
 pub use crate::html::form_submission::FormDataError;
 pub use crate::html::form_submission::register_entry_list_ops;
 use crate::html::gauges;
+use crate::html::html_element;
+pub use crate::html::html_element::HTMLElementBooleanMember;
+pub use crate::html::html_element::HTMLElementStringMember;
+pub use crate::html::html_element::Hidden;
+pub use crate::html::html_element::HiddenValue;
 use crate::html::hyperlink;
+use crate::html::input;
+pub use crate::html::input::InputException;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::option;
@@ -676,6 +696,168 @@ pub unsafe fn legend_element_form(this: &NodeCell) -> Option<&NodeCell> {
     Some(cell_of(this, form))
 }
 
+/// The element of the constraint validation API whose cell is `this`.
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+#[inline(always)]
+unsafe fn constraint_validation_element(this: &NodeCell) -> (MainThread<'static>, NodeRef) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    (main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-willvalidate
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_will_validate(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, element) = unsafe { constraint_validation_element(this) };
+    // The willValidate attribute's getter must return true, if this element is a candidate for constraint validation,
+    // and false otherwise (i.e., false if any conditions are barring it from constraint validation).
+    constraint_validation::is_candidate_for_constraint_validation(&main_thread, element)
+}
+
+/// Which of the VALIDITY_* bits of html/constraint_validation.rs in `wanted` the element is suffering from, for its
+/// ValidityState.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#validitystate
+///
+/// # Safety
+///
+/// The node must be a live form-associated element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_validity_flags(this: &NodeCell, wanted: u16) -> u16 {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    constraint_validation::validity_flags(&mut main_thread, element, wanted)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-validationmessage
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_validation_message(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    constraint_validation::validation_message(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-checkvalidity
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_check_validity(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    // The checkValidity() method, when invoked, must run the check validity steps on this element.
+    constraint_validation::check_validity_steps(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-reportvalidity
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_report_validity(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    // The reportValidity() method, when invoked, must run the report validity steps on this element.
+    constraint_validation::report_validity_steps(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-setcustomvalidity
+///
+/// # Safety
+///
+/// The node must be a live submittable element, and the call must be made on the main thread.
+pub unsafe fn constraint_validation_set_custom_validity(this: &NodeCell, error: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    constraint_validation::set_custom_validity(&mut main_thread, element, &error.to_utf16());
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_value_as_number(this: &NodeCell) -> f64 {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::value_as_number(&mut main_thread, input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+///
+/// # Safety
+///
+/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
+/// thread.
+pub unsafe fn input_set_value_as_number(
+    this: &NodeCell,
+    value: f64,
+    exception: &mut HookException,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::set_value_as_number(&mut main_thread, exception, input, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+///
+/// The time value of the Date object, or none for null.
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_value_as_date(this: &NodeCell) -> Option<f64> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::value_as_date(&mut main_thread, input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+///
+/// `value` is the time value of the Date object, or none for null.
+///
+/// # Safety
+///
+/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
+/// thread.
+pub unsafe fn input_set_value_as_date(
+    this: &NodeCell,
+    value: Option<f64>,
+    exception: &mut HookException,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::set_value_as_date(&mut main_thread, exception, input, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepdown
+///
+/// # Safety
+///
+/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
+/// thread.
+pub unsafe fn input_step_up_or_down(
+    this: &NodeCell,
+    is_down: bool,
+    n: i32,
+    exception: &mut HookException,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::step_up_or_down(&mut main_thread, exception, input, is_down, n, false).map(|_| ())
+}
+
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fae-form
 ///
 /// # Safety
@@ -847,6 +1029,118 @@ pub unsafe fn dialog_element_request_close(this: &NodeCell, return_value: Option
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     dialog::request_close(&mut main_thread, element, return_value);
+}
+
+/// The member `member` of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_boolean_member(this: &NodeCell, member: HTMLElementBooleanMember) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::boolean_member(&mut main_thread, element, member)
+}
+
+/// Sets the member `member` of `this`, an HTML element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_html_element_boolean_member(this: &NodeCell, member: HTMLElementBooleanMember, value: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::set_boolean_member(&mut main_thread, element, member, value);
+}
+
+/// The member `member` of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_string_member(this: &NodeCell, member: HTMLElementStringMember) -> &'static str {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::string_member(&main_thread, element, member)
+}
+
+/// Sets the member `member` of `this`, an HTML element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_html_element_string_member(this: &NodeCell, member: HTMLElementStringMember, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::set_string_member(&mut main_thread, element, member, value);
+}
+
+/// The dir IDL attribute of `this`, a document.
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn document_dir(this: &NodeCell) -> &'static str {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::document_dir(&main_thread, document)
+}
+
+/// Sets the dir IDL attribute of `this`, a document, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_document_dir(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::set_document_dir(&mut main_thread, document, value);
+}
+
+/// The hidden IDL attribute of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_hidden(this: &NodeCell) -> Hidden {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::hidden(&main_thread, element)
+}
+
+/// Sets the hidden IDL attribute of `this`, an HTML element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_html_element_hidden(this: &NodeCell, value: HiddenValue) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::set_hidden(&mut main_thread, element, value);
 }
 
 /// The popover IDL attribute of `this`, an HTML element.

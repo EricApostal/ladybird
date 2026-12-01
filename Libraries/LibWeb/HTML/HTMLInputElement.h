@@ -166,17 +166,13 @@ public:
     FileFilter parse_accept_attribute() const;
 
     WebIDL::Long max_length() const;
-    WebIDL::ExceptionOr<void> set_max_length(WebIDL::Long);
-
     WebIDL::Long min_length() const;
 
-    virtual bool suffering_from_being_too_long() const override;
-    virtual bool suffering_from_being_too_short() const override;
-    WebIDL::ExceptionOr<void> set_min_length(WebIDL::Long);
+    bool suffering_from_being_too_long() const;
+    bool suffering_from_being_too_short() const;
 
     WebIDL::UnsignedLong size() const;
     Optional<u32> number_input_size_in_characters() const;
-    WebIDL::ExceptionOr<void> set_size(WebIDL::UnsignedLong value);
 
     WebIDL::UnsignedLong height() const;
     void set_height(WebIDL::UnsignedLong value);
@@ -190,18 +186,7 @@ public:
     };
     SelectedCoordinate selected_coordinate() const { return m_selected_coordinate; }
 
-    Optional<double> value_as_date() const;
-    WebIDL::ExceptionOr<void> set_value_as_date(Optional<double>);
-    GC::Ptr<JS::Object> value_as_date_object(JS::Object& relevant_global_object) const;
-    WebIDL::ExceptionOr<void> set_value_as_date_object(GC::Ptr<JS::Object>);
-
     Color value_as_color() const;
-
-    double value_as_number() const;
-    WebIDL::ExceptionOr<void> set_value_as_number(double value);
-
-    WebIDL::ExceptionOr<void> step_up(WebIDL::Long n = 1);
-    WebIDL::ExceptionOr<void> step_down(WebIDL::Long n = 1);
 
     enum class StepDirection : u8 {
         Up,
@@ -212,6 +197,7 @@ public:
         Yes,
     };
     void step_for_user_interaction(StepDirection, CommitChange);
+    bool before_stepping_by_user_interaction(Utf16String const& value_as_string);
 
     WebIDL::ExceptionOr<void> show_picker();
 
@@ -250,10 +236,6 @@ public:
 
     bool has_input_activation_behavior() const;
     bool change_event_applies() const;
-    bool value_as_date_applies() const;
-    bool value_as_number_applies() const;
-    bool step_applies() const;
-    bool step_up_or_down_applies() const;
     bool select_applies() const;
     bool selection_or_range_applies() const;
     bool selection_direction_applies() const;
@@ -287,19 +269,11 @@ public:
     virtual GC::Ptr<DOM::Text> form_associated_element_to_text_node() override { return m_text_node; }
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_inner_text_element; }
 
-    // https://html.spec.whatwg.org/multipage/input.html#has-a-periodic-domain/
-    bool has_periodic_domain() const { return type_state() == HTMLInputElement::TypeAttributeState::Time; }
-    // https://html.spec.whatwg.org/multipage/input.html#has-a-reversed-range
-    bool has_reversed_range() const;
-
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
-    virtual bool suffering_from_being_missing() const override;
-    virtual bool suffering_from_a_type_mismatch() const override;
-    virtual bool suffering_from_a_pattern_mismatch() const override;
-    virtual bool suffering_from_an_underflow() const override;
-    virtual bool suffering_from_an_overflow() const override;
-    virtual bool suffering_from_a_step_mismatch() const override;
-    virtual bool suffering_from_bad_input() const override;
+    bool suffering_from_being_missing() const;
+    bool suffering_from_a_type_mismatch() const;
+    bool suffering_from_a_pattern_mismatch() const;
+    bool suffering_from_bad_input() const;
 
     virtual bool is_mutable() const override;
     virtual bool uses_button_layout() const override;
@@ -336,29 +310,13 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
-    Optional<double> convert_time_string_to_number(Utf16View input) const;
     Optional<double> convert_string_to_number(Utf16View input) const;
     Utf16String convert_number_to_string(double input) const;
 
-    WebIDL::ExceptionOr<Optional<double>> convert_string_to_date(Utf16View input) const;
-    WebIDL::ExceptionOr<Optional<double>> convert_string_to_date(Utf16String const& input) const;
-    Utf16String convert_date_to_string(double input) const;
-
     Optional<double> min() const;
     Optional<double> max() const;
-    double default_step() const;
-    double step_scale_factor() const;
-    Optional<double> allowed_value_step() const;
-    double step_base() const;
-    enum class StepTrigger : u8 {
-        Script,
-        UserInteraction,
-    };
-    enum class StepResult : u8 {
-        NotStepped,
-        Stepped,
-    };
-    WebIDL::ExceptionOr<StepResult> step_up_or_down(bool is_down, WebIDL::Long n, StepTrigger = StepTrigger::Script);
+    bool is_valid_value_string(Utf16String const&) const;
+    void step_for_range_key(bool is_down, i32 n);
 
     static TypeAttributeState parse_type_attribute(Utf16View);
 
@@ -502,9 +460,6 @@ private:
 
     void signal_a_type_change();
 
-    bool is_number_underflowing(double number) const;
-    bool is_number_overflowing(double number) const;
-    bool is_number_mismatching_step(double number) const;
     bool is_in_same_radio_button_group_as(HTML::HTMLInputElement const&) const;
 };
 

@@ -383,6 +383,8 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
     });
     if (style_value) {
         if (existing_index.has_value()) {
+            if (*(*m_presentation_attribute_style)[*existing_index].value == *style_value)
+                return;
             (*m_presentation_attribute_style)[*existing_index].value = style_value.release_nonnull();
         } else {
             m_presentation_attribute_style->append({ .property_id = *property_id, .value = style_value.release_nonnull() });
@@ -393,7 +395,10 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
         return;
     }
 
-    publish_presentation_attribute_style();
+    if (is_connected()) {
+        document().flush_deferred_style_change_event();
+        document().mark_svg_presentation_attribute_style_dirty(*this);
+    }
 }
 
 void SVGElement::publish_presentation_attribute_style()
@@ -472,8 +477,9 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
         update_presentation_attribute_style(local_name, value, namespace_);
         invalidate_element_instances(ElementInstancesToInvalidate::All);
         update_use_elements_that_reference_this();
+        if (is_connected())
+            note_svg_paint_resource_description_may_have_changed();
     }
-    note_svg_paint_resource_description_may_have_changed();
 }
 
 bool SVGElement::describes_svg_paint_resource() const

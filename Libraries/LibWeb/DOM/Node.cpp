@@ -18,7 +18,6 @@
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Node.h>
 #include <LibWeb/Bindings/Sanitizer.h>
@@ -53,7 +52,6 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/HTMLCollection.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/LiveNodeList.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/MutationType.h>
@@ -75,7 +73,6 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/FileAPI/FileList.h>
-#include <LibWeb/HTML/CloseWatcher.h>
 #include <LibWeb/HTML/CommandEvent.h>
 #include <LibWeb/HTML/CustomElements/CustomElementName.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
@@ -95,6 +92,7 @@
 #include <LibWeb/HTML/HTMLFormControlsCollection.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
+#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLInsertion.h>
@@ -112,6 +110,7 @@
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
@@ -136,7 +135,9 @@
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGTitleElement.h>
 #include <LibWeb/Selection/Selection.h>
@@ -3682,13 +3683,6 @@ public:
         return true;
     }
 
-    static void restamp_frameset_layout(Node* element)
-    {
-        Layout::ForcedReadScope read { element->document() };
-        if (auto* layout_node = element->unsafe_layout_node(read))
-            Layout::RustFFI::render_state_restamp_frameset_layout(layout_node->document_host(), Layout::Node::slot_id(layout_node));
-    }
-
     static void set_link_color(Node* document, RustFFI::LinkColor kind, bool has_color, u32 color)
     {
         auto& node_document = as<Document>(*document);
@@ -3824,6 +3818,47 @@ public:
         return true;
     }
 
+    static u16 constraint_flags(Node* element, u16 wanted)
+    {
+        u16 flags = 0;
+        auto add = [&](u16 flag, auto suffering) {
+            if ((wanted & RustFFI::VALIDITY_STOP_AT_FIRST) && flags)
+                return;
+            if ((wanted & flag) && suffering())
+                flags |= flag;
+        };
+        if (auto* input = as_if<HTML::HTMLInputElement>(*element)) {
+            add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return input->suffering_from_being_missing(); });
+            add(RustFFI::VALIDITY_TYPE_MISMATCH, [&] { return input->suffering_from_a_type_mismatch(); });
+            add(RustFFI::VALIDITY_PATTERN_MISMATCH, [&] { return input->suffering_from_a_pattern_mismatch(); });
+            add(RustFFI::VALIDITY_TOO_LONG, [&] { return input->suffering_from_being_too_long(); });
+            add(RustFFI::VALIDITY_TOO_SHORT, [&] { return input->suffering_from_being_too_short(); });
+            add(RustFFI::VALIDITY_BAD_INPUT, [&] { return input->suffering_from_bad_input(); });
+            return flags;
+        }
+        auto& text_area = as<HTML::HTMLTextAreaElement>(*element);
+        add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return text_area.suffering_from_being_missing(); });
+        add(RustFFI::VALIDITY_TOO_LONG, [&] { return text_area.suffering_from_being_too_long(); });
+        add(RustFFI::VALIDITY_TOO_SHORT, [&] { return text_area.suffering_from_being_too_short(); });
+        return flags;
+    }
+
+    static bool set_input_value(RustFFI::HookException* exception, Node* input, size_t value)
+    {
+        auto string = Utf16String::from_raw(value);
+        auto result = as<HTML::HTMLInputElement>(*input).set_value(string.utf16_view());
+        if (result.is_error()) {
+            store_hook_exception(*exception, result.release_error());
+            return false;
+        }
+        return true;
+    }
+
+    static bool before_stepping_by_user_interaction(Node* input, size_t value)
+    {
+        return as<HTML::HTMLInputElement>(*input).before_stepping_by_user_interaction(Utf16String::from_raw(value));
+    }
+
     static bool form_step(Node* target, RustFFI::FormStep step, Node* other, bool flag)
     {
         switch (step) {
@@ -3840,10 +3875,6 @@ public:
         }
         case RustFFI::FormStep::FireInvalidEvent:
             return target->dispatch_event(Event::create(HTML::EventNames::invalid, { .cancelable = true }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*target))));
-        case RustFFI::FormStep::IsCandidateForConstraintValidation:
-            return as<HTML::HTMLElement>(*target).is_candidate_for_constraint_validation();
-        case RustFFI::FormStep::SatisfiesItsConstraints:
-            return as<HTML::HTMLElement>(*target).satisfies_its_constraints();
         case RustFFI::FormStep::ShowValidationMessage:
             return as<HTML::HTMLElement>(*target).show_validation_message();
         case RustFFI::FormStep::SetUserValidity:
@@ -3950,17 +3981,6 @@ public:
     static Node* popover_step(Node* node, RustFFI::PopoverStep step, Node* argument)
     {
         switch (step) {
-        case RustFFI::PopoverStep::IsInTopLayer:
-            return as<Element>(*node).in_top_layer() ? node : nullptr;
-        case RustFFI::PopoverStep::AddToTopLayer:
-            node->document().add_an_element_to_the_top_layer(as<Element>(*node));
-            return nullptr;
-        case RustFFI::PopoverStep::RequestRemovalFromTopLayer:
-            node->document().request_an_element_to_be_remove_from_the_top_layer(as<Element>(*node));
-            return nullptr;
-        case RustFFI::PopoverStep::RemoveFromTopLayerImmediately:
-            node->document().remove_an_element_from_the_top_layer_immediately(as<Element>(*node));
-            return nullptr;
         case RustFFI::PopoverStep::SetImplicitAnchorElement:
             as<Element>(*node).set_implicit_anchor_element(as_if<Element>(argument));
             return nullptr;
@@ -3976,10 +3996,40 @@ public:
         case RustFFI::PopoverStep::VisibilityStateChangedToHidden:
             CSS::record_element_state_changed(as<Element>(*node), CSS::PseudoClass::PopoverOpen, step == RustFFI::PopoverStep::VisibilityStateChangedToShowing);
             return nullptr;
-        case RustFFI::PopoverStep::IsContainedInTopLayer:
-            return node->document().top_layer_elements().contains(as<Element>(*node)) ? node : nullptr;
-        case RustFFI::PopoverStep::IsPendingTopLayerRemoval:
-            return node->document().top_layer_pending_removals_contains(as<Element>(*node)) ? node : nullptr;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    static bool top_layer_step(Node* node, RustFFI::TopLayerStep step)
+    {
+        switch (step) {
+        case RustFFI::TopLayerStep::RenderedInTopLayerChanged: {
+            // NB: The top layer is one of the few element facts the tree build reads that moves during the element's
+            //     lifetime, so the style mirror is told here rather than where the element arrives.
+            auto& element = as<Element>(*node);
+            auto rendered_in_top_layer = element.rendered_in_top_layer();
+            CSS::record_element_adjustment_facts(element);
+            // NB: Changing the top layer boundary moves ancestor state even when focus and the pointer stay put.
+            CSS::Invalidation::invalidate_style_after_subtree_place_changed(element, element.flat_tree_parent());
+            if (element.is_being_activated()) {
+                for (auto* ancestor = element.flat_tree_parent(); ancestor; ancestor = ancestor->flat_tree_parent()) {
+                    if (auto* ancestor_element = as_if<Element>(*ancestor)) {
+                        ancestor_element->set_being_activated(!rendered_in_top_layer);
+                        if (ancestor_element->rendered_in_top_layer())
+                            break;
+                    }
+                }
+            }
+            return false;
+        }
+        case RustFFI::TopLayerStep::MembershipChanged:
+            node->document().append_pending_top_layer_membership_change(as<Element>(*node));
+            return false;
+        case RustFFI::TopLayerStep::TopLayerChanged:
+            CSS::record_top_layer_changed(as<Document>(*node));
+            return false;
+        case RustFFI::TopLayerStep::IsRendered:
+            return node->is_rendered();
         }
         VERIFY_NOT_REACHED();
     }
@@ -3992,77 +4042,105 @@ public:
         return element.dispatch_event(HTML::create_toggle_event(HTML::relevant_realm(element), HTML::EventNames::beforetoggle, { .cancelable = cancelable }, old_state, new_state, as_if<HTML::HTMLElement>(source)));
     }
 
-    static void* establish_close_watcher(Node* node, RustFFI::CloseWatcherKind kind)
+    static RustFFI::CloseWatcherManagerField* close_watcher_manager(EventTarget* window)
     {
-        auto& element = as<HTML::HTMLElement>(*node);
-        auto& realm = HTML::relevant_realm(element);
-        switch (kind) {
-        case RustFFI::CloseWatcherKind::Popover: {
-            // - cancelAction being to return true.
-            // NB: We simply don't add an event listener for the cancel action.
-            // - closeAction being to hide a popover given element, true, true, false, and null.
-            auto close_callback_function = JS::NativeFunction::create(
-                realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(element), [](auto& self, JS::VM&) {
-                    RustFFI::rust_html_popover_close_watcher_closed(&self);
-                    return JS::js_undefined();
-                }),
-                0, Utf16FlyString {}, &realm);
-            auto close_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*close_callback_function, realm);
-            // - getEnabledState being to return true.
-            auto get_enabled_state = GC::create_function(GC::Heap::the(), [] { return true; });
+        return &as<HTML::Window>(*window).close_watcher_manager();
+    }
 
-            auto close_watcher = HTML::CloseWatcher::establish(*element.document().window(), move(get_enabled_state));
-            close_watcher->add_event_listener(HTML::EventNames::close, IDLEventListener::create(close_callback), {});
-            return close_watcher.ptr();
+    static bool window_step(EventTarget* target, RustFFI::WindowStep step)
+    {
+        auto& window = as<HTML::Window>(*target);
+        switch (step) {
+        case RustFFI::WindowStep::AssociatedDocumentIsFullyActive:
+            return window.associated_document().is_fully_active();
+        case RustFFI::WindowStep::NavigableHasBeenDestroyed: {
+            auto navigable = window.navigable();
+            return navigable && navigable->has_been_destroyed();
         }
-        case RustFFI::CloseWatcherKind::Dialog: {
-            // - cancelAction given canPreventClose being to return the result of firing an event named cancel at
-            //   dialog, with the cancelable attribute initialized to canPreventClose.
-            auto cancel_callback_function = JS::NativeFunction::create(
-                realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(element), [](auto& self, JS::VM& vm) {
-                    auto* event = Bindings::event_from_callback_argument(vm);
-                    VERIFY(event);
-                    bool can_prevent_close = event->cancelable();
-                    auto should_continue = self.dispatch_event(Event::create(HTML::EventNames::cancel, { .cancelable = can_prevent_close }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
-                    if (!should_continue)
-                        event->prevent_default();
-                    return JS::js_undefined();
-                }),
-                0, Utf16FlyString {}, &realm);
-            auto cancel_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*cancel_callback_function, realm);
-            // - closeAction being to close the dialog given dialog, dialog's request close return value, and dialog's
-            //   request close source element.
-            auto close_callback_function = JS::NativeFunction::create(
-                realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(element), [](auto& self, JS::VM&) {
-                    RustFFI::rust_html_dialog_close_watcher_closed(&self);
-                    return JS::js_undefined();
-                }),
-                0, Utf16FlyString {}, &realm);
-            auto close_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*close_callback_function, realm);
-            // - getEnabledState being to return true if dialog's enable close watcher for request close is true or
-            //   dialog's computed closed-by state is not None; otherwise false.
-            auto get_enabled_state = GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& dialog) {
-                return RustFFI::rust_html_dialog_close_watcher_is_enabled(&dialog);
-            });
+        case RustFFI::WindowStep::HasHistoryActionActivation:
+            return window.has_history_action_activation();
+        case RustFFI::WindowStep::ConsumeHistoryActionUserActivation:
+            window.consume_history_action_user_activation();
+            return false;
+        }
+        VERIFY_NOT_REACHED();
+    }
 
-            auto close_watcher = HTML::CloseWatcher::establish(*element.document().window(), move(get_enabled_state));
-            close_watcher->add_event_listener(HTML::EventNames::cancel, IDLEventListener::create(cancel_callback), {});
-            close_watcher->add_event_listener(HTML::EventNames::close, IDLEventListener::create(close_callback), {});
-            return close_watcher.ptr();
+    static bool fire_cancel_event(Node* dialog, bool cancelable)
+    {
+        return dialog->dispatch_event(Event::create(HTML::EventNames::cancel, { .cancelable = cancelable }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*dialog))));
+    }
+
+    static bool is_editable_or_editing_host(Node* element)
+    {
+        return as<Element>(*element).is_editable_or_editing_host();
+    }
+
+    static bool fullscreen_step(Node* node, RustFFI::FullscreenStep step, bool flag)
+    {
+        switch (step) {
+        case RustFFI::FullscreenStep::FullscreenFlagChanged: {
+            auto& element = as<Element>(*node);
+            CSS::record_element_state_changed(element, CSS::PseudoClass::Fullscreen, flag);
+
+            // https://w3c.github.io/picture-in-picture/#fullscreen
+            // It is RECOMMENDED that when a Picture-in-Picture element's fullscreen flag is set, the user agent runs
+            // these steps:
+            // AD-HOC: These steps are from the overhaul proposed in https://github.com/w3c/picture-in-picture/pull/260.
+            if (flag && element.is_picture_in_picture_element()) {
+                // 1. Let doc be the Picture-in-Picture element's node document.
+                auto& document = element.document();
+
+                // 2. Enqueue the following steps to doc's picture-in-picture parallel queue:
+                //    1. Run the exit Picture-in-Picture algorithm given doc and null.
+                document.page().picture_in_picture_controller().enqueue_exit(document, nullptr);
+            }
+            return false;
+        }
+        case RustFFI::FullscreenStep::UnsetIframeFullscreenFlag:
+            if (auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node))
+                iframe_element->set_iframe_fullscreen_flag(false);
+            return false;
+        case RustFFI::FullscreenStep::IframeFullscreenFlagIsSet: {
+            auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node);
+            return iframe_element && iframe_element->iframe_fullscreen_flag();
+        }
+        case RustFFI::FullscreenStep::RequestRenderingUpdate: {
+            auto& document = as<Document>(*node);
+            set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+            document.page().client().request_frame_for(document);
+            return false;
+        }
+        case RustFFI::FullscreenStep::FireChangeEvent:
+            node->dispatch_event(Event::create_bubbling_composed(
+                flag ? HTML::EventNames::webkitfullscreenchange : HTML::EventNames::fullscreenchange,
+                HighResolutionTime::current_high_resolution_time(relevant_global_object(node->document()))));
+            return false;
+        case RustFFI::FullscreenStep::FireErrorEvent:
+            node->dispatch_event(Event::create_bubbling_composed(
+                flag ? HTML::EventNames::webkitfullscreenerror : HTML::EventNames::fullscreenerror,
+                HighResolutionTime::current_high_resolution_time(relevant_global_object(node->document()))));
+            return false;
+        case RustFFI::FullscreenStep::RunRemainingExitStepsInParallel: {
+            auto& document = as<Document>(*node);
+            document.page().enqueue_fullscreen_exit(document, flag, nullptr, {});
+            return false;
         }
         }
         VERIFY_NOT_REACHED();
     }
 
-    static void close_watcher_step(void* close_watcher, RustFFI::CloseWatcherStep step)
+    static Node* fullscreen_node(Node* node, RustFFI::FullscreenNode which)
     {
-        switch (step) {
-        case RustFFI::CloseWatcherStep::Destroy:
-            static_cast<HTML::CloseWatcher*>(close_watcher)->destroy();
-            return;
-        case RustFFI::CloseWatcherStep::RequestClose:
-            static_cast<HTML::CloseWatcher*>(close_watcher)->request_close(false);
-            return;
+        auto& document = as<Document>(*node);
+        auto navigable = document.navigable();
+        switch (which) {
+        case RustFFI::FullscreenNode::ContainerOfNodeNavigable:
+            return navigable ? navigable->container().ptr() : nullptr;
+        case RustFFI::FullscreenNode::TopLevelDocument:
+            if (auto* traversable = as_if<HTML::LocalTraversableNavigable>(navigable->top_level_traversable().ptr()))
+                return traversable->active_document().ptr();
+            return nullptr;
         }
         VERIFY_NOT_REACHED();
     }
@@ -4468,7 +4546,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .first_base_elements_changed = RustDOMHooks::first_base_elements_changed,
         .encoding_parse_and_serialize_url = RustDOMHooks::encoding_parse_and_serialize_url,
         .parse_and_serialize_url_with_fallback_base_url = RustDOMHooks::parse_and_serialize_url_with_fallback_base_url,
-        .restamp_frameset_layout = RustDOMHooks::restamp_frameset_layout,
         .navigable_container = RustDOMHooks::navigable_container,
         .appropriate_template_contents_owner_document = RustDOMHooks::appropriate_template_contents_owner_document,
         .manual_slot_assignment = RustDOMHooks::manual_slot_assignment,
@@ -4489,6 +4566,9 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .invalidate_style_after_validity_change = RustDOMHooks::invalidate_style_after_validity_change,
         .is_fully_active = RustDOMHooks::is_fully_active,
         .clear_search_input_of_cancel_button = RustDOMHooks::clear_search_input_of_cancel_button,
+        .constraint_flags = RustDOMHooks::constraint_flags,
+        .set_input_value = RustDOMHooks::set_input_value,
+        .before_stepping_by_user_interaction = RustDOMHooks::before_stepping_by_user_interaction,
         .form_step = RustDOMHooks::form_step,
         .form_string = RustDOMHooks::form_string,
         .fire_formdata_event = RustDOMHooks::fire_formdata_event,
@@ -4502,9 +4582,14 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .fire_command_event = RustDOMHooks::fire_command_event,
         .popover_step = RustDOMHooks::popover_step,
         .fire_beforetoggle_event = RustDOMHooks::fire_beforetoggle_event,
-        .establish_close_watcher = RustDOMHooks::establish_close_watcher,
-        .close_watcher_step = RustDOMHooks::close_watcher_step,
+        .close_watcher_manager = RustDOMHooks::close_watcher_manager,
+        .window_step = RustDOMHooks::window_step,
+        .fire_cancel_event = RustDOMHooks::fire_cancel_event,
+        .is_editable_or_editing_host = RustDOMHooks::is_editable_or_editing_host,
+        .fullscreen_step = RustDOMHooks::fullscreen_step,
+        .fullscreen_node = RustDOMHooks::fullscreen_node,
         .dialog_step = RustDOMHooks::dialog_step,
+        .top_layer_step = RustDOMHooks::top_layer_step,
         .bounding_client_rect_contains = RustDOMHooks::bounding_client_rect_contains,
         .details_step = RustDOMHooks::details_step,
         .queue_toggle_event_task = RustDOMHooks::queue_toggle_event_task,

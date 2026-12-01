@@ -312,7 +312,7 @@ void LocalNavigable::start_download_for_response(GC::Ref<Fetch::Infrastructure::
     auto reader = response->body()->incrementally_read(process_body_chunk, process_end_of_body, process_body_error, GC::Ref { realm.global_object() });
     page().client().page_did_register_download_reader(*download_id, reader);
     if (response->network_transport().has_value())
-        response->resume_body_delivery(*surrounding_agent().fetch_executor);
+        response->resume_body_delivery();
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
@@ -781,46 +781,16 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
     if (navigable->parent() && (navigable->is_local_root() || navigable->is_provisional()))
         navigable->set_delaying_load_events(true);
 
-    auto& realm = navigable->active_window()->principal_realm();
-    TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-    auto navigation_params_or_error = create_navigation_params_from_descriptor(realm, *navigable, move(result.navigation_params));
-    if (navigation_params_or_error.is_error()) {
-        if (!is_superseded_by_newer_navigation) {
-            navigable->set_ongoing_navigation({});
-            navigable->set_delaying_load_events(false);
-        }
-        page().client().navigation_population_failed(request.navigable_id, request.navigation_id);
-        return;
-    }
-    auto navigation_params = navigation_params_or_error.release_value();
-
-    auto output = navigable->heap().allocate<PopulateSessionHistoryEntryDocumentOutput>();
-    output->redirected_url = move(result.redirected_url);
-    output->redirect_replaced_fragment = result.redirect_replaced_fragment;
-    output->classic_history_api_state = move(result.classic_history_api_state);
-    output->resource_cleared = result.resource_cleared;
-    output->navigation_same_site_status = result.navigation_same_site_status;
-    output->inline_content_origin = move(result.inline_content_origin);
-    output->pdf_viewer_origin = move(result.pdf_viewer_origin);
-    output->document_id = result.document_id;
+    // NB: The UI process gave the request's entry the result's replacement document state.
+    result.replacement_document_state.clear();
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
     // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run
     //    these steps:
-    auto fetch_client_origin = request.source_snapshot_params.fetch_client.has_value()
-        ? Optional<URL::Origin> { request.source_snapshot_params.fetch_client->origin }
-        : Optional<URL::Origin> {};
-
-    navigable->queue_navigation_and_traversal_task_for_session_history_entry_population(
+    auto queued = navigable->queue_navigation_and_traversal_task_for_session_history_entry_population(
         history_entry->url(),
-        request.source_snapshot_params.allows_downloading,
-        move(fetch_client_origin),
-        request.user_involvement,
-        request.navigation_id,
-        move(navigation_params),
-        request.csp_navigation_type,
-        Bindings::NavigationTimingType::Navigate,
-        output,
+        request,
+        move(result),
         GC::create_function(navigable->heap(), GC::captures(navigable, history_entry, request.history_handling, request.navigation_id, request.user_involvement), [](auto& navigable, auto& history_entry, auto& history_handling, auto& navigation_id, auto& user_involvement, GC::Ptr<PopulateSessionHistoryEntryDocumentOutput> output) {
             // AD-HOC: This check is not in the spec but we should not continue navigation if ongoing navigation id has changed.
             if (navigable->ongoing_navigation() != navigation_id) {
@@ -851,6 +821,13 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
 
             finalize_a_cross_document_navigation(navigable, to_history_handling_behavior(history_handling), user_involvement, history_entry, pending_document, navigation_id);
         }));
+    if (queued.is_error()) {
+        if (!is_superseded_by_newer_navigation) {
+            navigable->set_ongoing_navigation({});
+            navigable->set_delaying_load_events(false);
+        }
+        page().client().navigation_population_failed(request.navigable_id, request.navigation_id);
+    }
 }
 
 // The local session history entries a navigable can still be asked to activate or update.
@@ -2864,7 +2841,6 @@ void LocalNavigable::populate_session_history_entry_document(NavigationPopulatio
         create_navigation_population_result(*self.active_window(), result, response_steps);
     });
 
-    auto navigation_timing_type = request.history_entry.document_state.reload_pending ? Bindings::NavigationTimingType::Reload : Bindings::NavigationTimingType::BackForward;
     create_navigation_params_for_population(
         *this,
         request.history_entry,
@@ -2874,7 +2850,7 @@ void LocalNavigable::populate_session_history_entry_document(NavigationPopulatio
         request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { request.navigation_id },
         NullOrError {},
         request.csp_navigation_type,
-        navigation_timing_type,
+        request.navigation_timing_type,
         allow_POST,
         received_navigation_params);
 }
@@ -2941,7 +2917,7 @@ GC::Ref<DOM::Document> DocumentToCreate::create_document()
 {
     auto document = m_load_steps->function()(*m_navigation_params);
     if (m_navigation_params->response->network_transport().has_value())
-        m_navigation_params->response->resume_body_delivery(*surrounding_agent().fetch_executor);
+        m_navigation_params->response->resume_body_delivery();
     m_navigation_params = nullptr;
     m_load_steps = nullptr;
     return document;
@@ -3126,24 +3102,38 @@ static void load_document_or_handle_download(GC::Ref<NavigationParams> navigatio
     }
 }
 
-void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_entry_population(
-    URL::URL url,
-    bool source_allows_downloading,
-    Optional<URL::Origin> source_interface_origin,
-    UserNavigationInvolvement user_involvement,
-    Optional<Utf16String> navigation_id,
-    NavigationParamsVariant navigation_params,
-    ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type,
-    Bindings::NavigationTimingType navigation_timing_type,
-    GC::Ref<PopulateSessionHistoryEntryDocumentOutput> output,
-    GC::Ptr<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps)
+ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_history_entry_population(URL::URL url, NavigationPopulationRequest const& request, NavigationPopulationResult result, GC::Ref<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps)
 {
-    if (!active_window()) {
-        stop_response_body_delivery(navigation_params);
-        return;
+    if (!active_window())
+        return Error::from_string_literal("The navigable has no active window");
+    auto& realm = active_window()->principal_realm();
+    TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto navigation_params = TRY(create_navigation_params_from_descriptor(realm, *this, move(result.navigation_params)));
+
+    auto output = heap().allocate<PopulateSessionHistoryEntryDocumentOutput>();
+    output->redirected_url = move(result.redirected_url);
+    output->redirect_replaced_fragment = result.redirect_replaced_fragment;
+    output->classic_history_api_state = move(result.classic_history_api_state);
+    output->resource_cleared = result.resource_cleared;
+    output->navigation_same_site_status = result.navigation_same_site_status;
+    output->inline_content_origin = move(result.inline_content_origin);
+    output->pdf_viewer_origin = move(result.pdf_viewer_origin);
+    output->document_id = result.document_id;
+    if (result.replacement_document_state.has_value()) {
+        output->replacement_document_state = DocumentState::create(result.replacement_document_state->id);
+        apply_session_history_document_state_descriptor_from_ui_process(*output->replacement_document_state, *result.replacement_document_state);
     }
     if (auto* params = navigation_params.get_pointer<GC::Ref<NavigationParams>>())
         (*params)->document_id = output->document_id;
+
+    auto source_allows_downloading = request.source_snapshot_params.allows_downloading;
+    auto source_interface_origin = request.source_snapshot_params.fetch_client.has_value()
+        ? Optional<URL::Origin> { request.source_snapshot_params.fetch_client->origin }
+        : Optional<URL::Origin> {};
+    auto user_involvement = request.user_involvement;
+    auto navigation_id = request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { request.navigation_id };
+    auto csp_navigation_type = request.csp_navigation_type;
+    auto navigation_timing_type = request.navigation_timing_type;
 
     // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run these steps:
     queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, csp_navigation_type, navigation_timing_type, output, completion_steps), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& csp_navigation_type, auto& navigation_timing_type, auto& output, auto& completion_steps) {
@@ -3152,8 +3142,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
         auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && self.ongoing_navigation().has<Traversal>();
         if (navigation_id.has_value() && self.ongoing_navigation() != navigation_id && !is_reload_traversal) {
             stop_response_body_delivery(navigation_params);
-            if (completion_steps)
-                completion_steps->function()(nullptr);
+            completion_steps->function()(nullptr);
             return;
         }
 
@@ -3253,13 +3242,14 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
             auto sniff_bytes = body ? body->sniff_bytes_if_available() : Optional<Fetch::Infrastructure::Body::SniffBytes> { Fetch::Infrastructure::Body::SniffBytes {} };
             if (!sniff_bytes.has_value()) {
                 // Async path: bytes not yet available, wait for them
-                nav_params->response->release_navigation_hold_up_to(*surrounding_agent().fetch_executor, Fetch::Infrastructure::MAX_SNIFF_BYTES);
-                body->wait_for_sniff_bytes(GC::create_function(self.heap(), GC::captures(output, nav_params, navigation_params, completion_steps, source_allows_downloading, source_interface_origin, url, navigation_id, is_reload_traversal), [](auto& output, auto& nav_params, auto& navigation_params, auto& completion_steps, auto& source_allows_downloading, auto& source_interface_origin, auto& url, auto& navigation_id, auto& is_reload_traversal, Fetch::Infrastructure::Body::SniffBytes sniff_bytes) {
+                nav_params->response->release_navigation_hold_up_to(Fetch::Infrastructure::MAX_SNIFF_BYTES);
+                body->wait_for_sniff_bytes(GC::create_function(self.heap(), GC::captures(output, nav_params, navigation_params, completion_steps, source_allows_downloading, source_interface_origin, url, navigation_id, navigation_timing_type), [](auto& output, auto& nav_params, auto& navigation_params, auto& completion_steps, auto& source_allows_downloading, auto& source_interface_origin, auto& url, auto& navigation_id, auto& navigation_timing_type, Fetch::Infrastructure::Body::SniffBytes sniff_bytes) {
                     // AD-HOC: The document may have been destroyed between when the fetch started and when the
                     //         bytes arrived. A response that failed mid-sniff must not be loaded as a document
                     //         off its partial bytes either.
                     // AD-HOC: A navigation that a newer one superseded during the wait does not act on its
                     //         response either, which would otherwise start a download the user replaced.
+                    auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && nav_params->navigable->ongoing_navigation().template has<Traversal>();
                     auto is_superseded = navigation_id.has_value() && nav_params->navigable->ongoing_navigation() != navigation_id && !is_reload_traversal;
                     if (!is_superseded && nav_params->navigable->active_browsing_context() && sniff_bytes.outcome == Fetch::Infrastructure::Body::SniffOutcome::Complete) {
                         load_document_or_handle_download(nav_params, sniff_bytes.bytes, url, source_allows_downloading, source_interface_origin, *output);
@@ -3270,8 +3260,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
                     }
                     output->navigation_params = navigation_params;
                     report_a_document_with_an_origin_of_its_own(*nav_params->navigable, output);
-                    if (completion_steps)
-                        completion_steps->function()(output);
+                    completion_steps->function()(output);
                 }));
                 return;
             }
@@ -3289,14 +3278,14 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
 
         output->navigation_params = navigation_params;
         report_a_document_with_an_origin_of_its_own(self, output);
-        if (completion_steps)
-            completion_steps->function()(output);
+        completion_steps->function()(output);
     }),
         Task::Priority::Normal,
         // A task its document drops unrun stops the body it would have handed on.
         GC::create_function(heap(), GC::captures(navigation_params), [](auto& navigation_params) {
             stop_response_body_delivery(navigation_params);
         }));
+    return {};
 }
 
 void LocalNavigable::create_navigation_params_for_navigation(NavigationPopulationRequest request, GC::Ref<SourceSnapshotParams> source_snapshot_params, NavigationParamsVariant navigation_params, Bindings::NavigationTimingType navigation_timing_type)
