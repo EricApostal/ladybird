@@ -76,10 +76,11 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
     s_ladybird_binary_path = move(ladybird_binary_path);
 
     s_ladybird_resource_root = [] {
-#if defined(AK_OS_ANDROID)
+#if defined(AK_OS_ANDROID) || defined(AK_OS_WINDOWS)
         // Android has no install prefix to find the resources relative to: the helpers are libraries in the app's
         // native library directory, and the resources are files the app unpacked into its own storage. The app
-        // process says where, and its helpers inherit that.
+        // process says where, and its helpers inherit that. The same goes for the Windows app embedding the engine,
+        // whose helpers sit beside the program rather than in $prefix/bin.
         if (auto root = Core::Environment::get("LADYBIRD_RESOURCE_ROOT"sv); root.has_value() && !root->is_empty())
             return ByteString(*root);
 #endif
