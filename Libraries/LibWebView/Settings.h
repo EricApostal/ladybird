@@ -70,7 +70,7 @@ struct Appearance {
     bool show_all_tabs_button { true };
     bool show_sidebar_button { true };
     bool show_menu_bar { false };
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     bool always_show_scrollbars { false };
 #else
     bool always_show_scrollbars { true };

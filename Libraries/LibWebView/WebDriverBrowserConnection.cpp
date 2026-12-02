@@ -20,14 +20,19 @@ namespace WebView {
 
 ErrorOr<NonnullRefPtr<WebDriverBrowserConnection>> WebDriverBrowserConnection::connect(ByteString const& webdriver_endpoint)
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_IOS)
+    (void)webdriver_endpoint;
+    return Error::from_string_literal("WebDriver is not available on iOS");
+#else
+#    if defined(AK_OS_MACOS)
     auto transport_ports = TRY(IPC::bootstrap_transport_from_mach_server(webdriver_endpoint));
     auto transport = TRY(IPC::Transport::create(move(transport_ports.receive_right), move(transport_ports.send_right)));
-#else
+#    else
     auto socket = TRY(Core::LocalSocket::connect(webdriver_endpoint));
     auto transport = TRY(IPC::Transport::from_socket(move(socket)));
-#endif
+#    endif
     return adopt_nonnull_ref_or_enomem(new (nothrow) WebDriverBrowserConnection(move(transport)));
+#endif
 }
 
 WebDriverBrowserConnection::WebDriverBrowserConnection(NonnullOwnPtr<IPC::Transport> transport)

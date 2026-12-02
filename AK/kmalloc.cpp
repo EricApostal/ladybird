@@ -20,14 +20,14 @@
 #    define AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED 1
 #else
 #    include <mimalloc.h>
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
 #        include <mach/vm_statistics.h>
 #    endif
 #endif
 
 #ifdef AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED
 
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
 #        include <malloc/malloc.h>
 #    else
 #        include <malloc.h>
@@ -73,7 +73,7 @@ void* ak_krealloc(HeapPartition, void* ptr, size_t size)
 
 size_t ak_kmalloc_usable_size(void const* ptr)
 {
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
     return malloc_size(ptr);
 #    else
     return malloc_usable_size(const_cast<void*>(ptr));
@@ -99,11 +99,11 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 #else
 
-#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+#    if defined(AK_OS_LINUX) || defined(AK_OS_APPLE)
 static struct MimallocConfiguration {
     MimallocConfiguration()
     {
-#        ifdef AK_OS_MACOS
+#        ifdef AK_OS_APPLE
         // Keep mimalloc allocations separate from IOAccelerator, which uses mimalloc's default tag of 100.
         mi_option_set_default(mi_option_os_tag, VM_MEMORY_APPLICATION_SPECIFIC_1);
         // Avoid eagerly committing segments/arenas and purge abandoned pages when threads exit.

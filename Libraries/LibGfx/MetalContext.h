@@ -6,7 +6,7 @@
 
 #pragma once
 
-#if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_APPLE)
 static_assert(false, "This file must only be used for macOS");
 #endif
 

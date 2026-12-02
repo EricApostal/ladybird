@@ -13,7 +13,7 @@ set(ladybird_helper_processes
 )
 
 # Kills the helpers when the Browser is gone, which the kernel cannot do on macOS.
-if (APPLE)
+if (APPLE AND NOT IOS)
     list(APPEND ladybird_helper_processes ProcessReaper)
 endif()
 
@@ -33,7 +33,8 @@ endfunction()
 # every library in a release bundle carries the same team identifier, so library validation stays on, and debuggers
 # must not be able to attach.
 function(ladybird_sign_helper_process target)
-    if (NOT APPLE)
+    # On iOS the app that embeds the engine signs what it ships.
+    if (NOT APPLE OR IOS)
         return()
     endif()
     cmake_parse_arguments(PARSE_ARGV 1 ARG "ALLOW_JIT" "" "ENTITLEMENTS")

@@ -7,12 +7,13 @@
 #include <AK/OwnPtr.h>
 #include <LibCore/IOSurface.h>
 
-#if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_APPLE)
 static_assert(false, "This file must only be used for macOS");
 #endif
 
 #import <CoreGraphics/CoreGraphics.h>
-#import <IOSurface/IOSurface.h>
+#import <IOKit/IOReturn.h>
+#import <IOSurface/IOSurfaceRef.h>
 
 namespace Core {
 

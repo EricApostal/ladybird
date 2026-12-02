@@ -71,7 +71,7 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_shared_memory(Core::An
     return DecodedImageFrame { move(shared_memory), offset_of_pixels, size, format, alpha_type, move(color_space) };
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_iosurface(Core::IOSurfaceHandle iosurface, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
 {
     TRY(Bitmap::validate_iosurface_holds_pixels_of(iosurface, format, size));
@@ -82,7 +82,7 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_iosurface(Core::IOSurf
 
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create(Bitmap const& bitmap, ColorSpace color_space)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (auto const* iosurface = bitmap.iosurface())
         return create_over_iosurface(Core::IOSurfaceHandle::from_ref(iosurface->core_foundation_pointer()), bitmap.size(), bitmap.format(), bitmap.alpha_type(), move(color_space));
 #endif
@@ -105,7 +105,7 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_with_id(u64 id, Bitmap cons
 
 NonnullRefPtr<Bitmap const> DecodedImageFrame::bitmap_sharing_pixels() const
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (m_iosurface)
         return MUST(Bitmap::create_wrapper(m_format, m_alpha_type, m_size, m_pitch, const_cast<u8*>(m_pixels), [iosurface = m_iosurface] { }));
 #endif
@@ -125,7 +125,7 @@ enum class DecodedImageFramePixelStorage : u8 {
 
 static ErrorOr<void> encode_pixel_storage(Encoder& encoder, Gfx::DecodedImageFrame const& frame)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (auto const* iosurface = frame.iosurface()) {
         TRY(encoder.encode(to_underlying(DecodedImageFramePixelStorage::IOSurface)));
         TRY(encoder.append_attachment(Attachment::from_mach_port(iosurface->create_mach_port(), Core::MachPort::MessageRight::MoveSend)));
@@ -154,12 +154,12 @@ ErrorOr<Gfx::DecodedImageFrame> decode(Decoder& decoder)
 {
     Optional<IPC::File> shared_memory_file;
     u64 offset_of_pixels = 0;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     Optional<Core::IOSurfaceHandle> iosurface;
 #endif
     auto pixel_storage = TRY(decoder.decode<UnderlyingType<DecodedImageFramePixelStorage>>());
     if (pixel_storage == to_underlying(DecodedImageFramePixelStorage::IOSurface)) {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         auto attachment = TRY(decoder.attachments().try_dequeue());
         if (attachment.message_right() != Core::MachPort::MessageRight::MoveSend)
             return Error::from_string_literal("IPC: Gfx::DecodedImageFrame IOSurface attachment is not a moved send right");
@@ -192,7 +192,7 @@ ErrorOr<Gfx::DecodedImageFrame> decode(Decoder& decoder)
 
     auto color_space = TRY(decoder.decode<Gfx::ColorSpace>());
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (iosurface.has_value())
         return Gfx::DecodedImageFrame::create_over_iosurface(iosurface.release_value(), size, format, alpha_type, move(color_space));
 #endif

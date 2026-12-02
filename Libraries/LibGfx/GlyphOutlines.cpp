@@ -11,7 +11,7 @@
 
 #include <harfbuzz/hb.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 
@@ -107,7 +107,7 @@ hb_draw_funcs_t* glyph_outline_draw_funcs()
     return draw_funcs;
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 void append_core_text_glyph_outline(FFI::PathGeometry* outline, CTFontRef font, u32 glyph_id)
 {
     auto path = CTFontCreatePathForGlyph(font, static_cast<CGGlyph>(glyph_id), nullptr);
@@ -150,7 +150,7 @@ public:
     explicit GlyphOutliner(Font const& font)
         : m_font(font)
     {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (auto const* core_text_typeface = as_if<TypefaceCoreText>(font.typeface()); core_text_typeface && core_text_typeface->has_outlines_that_only_core_text_draws())
             m_core_text_font = create_core_text_font_with_variations(core_text_typeface->core_text_font(), font.pixel_size(), font.variation_settings().to_sorted_list());
 #endif
@@ -158,7 +158,7 @@ public:
 
     ~GlyphOutliner()
     {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (m_core_text_font)
             CFRelease(m_core_text_font);
 #endif
@@ -166,7 +166,7 @@ public:
 
     void draw_outline(u32 glyph_id, FFI::PathGeometry* outline) const
     {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (m_core_text_font) {
             append_core_text_glyph_outline(outline, m_core_text_font, glyph_id);
             return;
@@ -189,7 +189,7 @@ public:
     }
 
     Font const& m_font;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // The font at its size and variations, for outlines that only CoreText draws.
     CTFontRef m_core_text_font { nullptr };
 #endif

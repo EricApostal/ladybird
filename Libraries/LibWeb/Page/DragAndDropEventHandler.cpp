@@ -607,7 +607,7 @@ bool DragAndDropEventHandler::allow_text_drop(GC::Ref<DOM::Node> node) const
 
 void DragAndDropEventHandler::update_default_feedback(DOM::Element& element, CSSPixelPoint drag_origin)
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     static constexpr CSSPixels MAXIMUM_IMAGE_DIMENSION = 400;
 #else
     static constexpr CSSPixels MAXIMUM_IMAGE_DIMENSION = 200;

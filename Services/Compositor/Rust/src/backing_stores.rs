@@ -259,7 +259,7 @@ const RESIZE_PADDING: i32 = 256;
 // AD-HOC: On Android the embedder lets go of a store only once the next frame has reached it, which is often after the
 //         display's next tick. A third store lets the frame due then be rendered anyway.
 fn backing_store_count_for(publication: StorePublication) -> usize {
-    if cfg!(any(target_os = "macos", target_os = "android")) && publication != StorePublication::Unpublished {
+    if cfg!(any(target_vendor = "apple", target_os = "android")) && publication != StorePublication::Unpublished {
         return 3;
     }
     2

@@ -1455,7 +1455,7 @@ static bool is_paste_shortcut(Web::InputEvent const& event)
         || (key_event->modifiers & Web::UIEvents::Mod_PlatformCtrl) == 0)
         return false;
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return (key_event->modifiers & Web::UIEvents::Mod_Alt) == 0 || (key_event->modifiers & Web::UIEvents::Mod_Shift) != 0;
 #else
     return (key_event->modifiers & Web::UIEvents::Mod_Alt) == 0;
@@ -1754,7 +1754,7 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
 
 Web::UIEvents::KeyModifier ViewImplementation::history_traversal_key_modifier()
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return Web::UIEvents::KeyModifier::Mod_Super;
 #else
     return Web::UIEvents::KeyModifier::Mod_Alt;

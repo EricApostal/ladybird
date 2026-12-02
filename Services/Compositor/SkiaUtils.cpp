@@ -31,7 +31,7 @@
 #include <effects/SkPerlinNoiseShader.h>
 #include <effects/SkRuntimeEffect.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/MetalContext.h>
 #    include <gpu/ganesh/GrBackendSurface.h>
 #    include <gpu/ganesh/GrDirectContext.h>
@@ -524,7 +524,7 @@ sk_sp<SkImage> sk_image_from_decoded_image_frame(DecodedImageFrame const& frame)
 
 sk_sp<SkImage> sk_texture_image_sharing_pixels_of_decoded_image_frame([[maybe_unused]] DecodedImageFrame const& frame, [[maybe_unused]] SkiaBackendContext& skia_backend_context)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto const* iosurface = frame.iosurface();
     auto* gr_context = skia_backend_context.sk_context();
     if (!iosurface || !gr_context)

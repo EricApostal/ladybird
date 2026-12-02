@@ -123,11 +123,11 @@ fn main() {
     let configuration = layout_table::LayoutConfiguration {
         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
         // Mirrors GC::PrimitiveStorage::default_cage_size, which is smaller on Android, where a process may have only
-        // 512 GiB of address space.
-        primitive_storage_cage_offset_mask: if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "android") {
-            64 * GIB - 1
-        } else {
-            4 * TIB - 1
+        // 512 GiB of address space, and on iOS, where it has a few.
+        primitive_storage_cage_offset_mask: match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+            Ok("ios") => GIB - 1,
+            Ok("android") => 64 * GIB - 1,
+            _ => 4 * TIB - 1,
         },
         // Instrumented frames need more room before the stack is considered exhausted.
         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },

@@ -8,7 +8,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/SharedFontProvider.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 #include <LibGfx/Font/WOFF/Loader.h>
@@ -248,7 +248,7 @@ RefPtr<Typeface> SharedFontProvider::load_platform_font(u64 face_id, [[maybe_unu
     if (m_failed_face_ids.contains(face_id))
         return nullptr;
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto typeface_or_error = TypefaceCoreText::try_load_postscript_name(name.postscript_name);
     if (!typeface_or_error.is_error()) {
         auto typeface = typeface_or_error.release_value();

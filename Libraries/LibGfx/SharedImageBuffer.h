@@ -12,7 +12,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImage.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibCore/IOSurface.h>
 #endif
 
@@ -48,7 +48,7 @@ public:
     }
     RefPtr<Bitmap> bitmap_if_present() const { return m_bitmap; }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     Core::IOSurfaceHandle const& iosurface_handle() const { return m_iosurface_handle; }
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
     LinuxDmaBufHandle const* linux_dmabuf_handle() const { return m_linux_dmabuf_handle.has_value() ? &m_linux_dmabuf_handle.value() : nullptr; }
@@ -62,7 +62,7 @@ public:
 #endif
 
 private:
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     SharedImageBuffer(Core::IOSurfaceHandle&&, NonnullRefPtr<Bitmap>);
     Core::IOSurfaceHandle m_iosurface_handle;
 #else

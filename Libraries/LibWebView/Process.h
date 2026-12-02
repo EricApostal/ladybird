@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Badge.h>
+#include <AK/Function.h>
 #include <AK/RefPtr.h>
 #include <AK/Utf16String.h>
 #include <AK/WeakPtr.h>
@@ -22,6 +23,21 @@
 #include <LibWebView/ProcessType.h>
 
 namespace WebView {
+
+#if defined(AK_OS_IOS)
+// An iOS app may not spawn processes. Its helpers are app extensions, which the app that embeds the engine starts.
+struct ExtensionHelper {
+    pid_t pid { -1 };
+    // The send right of the port the helper receives on.
+    Core::MachPort send_right;
+};
+
+// Starts the helper of the given executable name, such as "ladybird-render", gives it the arguments and the send right of
+// the port the Browser receives on, and returns once the helper has answered with its own.
+using ExtensionHelperLauncher = Function<ErrorOr<ExtensionHelper>(StringView name, ReadonlySpan<ByteString> arguments, Core::MachPort browser_send_right)>;
+
+WEBVIEW_API void set_extension_helper_launcher(ExtensionHelperLauncher);
+#endif
 
 struct ProcessOutputCapture {
     OwnPtr<Core::File> stdout_file;

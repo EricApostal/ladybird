@@ -987,6 +987,11 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
 // documents and about:blank documents no other process can reach, and a WebUI's documents go to no other process.
 RefPtr<WebContentClient> CanonicalNavigable::process_to_host(CanonicalDocument const& document, Optional<URL::Origin> const& initiator_origin) const
 {
+    // With one web content process there is nothing to keep apart: what would otherwise get a process of its own, such
+    // as local files and the browser's own pages, goes where the navigable is.
+    if (Application::the().uses_one_web_content_process())
+        return process_to_host_for_site_isolation(document, initiator_origin);
+
     auto process = process_to_host_for_site_isolation(document, initiator_origin);
 
     // NB: Without site isolation, every document stays with the process holding its navigable, local file content and

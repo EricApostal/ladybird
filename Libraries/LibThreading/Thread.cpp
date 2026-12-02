@@ -76,7 +76,7 @@ ErrorOr<void> Thread::try_start()
 #endif
     if (stack_size > 0)
         pthread_attr_setstacksize(&attr, stack_size);
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     MUST(Core::Platform::apply_thread_qos_to_pthread_attributes(attr, m_qos));
 #endif
 
@@ -89,7 +89,7 @@ ErrorOr<void> Thread::try_start()
             {
                 // pthread_setname_np expects a 16-byte or shorter null-terminated C string.
                 auto thread_name = self->thread_name().substring(0, min(self->thread_name().length(), 15));
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
                 pthread_setname_np(thread_name.characters());
 #elif defined(AK_OS_OPENBSD)
                 pthread_set_name_np(pthread_self(), thread_name.characters());

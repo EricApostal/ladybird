@@ -45,7 +45,7 @@ pub struct Web_DevicePixelPoint {
 
 #[allow(non_upper_case_globals)]
 impl Web_UIEvents_KeyModifier {
-    pub const Mod_PlatformCtrl: Self = if cfg!(target_os = "macos") {
+    pub const Mod_PlatformCtrl: Self = if cfg!(target_vendor = "apple") {
         Self::Mod_Super
     } else {
         Self::Mod_Ctrl

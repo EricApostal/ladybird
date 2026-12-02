@@ -1227,7 +1227,7 @@ void CompositorState::report_live_content(Web::CompositorContextId context_id, R
         if (frame) {
             frame_object.object = make<VideoFrameForRust>(*frame).leak_ptr();
             frame_object.destroy = [](void* object) { delete static_cast<VideoFrameForRust*>(object); };
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
             // The frame holds its surface, so the IOSurface lives as long as the frame.
             if (auto surface = frame->surface())
                 frame_surface = surface->io_surface().core_foundation_pointer();
@@ -1344,7 +1344,7 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
     // The frame waits for no GPU work, and is delivered as finished on the next turn of the event loop.
     if (m_frame_submitted_with_no_gpu_work_in_flight == token)
         return;
-#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
+#if defined(AK_OS_APPLE) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
     auto& event_loop = Core::EventLoop::current();
     auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {
         event_loop.deferred_invoke([self, token] {
@@ -1352,7 +1352,7 @@ void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
         });
     };
 #endif
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // The window server's reads of an IOSurface wait for GPU work that is already scheduled to write it.
     m_skia_backend_context->metal_context().when_committed_work_is_scheduled(move(deliver));
 #elif defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)

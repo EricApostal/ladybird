@@ -1,4 +1,4 @@
-if (APPLE)
+if (APPLE AND NOT IOS)
     set(SOURCES
         DisplaySleepInhibitorIOKit.cpp
         SystemSleepInhibitorIOKit.cpp
@@ -20,7 +20,7 @@ endif()
 
 ladybird_lib(LibWakeLock wakelock)
 
-if (APPLE)
+if (APPLE AND NOT IOS)
     target_link_libraries(LibWakeLock PRIVATE "-framework CoreFoundation" "-framework IOKit")
 elseif ((LINUX AND NOT ANDROID) OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_link_libraries(LibWakeLock PRIVATE LibCore LibThreading PkgConfig::DBUS)

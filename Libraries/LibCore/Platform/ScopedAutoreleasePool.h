@@ -12,7 +12,7 @@
 
 namespace Core {
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 
 class CORE_API ScopedAutoreleasePool {
     AK_MAKE_NONCOPYABLE(ScopedAutoreleasePool);

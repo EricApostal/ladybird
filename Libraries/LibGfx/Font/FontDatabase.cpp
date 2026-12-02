@@ -129,7 +129,7 @@ ErrorOr<Vector<String>> FontDatabase::font_directories()
         "/res/fonts"_string,
     } };
 
-#    elif defined(AK_OS_MACOS)
+#    elif defined(AK_OS_APPLE)
     return Vector<String> { {
         "/System/Library/Fonts"_string,
         "/Library/Fonts"_string,

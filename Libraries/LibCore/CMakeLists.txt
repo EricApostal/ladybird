@@ -103,6 +103,8 @@ endif()
 
 if (APPLE AND NOT IOS)
     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
+endif()
+if (APPLE)
     list(APPEND SOURCES Platform/ThreadQoSMacOS.cpp)
 endif()
 

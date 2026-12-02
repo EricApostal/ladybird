@@ -711,7 +711,7 @@ impl RasterHost {
 
     /// When a frame shown through the presentation can be handed to it.
     pub fn frame_hand_off_through_presentation() -> FrameHandOff {
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
             FrameHandOff::OnceGpuWorkIsScheduled
         } else {
             FrameHandOff::OnceGpuWorkIsFinished

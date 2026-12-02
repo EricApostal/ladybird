@@ -9,7 +9,7 @@
 #include <AK/Platform.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
@@ -62,7 +62,7 @@ static FlyString font_family_name_for_platform(Utf16FlyString const& family_name
     return FlyString::from_utf8_without_validation(family_name_utf8.bytes());
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static Optional<Gfx::SystemUIFontKind> macos_system_ui_font_kind_from_family_name(StringView family)
 {
     if (family.is_one_of("-apple-system"sv, "-apple-system-font"sv, "-webkit-system-font"sv, "system-ui"sv, "ui-sans-serif"sv))
@@ -424,7 +424,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
         return adjusted_font_list ? adjusted_font_list : found_font_list;
     };
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto find_macos_system_ui_font = [&](Gfx::SystemUIFontKind kind, Utf16FlyString const& family) -> RefPtr<Gfx::FontCascadeListBuilder> {
         auto shape_features = shape_features_for(key, &font_feature_values_for_family(family));
         auto typeface = Gfx::TypefaceCoreText::system_ui({ kind, static_cast<u16>(weight), static_cast<u16>(font_width_bucket_from_percentage(font_width.value())), static_cast<u8>(slope) });
@@ -459,7 +459,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
                 return result;
         }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         // Layout tests render system-ui with the test font, as every other platform does, so their dumps match.
         auto platform_family = font_family_name_for_platform(family);
         if (auto system_ui_font_kind = macos_system_ui_font_kind_from_family_name(platform_family.bytes_as_string_view()); system_ui_font_kind.has_value() && !Platform::FontPlugin::the().is_layout_test_mode()) {
@@ -476,7 +476,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
 
     auto find_generic_font = [&](GenericFontFamily family) -> RefPtr<Gfx::FontCascadeListBuilder> {
         auto font_id = to_keyword(family);
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (auto system_ui_font_kind = macos_system_ui_font_kind_from_family_name(string_from_keyword(font_id)); system_ui_font_kind.has_value() && !Platform::FontPlugin::the().is_layout_test_mode()) {
             auto family = utf16_fly_string_from_keyword(font_id);
             if (auto system_font = find_macos_system_ui_font(system_ui_font_kind.value(), family))

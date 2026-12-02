@@ -103,7 +103,7 @@ public:
 
     bool platform_ctrl_key() const
     {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
         return meta_key();
 #else
         return ctrl_key();

@@ -15,9 +15,9 @@ mod platform {
     use core::ptr::NonNull;
 
     // Tags the heap's memory on macOS, as Core::System does, so that tools like vmmap show it apart from malloc.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const MEMORY_TAG: i32 = 241 << 24;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     const MEMORY_TAG: i32 = -1;
 
     pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
@@ -123,7 +123,7 @@ mod platform {
             return;
         };
         // NB: macOS has a paired protocol for this, which its accounting of resident memory understands.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         madvise(address, size, libc::MADV_FREE_REUSABLE, "madvise(MADV_FREE_REUSABLE)");
         // NB: MADV_FREE keeps the pages mapped until the kernel needs them, so a block reused before then takes no
         //     page fault.
@@ -131,6 +131,7 @@ mod platform {
         madvise(address, size, libc::MADV_FREE, "madvise(MADV_FREE)");
         #[cfg(not(any(
             target_os = "macos",
+            target_os = "ios",
             target_os = "linux",
             target_os = "android",
             target_os = "freebsd"
@@ -159,9 +160,9 @@ mod platform {
     ///
     /// The range must be committed memory that was discarded.
     pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         madvise(address, size, libc::MADV_FREE_REUSE, "madvise(MADV_FREE_REUSE)");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (address, size);
     }
 }

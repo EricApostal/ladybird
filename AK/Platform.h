@@ -87,13 +87,16 @@
 #    define AK_OS_LINUX
 #endif
 
-#if defined(__APPLE__) && defined(__MACH__) && !defined(__IOS__)
-#    define AK_OS_MACOS
-#    define AK_OS_BSD_GENERIC
-#endif
-
-#if defined(__IOS__)
-#    define AK_OS_IOS
+// NB: Apple's compilers define nothing of their own that tells iOS from macOS. TargetConditionals.h of the SDK does.
+#if defined(__APPLE__) && defined(__MACH__)
+#    include <TargetConditionals.h>
+#    if TARGET_OS_IPHONE
+#        define AK_OS_IOS
+#    else
+#        define AK_OS_MACOS
+#    endif
+// What macOS and iOS have in common, such as Mach ports, IOSurface, Metal and CoreText.
+#    define AK_OS_APPLE
 #    define AK_OS_BSD_GENERIC
 #endif
 
@@ -280,11 +283,11 @@
 #    define HAS_THREAD_SANITIZER
 #endif
 
-#if __has_feature(blocks) && defined(AK_OS_MACOS)
+#if __has_feature(blocks) && defined(AK_OS_APPLE)
 #    define AK_HAS_BLOCKS
 #endif
 
-#if __has_feature(objc_arc) && defined(AK_OS_MACOS)
+#if __has_feature(objc_arc) && defined(AK_OS_APPLE)
 #    define AK_HAS_OBJC_ARC
 #endif
 

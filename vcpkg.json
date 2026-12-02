@@ -3,7 +3,7 @@
   "dependencies": [
     {
       "name": "angle",
-      "platform": "osx",
+      "platform": "osx | ios",
       "features": [
         "metal"
       ]
@@ -74,7 +74,7 @@
     },
     {
       "name": "harfbuzz",
-      "platform": "osx",
+      "platform": "osx | ios",
       "features": [
         "coretext",
         "icu"
@@ -103,7 +103,7 @@
     "libpsl",
     {
       "name": "libedit",
-      "platform": "!windows & !android"
+      "platform": "!windows & !android & !ios"
     },
     {
       "name": "libwebp",
@@ -216,6 +216,17 @@
       "features": [
         "metal",
         "fontconfig",
+        "harfbuzz",
+        "icu"
+      ]
+    },
+    {
+      "name": "skia",
+      "platform": "ios",
+      "default-features": false,
+      "features": [
+        "metal",
+        "freetype",
         "harfbuzz",
         "icu"
       ]

@@ -242,7 +242,7 @@ public:
     EventResult handle_mouseleave();
     EventResult handle_mousecancel();
     void set_mouse_event_tracking_navigable(Badge<EventHandler>, HTML::LocalNavigable&);
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     bool select_word_for_dictionary_lookup(DevicePixelPoint);
 #endif
     UniqueNodeID node_id_at_position(DevicePixelPoint);

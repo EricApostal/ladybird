@@ -415,7 +415,7 @@ static bool press_opens_context_menu(u32 button, [[maybe_unused]] u32 modifiers)
 {
     if (button == UIEvents::MouseButton::Secondary)
         return true;
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     if (button == UIEvents::MouseButton::Primary && (modifiers & UIEvents::KeyModifier::Mod_Ctrl) != 0)
         return true;
 #endif
@@ -726,7 +726,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
 
         if (delta.x().abs() >= DRAG_THRESHOLD || delta.y().abs() >= DRAG_THRESHOLD) {
             auto result = handle_drag_and_drop_event(DragEvent::Type::DragStart, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, buttons, modifiers, {});
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
             bool should_start_selection_from_preserved_mousedown = m_mousedown_preserved_selection && result != EventResult::Handled;
 #endif
 
@@ -747,7 +747,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
             if (!has_committed_root_box())
                 return EventResult::Accepted;
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
             if (should_start_selection_from_preserved_mousedown) {
                 start_selection_from_preserved_mousedown(read, *document);
 
@@ -1018,7 +1018,7 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
     auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
     auto dispatched_pointer_up = dispatch_a_pointer_event_for_a_device_that_supports_hover(read, PointerEventType::PointerUp, *node, chrome_widget, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     // INTEROP: Blink, WebKit, and Gecko defer changing a selection clicked for a possible drag until an uncancelled
     //          mouseup. Blink and WebKit clear non-editable selections, while Gecko collapses them to a caret.
     if (m_mousedown_preserved_selection && dispatched_pointer_up.result == PointerEventDispatchResult::RunDefaultActions)
@@ -2305,14 +2305,14 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             return perform_paste_action(Clipboard::PasteMode::AllMimeTypes);
         if (key == UIEvents::KeyCode::Key_Z)
             return Editing::perform_history_action(*document, Editing::HistoryAction::Undo);
-#if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_APPLE)
         // INTEROP: Chromium redoes on Ctrl+Y on Windows and Linux; on macOS Cmd+Y is not a redo shortcut.
         if (key == UIEvents::KeyCode::Key_Y)
             return Editing::perform_history_action(*document, Editing::HistoryAction::Redo);
 #endif
     }
     if ((modifiers & UIEvents::Mod_PlatformCtrl) != 0 && (modifiers & UIEvents::Mod_Shift) != 0 && key == UIEvents::KeyCode::Key_V) {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
         // INTEROP: On macOS the system-wide Paste and Match Style shortcut also holds Option. Gecko accepts it with and
         //          without Option, and Blink accepts it with Option.
         return perform_paste_action(Clipboard::PasteMode::PlainTextOnly);
@@ -2330,7 +2330,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
         if (auto delete_result = handle_delete_key(*target); delete_result.has_value())
             return delete_result.value();
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
         if ((modifiers & UIEvents::Mod_Super) != 0) {
             if (key == UIEvents::KeyCode::Key_Left) {
                 key = UIEvents::KeyCode::Key_Home;
@@ -2397,7 +2397,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             Optional<InputEventsTarget::CollapseSelection> collapse;
             if (modifiers & UIEvents::Mod_Shift)
                 collapse = InputEventsTarget::CollapseSelection::No;
-#if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_APPLE)
             else if ((modifiers & ~UIEvents::Mod_Keypad) == UIEvents::Mod_None && !is<HTML::HTMLInputElement>(document->focused_area().ptr()))
                 collapse = InputEventsTarget::CollapseSelection::Yes;
 #endif
@@ -3797,7 +3797,7 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
 
     if (button != UIEvents::MouseButton::Primary)
         return;
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     if (modifiers & UIEvents::KeyModifier::Mod_Ctrl)
         return;
 #endif
@@ -3821,7 +3821,7 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     if (user_select == CSS::UserSelect::None)
         return;
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     if (m_mousedown_target_is_drag_candidate && click_count == 1 && !(modifiers & UIEvents::KeyModifier::Mod_Shift) && selection_contains_position(document, *caret_position)) {
         m_mousedown_preserved_selection = true;
         return;
@@ -4031,7 +4031,7 @@ Optional<Painting::CaretPosition> EventHandler::caret_position_for_mouse_selecti
     return caret_position;
 }
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 bool EventHandler::select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position)
 {
     auto document = m_navigable->active_document();
@@ -4114,7 +4114,7 @@ static bool selection_contains_position(DOM::Document& document, Painting::Caret
     return contains_position.value();
 }
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 bool EventHandler::select_word_at_position(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position)
 {
     auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
@@ -4869,7 +4869,7 @@ bool EventHandler::initiate_paragraph_selection(DOM::Document& document, Paintin
 
 static constexpr bool context_menu_press_selects_text()
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return true;
 #else
     return false;
@@ -5165,7 +5165,7 @@ void EventHandler::clear_mousedown_tracking()
     m_mousedown_visual_viewport_position = {};
     m_mousedown_click_count = 0;
     m_mousedown_target_is_drag_candidate = false;
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     m_mousedown_preserved_selection = false;
 #endif
 }

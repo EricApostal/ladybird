@@ -24,7 +24,7 @@ static u64 query_current_thread_id()
     return static_cast<u64>(gettid());
 #elif defined(AK_OS_WINDOWS)
     return GetCurrentThreadId();
-#elif defined(AK_OS_MACOS)
+#elif defined(AK_OS_APPLE)
     u64 thread_id { 0 };
     pthread_threadid_np(nullptr, &thread_id);
     return thread_id;

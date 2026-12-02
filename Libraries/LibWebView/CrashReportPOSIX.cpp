@@ -5,7 +5,7 @@
  */
 
 #include <AK/Demangle.h>
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 #    include <LibCore/CrashReportDataMacOS.h>
 #else
 #    include <LibCore/CrashReportDataLinux.h>
@@ -29,7 +29,7 @@ static Optional<SymbolAtAddress> symbolicate_image(ReportFrame const& frame, Ima
 void CrashReport::symbolicate_frame(ReportFrame& frame)
 {
     Optional<SymbolAtAddress> symbol;
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     for (u32 i = 0; i < _dyld_image_count() && !symbol.has_value(); ++i)
         symbol = symbolicate_image(frame, image_at_index(i));
 #else

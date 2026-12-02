@@ -796,7 +796,7 @@ Optional<CaretLocation> CaretNavigator::move_by_page(CaretLocation const& locati
     if (page_height <= 0)
         return {};
     auto page_distance = static_cast<i32>(page_height * 0.875);
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     page_distance = max(page_distance, page_height - 40);
 #endif
     page_distance = max(page_distance, 1);

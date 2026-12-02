@@ -56,7 +56,7 @@ struct sockaddr;
 
 #if defined(AK_OS_LINUX)
 #    include <sys/vfs.h>
-#elif defined(AK_OS_MACOS)
+#elif defined(AK_OS_APPLE)
 #    include <sys/mount.h>
 #endif
 
@@ -69,7 +69,7 @@ namespace Core::System {
 
 #if !defined(AK_OS_WINDOWS)
 
-#    if !defined(AK_OS_MACOS) && !defined(AK_OS_HAIKU)
+#    if !defined(AK_OS_APPLE) && !defined(AK_OS_HAIKU)
 ErrorOr<int> accept4(int sockfd, struct sockaddr*, socklen_t*, int flags);
 #    endif
 
@@ -83,7 +83,7 @@ CORE_API ErrorOr<sighandler_t> signal(int signal, sighandler_t handler);
 #    endif
 CORE_API ErrorOr<struct stat> fstat(int fd);
 CORE_API ErrorOr<struct stat> fstatat(int fd, StringView path, int flags);
-#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+#    if defined(AK_OS_LINUX) || defined(AK_OS_APPLE)
 CORE_API ErrorOr<struct statfs> statfs(StringView path);
 CORE_API ErrorOr<struct statfs> fstatfs(int fd);
 #    endif

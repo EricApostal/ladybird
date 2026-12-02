@@ -121,7 +121,7 @@ fn masked_string_parameter(context: &ContextState, cx: &CallContext, pname: u32)
 fn unmasked_vendor(context: &ContextState, cx: &CallContext) -> Value {
     let vendor = context.proxy.get_string(GL_VENDOR);
     let text: Option<&str> = match navigator_compatibility_mode() {
-        MODE_WEBKIT if cfg!(target_os = "macos") => Some("Apple Inc."),
+        MODE_WEBKIT if cfg!(target_vendor = "apple") => Some("Apple Inc."),
         MODE_GECKO => gpu_vendor_name(&vendor, &context.proxy.get_string(GL_RENDERER)),
         _ => None,
     };
@@ -135,7 +135,7 @@ fn unmasked_vendor(context: &ContextState, cx: &CallContext) -> Value {
 /// there, and one claiming Gecko answers with a representative device of the GPU's family.
 fn unmasked_renderer(context: &ContextState, cx: &CallContext) -> Value {
     match navigator_compatibility_mode() {
-        MODE_WEBKIT if cfg!(target_os = "macos") => string_value(cx, Utf16String::from_ascii(b"Apple GPU")),
+        MODE_WEBKIT if cfg!(target_vendor = "apple") => string_value(cx, Utf16String::from_ascii(b"Apple GPU")),
         MODE_GECKO => string_value(cx, sanitized_renderer(context)),
         _ => string_parameter(context, cx, GL_RENDERER),
     }

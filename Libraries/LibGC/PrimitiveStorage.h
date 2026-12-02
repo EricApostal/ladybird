@@ -32,7 +32,10 @@ public:
         Yes,
     };
 
-#if defined(AK_OS_ANDROID)
+#if defined(AK_OS_IOS)
+    // AD-HOC: An iOS process has a few GiB of address space. LibJS/Rust/build.rs mirrors this size for iOS.
+    static constexpr size_t default_cage_size = 1ull * GiB;
+#elif defined(AK_OS_ANDROID)
     // NB: Most Android kernels give a process a 39-bit address space, 512 GiB in all, which a 4 TiB reservation can
     //     never fit in, so WebContent died with ENOMEM as it started. 64 GiB of typed array and buffer storage is far
     //     more than a phone has memory for. LibJS/Rust/build.rs mirrors this size for Android.
@@ -45,8 +48,13 @@ public:
     // NB: JIT code accesses typed array elements at a masked offset plus a
     //     zero-extended 32-bit index scaled by at most 8, which this keeps in
     //     inaccessible memory past the cage.
+#if defined(AK_OS_IOS)
+    // AD-HOC: There is no JIT on iOS, and no room for a guard that its accesses would need.
+    static constexpr size_t cage_guard_size = 16ull * MiB;
+#else
     static constexpr size_t cage_guard_size = 32ull * GiB;
     static_assert(cage_guard_size >= (1ull << 32) * 8, "JIT typed array accesses reach a 32-bit index times 8 bytes past a masked offset");
+#endif
     static constexpr size_t invalid_offset = NumericLimits<size_t>::max();
 
     static PrimitiveStorage& the();

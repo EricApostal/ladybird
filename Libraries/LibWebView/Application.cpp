@@ -50,6 +50,7 @@
 #include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
 #include <LibWebView/CookieJar.h>
@@ -1762,7 +1763,7 @@ void Application::crash_compositor_process()
 TabProcesses Application::tab_processes() const
 {
     // Disable site isolation when debugging WebContent. Otherwise, the process swap may interfere with the gdb session.
-    if (browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
+    if (uses_one_web_content_process() || browser_options().debug_helper_processes.contains_slow(ProcessType::WebContent))
         return TabProcesses::PerTabWithoutSiteIsolation;
     return m_settings->tab_settings().tab_processes;
 }
@@ -1774,8 +1775,49 @@ bool Application::tabs_may_share_processes() const
         && tab_processes() != TabProcesses::PerTab;
 }
 
+RefPtr<WebContentClient> Application::only_web_content_process(BrowsingSession const& session) const
+{
+    RefPtr<WebContentClient> found;
+    if (!uses_one_web_content_process())
+        return found;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open() || &client.session() != &session)
+            return IterationDecision::Continue;
+        found = client;
+        return IterationDecision::Break;
+    });
+    return found;
+}
+
+// A tab's traversable in a process that runs already, made as the first one of a new process is.
+ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab_in(WebContentClient& client)
+{
+    auto page_id = allocate_page_id();
+    auto root_navigable_id = allocate_ui_process_cross_process_id();
+    auto document_state_id = allocate_ui_process_cross_process_id();
+    auto document_id = allocate_ui_process_cross_process_id();
+    auto environment_id = Web::HTML::EnvironmentId::generate();
+
+    auto initial_history_entry = Web::HTML::create_initial_session_history_entry_descriptor(document_state_id, {}, {});
+    initial_history_entry.document_state.origin = URL::Origin::create_opaque();
+    client.async_create_top_level_page(page_id, root_navigable_id, initial_history_entry, document_id, environment_id, Web::HTML::VisibilityState::Hidden);
+
+    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(root_navigable_id, {}, move(initial_history_entry), document_id, move(environment_id));
+    auto& page = client.open_page_for_new_top_level_traversable(page_id, traversable);
+    page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
+    return NonnullRefPtr { page };
+}
+
 ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPrivate is_private)
 {
+    if (uses_one_web_content_process()) {
+        auto session = is_private == IsPrivate::Yes ? session_for_new_view(IsPrivate::Yes) : NonnullRefPtr { default_session() };
+        if (auto client = only_web_content_process(*session))
+            return open_page_for_new_tab_in(*client);
+        auto client = TRY(create_web_content_client(*session, allocate_page_id()));
+        return client->open_initial_page_for_new_top_level_traversable();
+    }
+
     if (m_spare_web_content_process && !m_spare_web_content_process->is_open())
         m_spare_web_content_process = nullptr;
 
@@ -1794,6 +1836,8 @@ ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPriv
 
 ErrorOr<NonnullRefPtr<WebContentClient>> Application::launch_web_content_process_without_page(BrowsingSession& session)
 {
+    if (auto client = only_web_content_process(session))
+        return client.release_nonnull();
     return create_web_content_client(session, allocate_page_id());
 }
 
@@ -1810,6 +1854,9 @@ ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_fram
 
 void Application::launch_spare_web_content_process()
 {
+    if (uses_one_web_content_process())
+        return;
+
     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
     // session and can race browser shutdown while bootstrapping.
     if (browser_options().webdriver_browser_endpoint.has_value())

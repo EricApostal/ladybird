@@ -21,7 +21,7 @@
 #include <LibGfx/Rect.h>
 #include <LibIPC/Forward.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibCore/IOSurface.h>
 #endif
 
@@ -58,7 +58,7 @@ public:
 
     static ErrorOr<DecodedImageFrame> create(Bitmap const&, ColorSpace = {});
     static ErrorOr<DecodedImageFrame> create_over_shared_memory(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize, BitmapFormat, AlphaType, ColorSpace = {});
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     static ErrorOr<DecodedImageFrame> create_over_iosurface(Core::IOSurfaceHandle, IntSize, BitmapFormat, AlphaType, ColorSpace = {});
 #endif
 
@@ -99,14 +99,14 @@ public:
     Core::AnonymousBuffer const& shared_memory() const { return m_shared_memory; }
     size_t offset_of_pixels() const { return m_offset_of_pixels; }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     Core::IOSurfaceHandle const* iosurface() const { return m_iosurface ? &m_iosurface->handle : nullptr; }
 #endif
 
     bool has_same_pixels_as(DecodedImageFrame const& other) const { return m_pixels == other.m_pixels; }
     bool pixels_are_held_elsewhere() const
     {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (m_iosurface)
             return m_iosurface->ref_count() > 1;
 #endif
@@ -116,7 +116,7 @@ public:
     NonnullRefPtr<Bitmap const> bitmap_sharing_pixels() const;
 
 private:
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // Copies of a frame share one of these, so that whether anything else holds the pixels is a matter of counting.
     struct SharedIOSurface : public AtomicRefCounted<SharedIOSurface> {
         explicit SharedIOSurface(Core::IOSurfaceHandle handle)
@@ -141,7 +141,7 @@ private:
     {
     }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     DecodedImageFrame(NonnullRefPtr<SharedIOSurface> iosurface, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
         : m_identity(adopt_ref(*new SharedIdentity(next_id())))
         , m_iosurface(move(iosurface))
@@ -164,7 +164,7 @@ private:
     NonnullRefPtr<SharedIdentity> m_identity;
     Core::AnonymousBuffer m_shared_memory;
     size_t m_offset_of_pixels { 0 };
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     RefPtr<SharedIOSurface> m_iosurface;
 #endif
     u8 const* m_pixels { nullptr };

@@ -35,6 +35,10 @@ elseif(VCPKG_TARGET_IS_UWP)
     string(APPEND VCPKG_C_FLAGS " -DU_PLATFORM_HAS_WINUWP_API=1")
     string(APPEND VCPKG_CXX_FLAGS " -DU_PLATFORM_HAS_WINUWP_API=1")
     vcpkg_list(APPEND BUILD_OPTIONS "\"PKGDATA_OPTS=--windows-uwp-build -O ../data/icupkg.inc\"")
+elseif(VCPKG_TARGET_IS_IOS)
+    # ICU's configure knows Apple's platforms only as Darwin. This comes after
+    # the --host vcpkg gives, and so replaces it.
+    vcpkg_list(APPEND CONFIGURE_OPTIONS --host=aarch64-apple-darwin)
 elseif(VCPKG_TARGET_IS_OSX AND VCPKG_LIBRARY_LINKAGE STREQUAL "dynamic")
     vcpkg_list(APPEND CONFIGURE_OPTIONS --enable-rpath)
     if(DEFINED CMAKE_INSTALL_NAME_DIR)

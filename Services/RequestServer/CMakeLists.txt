@@ -15,6 +15,9 @@ set(SOURCES
 
 if (LINUX)
     list(APPEND SOURCES SandboxLinux.cpp)
+elseif (IOS)
+    # The Security framework judges certificates there as it does on macOS.
+    list(APPEND SOURCES SystemTrustMacOS.cpp)
 elseif (APPLE)
     list(APPEND SOURCES SandboxMacOS.cpp SystemTrustMacOS.cpp)
 elseif (WIN32)

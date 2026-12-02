@@ -18,7 +18,11 @@ use ak::Zone;
 
 /// The most bytes that the work data of one compile can take. It is address space, which costs nothing before it is
 /// used, and it is far above what the largest pattern takes.
+#[cfg(not(target_os = "ios"))]
 const LIMIT: usize = 1 << 34;
+// AD-HOC: An iOS process has a few GiB of address space, which each of these zones takes its limit from.
+#[cfg(target_os = "ios")]
+const LIMIT: usize = 1 << 28;
 
 /// The most bytes of memory that the zone keeps for the next compile. Nearly all patterns need far less.
 const MAXIMUM_SPARE_SIZE: usize = 1024 * 1024;

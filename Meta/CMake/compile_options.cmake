@@ -242,7 +242,9 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
+    if (NOT IOS)
+        list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
+    endif()
     add_cxx_link_options(LINKER:-dead_strip)
 
     # The debug info of LTO code lives in the objects the linker generates, which it deletes after linking unless told

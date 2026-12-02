@@ -108,7 +108,7 @@ fn lowest_address_within_size_limit(top: usize, size: usize, page_size: usize, m
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(clippy::unnecessary_wraps)] // The other platforms' versions can fail.
 fn thread_stack_lowest_address() -> Option<usize> {
     // SAFETY: These only read the stack of the calling thread.
@@ -138,7 +138,7 @@ fn thread_stack_lowest_address() -> Option<usize> {
     Some(low_limit + stack_guarantee as usize)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
 fn thread_stack_lowest_address() -> Option<usize> {
     None
 }

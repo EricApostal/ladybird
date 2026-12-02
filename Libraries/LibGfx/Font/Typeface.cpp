@@ -18,7 +18,7 @@
 #include <LibGfx/Font/FontVariationSettings.h>
 #include <LibGfx/Font/Typeface.h>
 #include <LibGfx/RustFFI.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 #include <LibIPC/Decoder.h>
@@ -390,7 +390,7 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
     }
     case Gfx::Typeface::FontDataFormat::SystemUIFont: {
         auto style = TRY(decoder.decode<Gfx::SystemUIFontStyle>());
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (auto typeface = Gfx::TypefaceCoreText::system_ui(style))
             return typeface.release_nonnull();
 #else
@@ -400,7 +400,7 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
     }
     case Gfx::Typeface::FontDataFormat::PlatformFontName: {
         auto postscript_name = TRY(decoder.decode<String>());
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         return TRY(Gfx::TypefaceCoreText::try_load_postscript_name(postscript_name));
 #else
         (void)postscript_name;

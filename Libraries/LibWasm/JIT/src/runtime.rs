@@ -22,7 +22,7 @@ use libwasm_module::abi::{
 /// cleaned to where instruction fetches see them and the instruction cache lines invalidated; x86-64 keeps its caches
 /// coherent.
 pub fn flush_instruction_cache(start: usize, length: usize) {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
     {
         unsafe extern "C" {
             fn sys_icache_invalidate(start: *mut core::ffi::c_void, length: usize);
@@ -30,7 +30,7 @@ pub fn flush_instruction_cache(start: usize, length: usize) {
         // SAFETY: The range is code the caller just wrote.
         unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, length) };
     }
-    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    #[cfg(all(target_arch = "aarch64", not(any(target_os = "macos", target_os = "ios"))))]
     // SAFETY: Cache maintenance by address changes no data.
     unsafe {
         let cache_type: u64;

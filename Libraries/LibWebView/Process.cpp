@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
@@ -35,6 +36,15 @@
 #endif
 
 namespace WebView {
+
+#if defined(AK_OS_IOS)
+static NeverDestroyed<ExtensionHelperLauncher> s_extension_helper_launcher;
+
+void set_extension_helper_launcher(ExtensionHelperLauncher launcher)
+{
+    *s_extension_helper_launcher = move(launcher);
+}
+#endif
 
 Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
     : m_pid(process.pid())
@@ -365,6 +375,11 @@ ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::
 
 ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
 {
+#if defined(AK_OS_IOS)
+    // NB: An extension's output goes to the system log, and there are no descriptors to give it.
+    capture_output = false;
+#endif
+
     // Set up pipes for stdout/stderr capture if requested
     ProcessOutputCapture output_capture;
     Array<int, 2> stdout_pipe {};
@@ -403,7 +418,20 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
 #endif
     } };
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_IOS)
+    auto receive_right = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
+    auto send_right = TRY(receive_right.insert_right(Core::MachPort::MessageRight::MakeSend));
+
+    // The helper may send messages before the transport here is constructed.
+    IPC::Transport::raise_receive_queue_limit(receive_right);
+
+    if (!*s_extension_helper_launcher)
+        return Error::from_string_literal("The app has not said how its helper extensions are started");
+    auto helper = TRY((*s_extension_helper_launcher)(spawn_options.name, spawn_options.arguments, move(send_right)));
+    process = Core::Process::adopt_pid(helper.pid);
+
+    auto transport = TRY(IPC::Transport::create(move(receive_right), move(helper.send_right)));
+#elif defined(AK_OS_MACOS)
     auto port_a_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
     auto port_a_send = TRY(port_a_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
     auto port_b_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
@@ -555,7 +583,7 @@ ErrorOr<int> Process::create_ipc_socket(ByteString const& socket_path)
     if (SetHandleInformation(to_handle(socket_fd), HANDLE_FLAG_INHERIT, 0) == 0)
         return Error::from_windows_error();
 #else
-#    ifdef SOCK_NONBLOCK
+#    if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
     auto socket_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
 #    else
     auto socket_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0));

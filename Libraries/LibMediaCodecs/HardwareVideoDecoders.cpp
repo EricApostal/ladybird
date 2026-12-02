@@ -6,7 +6,7 @@
 
 #include <AK/Array.h>
 #include <LibMediaCodecs/HardwareVideoDecoders.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibMediaCodecs/VideoToolbox/VideoToolboxVideoDecoder.h>
 #endif
 #ifdef USE_VULKAN_DMABUF_IMAGES
@@ -21,7 +21,7 @@
 
 namespace Media {
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_videotoolbox_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data, DecoderLatency)
 {
     return NonnullOwnPtr<VideoDecoder> { TRY(VideoToolbox::VideoToolboxVideoDecoder::try_create(codec_id, codec_initialization_data)) };
@@ -51,7 +51,7 @@ static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundati
 
 ReadonlySpan<VideoDecoderRegistration> hardware_video_decoders()
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     static constexpr Array decoders {
         VideoDecoderRegistration { VideoToolbox::VideoToolboxVideoDecoder::capabilities, create_videotoolbox_video_decoder },
     };

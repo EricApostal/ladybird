@@ -39,7 +39,7 @@ static int memfd_create(char const* name, unsigned int flags)
 #    include <sys/sendfile.h>
 #endif
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_APPLE)
 #    include <mach-o/dyld.h>
 #    include <mach/vm_statistics.h>
 #    include <sys/mman.h>
@@ -47,10 +47,12 @@ static int memfd_create(char const* name, unsigned int flags)
 extern char** environ;
 #endif
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 #    include <LibCore/MachPort.h>
 #    include <mach/mach.h>
-#    include <mach/mach_vm.h>
+#    if defined(AK_OS_MACOS)
+#        include <mach/mach_vm.h>
+#    endif
 #endif
 
 #if defined(AK_OS_BSD_GENERIC) && !defined(AK_OS_SOLARIS)
@@ -70,7 +72,7 @@ extern "C" {
 
 namespace Core::System {
 
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU)
+#if !defined(AK_OS_APPLE) && !defined(AK_OS_HAIKU)
 ErrorOr<int> accept4(int sockfd, sockaddr* address, socklen_t* address_length, int flags)
 {
     auto fd = ::accept4(sockfd, address, address_length, flags);
@@ -109,7 +111,7 @@ ErrorOr<struct stat> fstat(int fd)
     return st;
 }
 
-#if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+#if defined(AK_OS_LINUX) || defined(AK_OS_APPLE)
 ErrorOr<struct statfs> statfs(StringView path)
 {
     if (!path.characters_without_null_termination())
@@ -175,7 +177,7 @@ ErrorOr<void> munmap(void* address, size_t size)
 
 static int mmap_anonymous_fd([[maybe_unused]] MemoryTag tag)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (tag == MemoryTag::GarbageCollector)
         return VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_2);
 #endif
@@ -184,16 +186,22 @@ static int mmap_anonymous_fd([[maybe_unused]] MemoryTag tag)
 
 ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // On macOS, reserving address space that may later become accessible costs time in proportion to its size, while
     // a reservation that can never become accessible costs nothing. Committing memory maps over the reservation, which
     // replaces its protections, so the reservation itself never needs to become accessible.
     int flags = VM_FLAGS_ANYWHERE;
     if (auto tag_flags = mmap_anonymous_fd(tag); tag_flags != -1)
         flags |= tag_flags;
+#    if defined(AK_OS_MACOS)
     mach_vm_address_t address = 0;
     if (auto result = mach_vm_map(mach_task_self(), &address, size, 0, flags, MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_DEFAULT); result != KERN_SUCCESS)
         return mach_error_to_error(result);
+#    else
+    vm_address_t address = 0;
+    if (auto result = vm_map(mach_task_self(), &address, size, 0, flags, MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_DEFAULT); result != KERN_SUCCESS)
+        return mach_error_to_error(result);
+#    endif
     return reinterpret_cast<void*>(address);
 #else
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -267,6 +275,21 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
     fd = memfd_create("", linux_options);
 #elif defined(SHM_ANON)
     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
+#elif defined(AK_OS_IOS)
+    // AD-HOC: An iOS app's sandbox refuses shm_open(). An unlinked file in its temporary directory maps, and passes
+    //         between processes, just as well.
+    auto const* temporary_directory = getenv("TMPDIR");
+    auto path = ByteString::formatted("{}/shm-XXXXXX", temporary_directory ? temporary_directory : "/tmp");
+    Vector<char> path_template;
+    path_template.append(path.characters(), path.length() + 1);
+    fd = ::mkstemp(path_template.data());
+    if (fd >= 0) {
+        if (::unlink(path_template.data()) == -1 || ((options & O_CLOEXEC) && ::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)) {
+            auto saved_errno = errno;
+            TRY(close(fd));
+            return Error::from_errno(saved_errno);
+        }
+    }
 #elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
     // Create the shared memory object under an unpredictable, single-use name, and unlink it immediately — so only the
     // returned fd keeps it alive. Use O_EXCL to ensure that if the name already exists, the open fails.
@@ -924,7 +947,7 @@ ErrorOr<ByteString> current_executable_path()
     size_t len = sizeof(path);
     if (sysctl(mib, 4, path, &len, nullptr, 0) < 0)
         return Error::from_syscall("sysctl"sv, errno);
-#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#elif defined(AK_OS_APPLE)
     u32 size = sizeof(path);
     auto ret = _NSGetExecutablePath(path, &size);
     if (ret != 0)
@@ -1006,7 +1029,7 @@ ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_
     if (sent < 0)
         return Error::from_syscall("sendfile"sv, errno);
     return sent;
-#elif defined(AK_OS_MACOS)
+#elif defined(AK_OS_APPLE)
     auto sent_length = static_cast<off_t>(source_length);
     if (sent_length == 0)
         return 0;

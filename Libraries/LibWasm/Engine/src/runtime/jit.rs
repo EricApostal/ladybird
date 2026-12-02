@@ -276,7 +276,8 @@ pub fn initial_native_entry() -> u64 {
 /// Whether the JIT runs: if `LIBWASM_JIT` wants it, the CPU has the features its code uses, and the process has
 /// executable memory for its stubs, which a hardened runtime without the JIT entitlement does not give it.
 pub(crate) fn enabled() -> bool {
-    options().enabled && native::try_stubs().is_some()
+    // AD-HOC: An iOS app may not run code it wrote, and only a debugger being attached would make it seem to work.
+    !cfg!(target_os = "ios") && options().enabled && native::try_stubs().is_some()
 }
 
 impl Store {
@@ -420,7 +421,10 @@ pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
 
 #[cfg(not(any(
     all(any(target_os = "linux", target_os = "macos", windows), target_arch = "x86_64"),
-    all(any(target_os = "linux", target_os = "macos", target_os = "android"), target_arch = "aarch64")
+    all(
+        any(target_os = "linux", target_os = "macos", target_os = "android"),
+        target_arch = "aarch64"
+    )
 )))]
 pub unsafe fn redirect_fault(_context: *mut libc::c_void) -> bool {
     false
@@ -683,6 +687,8 @@ mod native {
 
     /// The code the process's stores share.
     pub struct Stubs {
+        // AD-HOC: Only a fault in compiled code reads this, and the JIT never runs on iOS.
+        #[cfg_attr(target_os = "ios", allow(dead_code))]
         pub trap_exit: u64,
         pub entry: u64,
         /// Where the entry trampoline's call of compiled code returns to.

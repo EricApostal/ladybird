@@ -12,7 +12,7 @@
 
 #include <errno.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <Accelerate/Accelerate.h>
 #endif
 
@@ -90,7 +90,7 @@ ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable(BitmapFormat format, Alp
     return bitmap;
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static u32 iosurface_pixel_format_of(BitmapFormat format)
 {
     switch (format) {
@@ -163,7 +163,7 @@ static ErrorOr<NonnullRefPtr<Bitmap>> create_over_new_iosurface(BitmapFormat for
 
 ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_shareable_with_gpu_access(BitmapFormat format, AlphaType alpha_type, IntSize size)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (auto bitmap = create_over_new_iosurface(format, alpha_type, size); !bitmap.is_error())
         return bitmap.release_value();
 #endif
@@ -387,7 +387,7 @@ void Bitmap::set_alpha_type_destructive(AlphaType alpha_type)
         return;
     }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     vImage_Buffer buf { .data = m_data, .height = vImagePixelCount(height()), .width = vImagePixelCount(width()), .rowBytes = pitch() };
     vImage_Error err;
     if (m_alpha_type == AlphaType::Unpremultiplied) {

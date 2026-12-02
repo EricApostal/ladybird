@@ -9,7 +9,7 @@
 #include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
 #include <LibMedia/RemoteVideoDecoder.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoDecoder.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibMedia/AudioToolbox/AudioToolboxAudioDecoder.h>
 #endif
 #if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
@@ -55,7 +55,7 @@ static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_ffmpeg_audio_decoder(C
     return NonnullOwnPtr<AudioDecoder> { TRY(FFmpeg::FFmpegAudioDecoder::try_create(codec_id, sample_specification, codec_initialization_data)) };
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_audiotoolbox_audio_decoder(CodecID codec_id, Audio::SampleSpecification const& sample_specification, ReadonlyBytes codec_initialization_data)
 {
     return NonnullOwnPtr<AudioDecoder> { TRY(AudioToolbox::AudioToolboxAudioDecoder::try_create(codec_id, sample_specification, codec_initialization_data)) };
@@ -72,7 +72,7 @@ static DecoderErrorOr<NonnullOwnPtr<AudioDecoder>> create_windows_media_foundati
 ReadonlySpan<AudioDecoderRegistration> audio_decoders()
 {
     static constexpr Array decoders {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         AudioDecoderRegistration { AudioToolbox::AudioToolboxAudioDecoder::capabilities, create_audiotoolbox_audio_decoder },
 #endif
 #ifdef AK_OS_WINDOWS

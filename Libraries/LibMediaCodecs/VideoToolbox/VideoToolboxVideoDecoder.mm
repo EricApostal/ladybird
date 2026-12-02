@@ -279,7 +279,8 @@ DecoderErrorOr<VTDecompressionSessionRef> create_decompression_session(CodecID c
     if (dimensions.width < 1 || dimensions.height < 1 || video_frame_exceeds_limits(dimensions.width, dimensions.height))
         return DecoderError::with_description(DecoderErrorCategory::Corrupted, "Video frame size is outside the supported limits"sv);
 
-    VTRegisterSupplementalVideoDecoderIfAvailable(codec_type_from_codec_id(codec_id));
+    if (__builtin_available(macOS 11.0, iOS 26.2, *))
+        VTRegisterSupplementalVideoDecoderIfAvailable(codec_type_from_codec_id(codec_id));
 
     RetainedRef<CFMutableDictionaryRef> specification { CFDictionaryCreateMutable(kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) };
     if (format.requires_hardware_decoder)

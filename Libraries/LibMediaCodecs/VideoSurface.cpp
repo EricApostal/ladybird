@@ -9,7 +9,7 @@
 #include <LibIPC/Encoder.h>
 #include <LibMediaCodecs/VideoSurface.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/VideoSurfaceImage.h>
 #endif
 
@@ -19,7 +19,7 @@ VideoSurface::~VideoSurface() = default;
 
 Gfx::IntSize VideoSurface::size() const
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return { static_cast<int>(m_io_surface.plane_width(0)), static_cast<int>(m_io_surface.plane_height(0)) };
 #elif defined(AK_OS_LINUX)
     return m_dma_buf.size;
@@ -30,7 +30,7 @@ Gfx::IntSize VideoSurface::size() const
 
 Subsampling VideoSurface::subsampling() const
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     if (auto format = Gfx::biplanar_pixel_format(m_io_surface.pixel_format()); format.has_value())
         return format->subsampling;
 #endif
@@ -40,14 +40,14 @@ Subsampling VideoSurface::subsampling() const
 
 ErrorOr<NonnullRefPtr<Gfx::Bitmap>> VideoSurface::read_back_bitmap([[maybe_unused]] CodingIndependentCodePoints const& cicp) const
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     return Gfx::bitmap_from_video_surface(m_io_surface, cicp);
 #else
     return Error::from_string_literal("This process cannot read the video surface's pixels back");
 #endif
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 
 ErrorOr<NonnullRefPtr<VideoSurface>> VideoSurface::create(Core::IOSurfaceHandle io_surface)
 {
@@ -80,7 +80,7 @@ namespace IPC {
 template<>
 ErrorOr<void> encode([[maybe_unused]] Encoder& encoder, [[maybe_unused]] NonnullRefPtr<Media::VideoSurface> const& surface)
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     TRY(encoder.append_attachment(Attachment::from_mach_port(surface->create_mach_port(), Core::MachPort::MessageRight::MoveSend)));
     return {};
 #elif defined(AK_OS_LINUX)
@@ -95,7 +95,7 @@ ErrorOr<void> encode([[maybe_unused]] Encoder& encoder, [[maybe_unused]] Nonnull
 template<>
 ErrorOr<NonnullRefPtr<Media::VideoSurface>> decode([[maybe_unused]] Decoder& decoder)
 {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     auto attachment = TRY(decoder.attachments().try_dequeue());
     if (attachment.message_right() != Core::MachPort::MessageRight::MoveSend)
         return Error::from_string_literal("VideoSurface attachment is not a moved send right");

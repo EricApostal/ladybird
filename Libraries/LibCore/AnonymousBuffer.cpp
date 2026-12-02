@@ -11,9 +11,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 #    include <mach/mach.h>
-#    include <mach/mach_vm.h>
+// NB: The iOS SDK has only the vm_ calls, whose types are as wide as the mach_vm_ ones on every device it runs on.
+#    if defined(AK_OS_MACOS)
+#        include <mach/mach_vm.h>
+#    endif
 #endif
 
 namespace Core {
@@ -69,14 +72,22 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) c
         return copy;
     }
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     // POSIX shared memory descriptors reject pread() on macOS. Copy through Mach so a concurrent truncation is reported
     // as an error instead of raising SIGBUS while reading the mapping directly.
+#    if defined(AK_OS_MACOS)
     mach_vm_size_t copied_size = 0;
 
     auto result = mach_vm_read_overwrite(mach_task_self(),
         reinterpret_cast<mach_vm_address_t>(data<u8>() + offset), size,
         reinterpret_cast<mach_vm_address_t>(copy.data<void>()), &copied_size);
+#    else
+    vm_size_t copied_size = 0;
+
+    auto result = vm_read_overwrite(mach_task_self(),
+        reinterpret_cast<vm_address_t>(data<u8>() + offset), size,
+        reinterpret_cast<vm_address_t>(copy.data<void>()), &copied_size);
+#    endif
 
     if (result != KERN_SUCCESS || copied_size != size)
         return Error::from_string_literal("Failed to snapshot anonymous buffer");

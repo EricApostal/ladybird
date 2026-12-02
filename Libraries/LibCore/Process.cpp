@@ -455,7 +455,7 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
         CHECK(posix_spawnattr_setsigmask(&spawn_attributes, &signal_mask));
     }
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     // A descriptor that is not close-on-exec at the moment of the spawn would otherwise reach the child, including one
     // that another thread has just received or duplicated. Only pass the standard streams and the descriptors that the
     // file actions name.
@@ -494,7 +494,7 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
                 return {};
             },
             [&](FileAction::DupFd const& action) -> ErrorOr<void> {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
                 // NB: macOS does not clear close-on-exec for a descriptor duplicated onto itself, so it is inherited
                 //     instead.
                 if (action.write_fd == action.fd) {
@@ -630,7 +630,7 @@ ErrorOr<bool> Process::is_being_debugged()
         (void)System::munmap(waits, waits_len);
 
     return traced;
-#elif defined(AK_OS_MACOS) || defined(AK_OS_FREEBSD)
+#elif defined(AK_OS_APPLE) || defined(AK_OS_FREEBSD)
     // https://developer.apple.com/library/archive/qa/qa1361/_index.html
     int mib[4] = {};
     struct kinfo_proc info = {};
@@ -647,7 +647,7 @@ ErrorOr<bool> Process::is_being_debugged()
         return Error::from_syscall("sysctl"sv, errno);
 
     // We're being debugged if the P_TRACED flag is set.
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_APPLE)
     return ((info.kp_proc.p_flag & P_TRACED) != 0);
 #    elif defined(AK_OS_FREEBSD)
     return ((info.ki_flag & P_TRACED) != 0);

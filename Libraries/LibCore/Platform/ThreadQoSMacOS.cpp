@@ -6,7 +6,7 @@
 
 #include <AK/Platform.h>
 
-#if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_APPLE)
 #    error "This file is only available on macOS"
 #endif
 

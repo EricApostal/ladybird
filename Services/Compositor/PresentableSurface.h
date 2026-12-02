@@ -35,7 +35,7 @@ public:
     static NonnullRefPtr<PresentableSurface> create(NonnullRefPtr<Gfx::PaintingSurface>, Gfx::PaintingSurface::Origin);
     // A surface for the stores that remote layers show frames from, or an error where no window server shows them.
     static ErrorOr<NonnullRefPtr<PresentableSurface>> try_create_for_stores(Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // Over the IOSurface that the painting surface draws into, which the window server shows as it is. The surface owns
     // the buffer of the IOSurface where it is given one.
     static NonnullRefPtr<PresentableSurface> create_over_iosurface(NonnullRefPtr<Gfx::PaintingSurface>, Gfx::PaintingSurface::Origin, Gfx::SharedImageBuffer const&, OwnPtr<Gfx::SharedImageBuffer> owned_buffer = {});

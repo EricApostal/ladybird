@@ -123,7 +123,15 @@ set(SOURCES
     WorkerAgentManager.cpp
 )
 
-if (APPLE)
+if (IOS)
+    # What the desktop's backends are made of, such as AppKit and IOKit, iOS lacks. The sources whose guards leave out
+    # AK_OS_MACOS stand in for them.
+    list(APPEND SOURCES
+        CrashReportPOSIX.cpp
+        StringConversionsMacOS.mm
+    )
+    set_source_files_properties(StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+elseif (APPLE)
     list(APPEND SOURCES
         BluetoothAdvertScannerMacOS.mm
         CrashReportPOSIX.cpp
@@ -243,7 +251,9 @@ if (LINUX)
     endif()
 endif()
 
-if (APPLE)
+if (IOS)
+    target_link_libraries(LibWebView PRIVATE "-framework CoreServices" "-framework Foundation" "-framework Security")
+elseif (APPLE)
     target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
 endif()
 

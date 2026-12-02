@@ -11,7 +11,8 @@ option(BUILD_BROWSER_TESTS_ONLY "Only build the tests that run the browser's own
 
 # The optimizing JIT for JavaScript generates code for x86-64 and AArch64 on Linux and macOS, and for x86-64 on Windows.
 # Elsewhere, LibJS runs JavaScript in its interpreter alone.
-if (((LINUX AND NOT ANDROID) OR APPLE) AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+# An iOS app may not write code at run time, so the JIT is off there too.
+if (((LINUX AND NOT ANDROID) OR (APPLE AND NOT IOS)) AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
     set(js_jit_default ON)
 elseif (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(js_jit_default ON)

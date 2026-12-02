@@ -180,7 +180,7 @@ enum KeyModifier {
 
     Is_Press = 0x80,
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     Mod_PlatformCtrl = Mod_Super,
     Mod_PlatformWordJump = Mod_Alt,
 #else

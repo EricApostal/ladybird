@@ -151,6 +151,12 @@ public:
     // Returns true if a touchpad may pull a scroller past the edges of its scroll range, from where it springs back.
     // This needs the platform to say when the fingers lift from the touchpad, or the scroller would stay stretched.
     virtual bool platform_scrolls_elastically() const { return false; }
+
+    // AD-HOC: An embedder that can run only one web content process, such as an iOS app, has every tab share it. There is
+    //         then no site isolation, and no process for a private session beside the default one.
+    virtual bool uses_one_web_content_process() const { return false; }
+    // The running web content process of the session, where there is only to be one. Null otherwise, or if there is none.
+    RefPtr<WebContentClient> only_web_content_process(BrowsingSession const&) const;
     // Returns true if a press on a scrollbar track beside the thumb jumps to that spot, rather than paging toward it.
     virtual bool platform_scrollbar_track_press_jumps() const { return false; }
     // Tells the compositor of a change to what platform_scrollbar_track_press_jumps() returns.
@@ -497,6 +503,7 @@ private:
 
     ErrorOr<void> launch_services();
     void launch_spare_web_content_process();
+    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab_in(WebContentClient&);
     enum class CompositorLaunch {
         Now,
         WhenPlatformFeaturesAreCurrent,

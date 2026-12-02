@@ -13,7 +13,7 @@ add_executable(ImageDecoder main.cpp)
 
 if (LINUX)
     target_sources(ImageDecoder PRIVATE SandboxLinux.cpp)
-elseif (APPLE)
+elseif (APPLE AND NOT IOS)
     target_sources(ImageDecoder PRIVATE SandboxMacOS.cpp)
 elseif (ANDROID)
     target_sources(ImageDecoder PRIVATE SandboxAndroid.cpp)

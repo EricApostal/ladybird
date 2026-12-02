@@ -38,7 +38,7 @@ NonnullRefPtr<PresentableSurface> PresentableSurface::create(NonnullRefPtr<Gfx::
 
 ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_for_stores([[maybe_unused]] Gfx::IntSize size, [[maybe_unused]] RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     return try_create_over_new_iosurface(size, skia_backend_context);
 #elif defined(USE_DIRECTX)
     auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context));
@@ -48,7 +48,7 @@ ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_for_st
 #endif
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 NonnullRefPtr<PresentableSurface> PresentableSurface::create_over_iosurface(NonnullRefPtr<Gfx::PaintingSurface> painting_surface, Gfx::PaintingSurface::Origin origin, Gfx::SharedImageBuffer const& buffer, OwnPtr<Gfx::SharedImageBuffer> owned_buffer)
 {
     RustFFI::FfiCppObject owner {};
@@ -195,7 +195,7 @@ ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::create_surfac
     // NB: A surface larger than the GPU's largest texture can't be a sublayer of its own, so it's drawn into the frame
     //     from memory instead.
     [[maybe_unused]] bool gpu_can_hold_surface_as_one_texture = skia_backend_context && skia_backend_context->can_hold_texture_of_size(size);
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (gpu_can_hold_surface_as_one_texture)
         return PresentableSurface::try_create_over_new_iosurface(size, skia_backend_context);
 #elif defined(USE_DIRECTX)

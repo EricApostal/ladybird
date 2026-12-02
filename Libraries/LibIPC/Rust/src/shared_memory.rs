@@ -143,7 +143,34 @@ impl Drop for MappedPayload {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+// AD-HOC: An iOS app's sandbox refuses shm_open(). An unlinked file in its temporary directory maps, and passes between
+//         processes, just as well.
+#[cfg(target_os = "ios")]
+pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+    use std::hash::{BuildHasher, RandomState};
+
+    for attempt in 0u32..16 {
+        let random = RandomState::new().hash_one((std::process::id(), std::time::Instant::now(), attempt));
+        let path = std::env::temp_dir().join(format!("shm-{random:016x}"));
+        // NB: The standard library opens every file close-on-exec.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                std::fs::remove_file(&path)?;
+                return Ok(file.into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
     use std::os::fd::AsRawFd;

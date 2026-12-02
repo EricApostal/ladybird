@@ -627,7 +627,7 @@ EventResult Page::handle_mousecancel()
     return handle_mousecancel(local_traversable());
 }
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
 {
     auto navigable = hosted_focused_navigable();

@@ -139,10 +139,13 @@ endif()
 
 if (ENABLE_GUI_TARGETS)
     add_subdirectory(Services)
-    add_subdirectory(UI)
+    # On iOS the engine is only embedded, by an app that brings its own UI and links the services itself.
+    if (NOT IOS)
+        add_subdirectory(UI)
+    endif()
 
     # Android has no Compositor process yet, so it keeps Skia elsewhere.
-    if (NOT ANDROID AND NOT VCPKG_TARGET_ANDROID)
+    if (NOT ANDROID AND NOT VCPKG_TARGET_ANDROID AND NOT IOS)
         include(check_skia_confinement)
         set(processes_without_skia ${ladybird_helper_processes} ladybird WebDriver)
         list(REMOVE_ITEM processes_without_skia Compositor)

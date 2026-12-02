@@ -5,7 +5,10 @@ if (ANDROID)
     # AAudio is the NDK's own low-latency output, and the only backend available to us on Android.
     set(LADYBIRD_AUDIO_BACKEND "AAUDIO")
     return()
-elseif (APPLE AND NOT IOS)
+elseif (IOS)
+    # No backend yet: the AudioUnit one drives the Mac's audio hardware, which iOS keeps to itself.
+    return()
+elseif (APPLE)
     set(LADYBIRD_AUDIO_BACKEND "AUDIO_UNIT")
     return()
 elseif (NOT WIN32)

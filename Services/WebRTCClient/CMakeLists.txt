@@ -6,7 +6,7 @@ add_executable(WebRTCClient main.cpp)
 
 if (LINUX)
     target_sources(WebRTCClient PRIVATE SandboxLinux.cpp)
-elseif (APPLE)
+elseif (APPLE AND NOT IOS)
     target_sources(WebRTCClient PRIVATE SandboxMacOS.cpp)
 elseif (ANDROID)
     target_sources(WebRTCClient PRIVATE SandboxAndroid.cpp)

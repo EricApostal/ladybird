@@ -9,6 +9,9 @@
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
+#elif defined(AK_OS_IOS)
+#    include <AK/NeverDestroyed.h>
+#    include <AK/Optional.h>
 #else
 #    include <LibCore/SystemServerTakeover.h>
 #endif
@@ -25,6 +28,28 @@ namespace IPC {
 ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView mach_server_name)
 {
     auto ports = TRY(bootstrap_transport_from_mach_server(mach_server_name));
+    return Transport::create(move(ports.receive_right), move(ports.send_right));
+}
+
+#elif defined(AK_OS_IOS)
+
+struct StartupPorts {
+    Core::MachPort receive_right;
+    Core::MachPort send_right;
+};
+
+static NeverDestroyed<Optional<StartupPorts>> s_startup_ports;
+
+void set_startup_transport_ports(Core::MachPort receive_right, Core::MachPort send_right)
+{
+    *s_startup_ports = StartupPorts { move(receive_right), move(send_right) };
+}
+
+ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
+{
+    if (!s_startup_ports->has_value())
+        return Error::from_string_literal("The app has not given this process its ports");
+    auto ports = s_startup_ports->release_value();
     return Transport::create(move(ports.receive_right), move(ports.send_right));
 }
 

@@ -97,7 +97,7 @@ ErrorOr<void> initialize_libcurl()
     return {};
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 // curl parses the system's root certificates for every connection on macOS, because it keeps its store cache off when
 // verifying through the system trust APIs, and the parsed store costs about 1 MiB for as long as the connection lives.
 // So all connections share one parsed store, replaced as often as curl would replace a store it caches.
@@ -297,7 +297,7 @@ CURLcode configure_ssl_context(CURL*, [[maybe_unused]] void* ssl_context, [[mayb
             ERR_clear_error();
     }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     if (uses_openssl)
         share_certificate_store(static_cast<SSL_CTX*>(ssl_context));
 #endif

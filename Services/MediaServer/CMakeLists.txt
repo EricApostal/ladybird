@@ -8,7 +8,7 @@ add_executable(MediaServer main.cpp)
 
 if (LINUX)
     target_sources(MediaServer PRIVATE SandboxLinux.cpp)
-elseif (APPLE)
+elseif (APPLE AND NOT IOS)
     target_sources(MediaServer PRIVATE SandboxMacOS.cpp)
 elseif (ANDROID)
     target_sources(MediaServer PRIVATE SandboxAndroid.cpp)

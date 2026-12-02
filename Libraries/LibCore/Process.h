@@ -130,6 +130,11 @@ public:
 
     static ErrorOr<Process> spawn(ProcessSpawnOptions const& options);
 
+#if defined(AK_OS_IOS)
+    // Stands for a process that this one did not spawn, such as an extension the system started for the app.
+    static Process adopt_pid(pid_t pid) { return Process { pid }; }
+#endif
+
     static ErrorOr<Process> spawn(StringView path, ReadonlySpan<ByteString> arguments);
     static ErrorOr<Process> spawn(StringView path, ReadonlySpan<StringView> arguments);
 

@@ -122,6 +122,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+// NB: On iOS the extension's main thread is the system's and serves the main queue, and the Compositor runs on another.
 #ifdef AK_OS_MACOS
     if (auto result = Compositor::drain_main_dispatch_queue_in_event_loop(); result.is_error())
         warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());

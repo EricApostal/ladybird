@@ -50,10 +50,10 @@ using namespace Compositing::WebGL;
 
 struct OpenGLContext::ColorBuffer {
     RefPtr<Gfx::PaintingSurface> painting_surface;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     OwnPtr<Gfx::SharedImageBuffer> shared_image_buffer;
 #endif
-#if defined(AK_OS_MACOS) || defined(USE_DIRECTX)
+#if defined(AK_OS_APPLE) || defined(USE_DIRECTX)
     RefPtr<PresentableSurface> presentable_surface;
 #endif
     EGLSurface surface { EGL_NO_SURFACE };
@@ -157,7 +157,7 @@ void OpenGLContext::free_color_buffer([[maybe_unused]] ColorBuffer& color_buffer
 #    endif
 
     if (color_buffer.surface != EGL_NO_SURFACE) {
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
         eglReleaseTexImage(m_impl->display, color_buffer.surface, EGL_BACK_BUFFER);
 #    endif
         eglDestroySurface(m_impl->display, color_buffer.surface);
@@ -166,10 +166,10 @@ void OpenGLContext::free_color_buffer([[maybe_unused]] ColorBuffer& color_buffer
 
     // NB: The compositor may still hold the painting surface of the presented buffer; it keeps the shared image alive.
     color_buffer.painting_surface = nullptr;
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
     color_buffer.shared_image_buffer = nullptr;
 #    endif
-#    if defined(AK_OS_MACOS) || defined(USE_DIRECTX)
+#    if defined(AK_OS_APPLE) || defined(USE_DIRECTX)
     color_buffer.presentable_surface = nullptr;
 #    endif
 #endif
@@ -236,14 +236,14 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #ifdef ENABLE_WEBGL
     bool use_cpu_painting_surface = !skia_backend_context;
 
-#    if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
+#    if !defined(AK_OS_APPLE) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
     if (!use_cpu_painting_surface)
         return {};
 #    endif
 
     Vector<EGLAttrib, 8> display_attributes {
         EGL_PLATFORM_ANGLE_TYPE_ANGLE,
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_APPLE)
         EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
 #    elif defined(USE_VULKAN_DMABUF_IMAGES) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID))
         EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
@@ -284,7 +284,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
     }
 
     EGLint texture_target;
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_APPLE)
     if (use_cpu_painting_surface) {
         texture_target = EGL_TEXTURE_2D;
     } else {
@@ -393,7 +393,7 @@ static void with_texture_bound(GLenum target, GLuint texture, Callback callback)
 }
 #endif
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, Gfx::IntSize size, Gfx::PaintingSurface::Origin origin)
 {
     color_buffer.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::create(size));
@@ -743,7 +743,7 @@ void OpenGLContext::flush_drawing_buffer()
     // With Metal, glFlush flushes the command buffer, but without waiting for it to be scheduled or completed.
     // eglWaitUntilWorkScheduledANGLE flushes the command buffer, and waits until it has been scheduled, hence the name.
     // eglWaitUntilWorkScheduledANGLE only has an effect on CGL and Metal backends, so we only use it on macOS.
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_APPLE)
     if (m_impl->uses_cpu_painting_surface)
         glFinish();
     else
@@ -798,7 +798,7 @@ size_t OpenGLContext::next_color_buffer_index_after(size_t presented_index) cons
 {
     auto& color_buffers = m_impl->color_buffers;
     auto is_busy = [&](size_t index) {
-#    if defined(AK_OS_MACOS) || defined(USE_DIRECTX)
+#    if defined(AK_OS_APPLE) || defined(USE_DIRECTX)
         auto const& presentable_surface = color_buffers[index].presentable_surface;
         return presentable_surface && presentable_surface->is_busy();
 #    else
@@ -825,7 +825,7 @@ bool OpenGLContext::allocate_color_buffer(ColorBuffer& color_buffer)
 
 bool OpenGLContext::allocate_shared_color_buffer([[maybe_unused]] ColorBuffer& color_buffer, [[maybe_unused]] Gfx::IntSize size, [[maybe_unused]] Gfx::PaintingSurface::Origin origin)
 {
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_APPLE)
     allocate_iosurface_color_buffer(color_buffer, size, origin);
     return true;
 #    elif defined(USE_VULKAN_DMABUF_IMAGES)
@@ -885,7 +885,7 @@ bool OpenGLContext::supports_pack_subimage_parameters() const
 
 bool OpenGLContext::can_copy_images_into_textures()
 {
-#if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#if defined(AK_OS_APPLE) || defined(USE_VULKAN_DMABUF_IMAGES)
     return m_skia_backend_context && !m_impl->uses_cpu_painting_surface && supports_copy_texture();
 #else
     // FIXME: Windows shares color buffers too, but ANGLE's Direct3D 11 device may not have run a copy out of the upload
@@ -958,7 +958,7 @@ RefPtr<Gfx::PaintingSurface> OpenGLContext::presented_surface()
 
 RefPtr<PresentableSurface> OpenGLContext::presented_presentable_surface()
 {
-#if defined(AK_OS_MACOS) || defined(USE_DIRECTX)
+#if defined(AK_OS_APPLE) || defined(USE_DIRECTX)
     if (!m_impl->presented_color_buffer_index.has_value() || m_impl->uses_cpu_painting_surface)
         return nullptr;
     // When presenting could not move the page onto another buffer, it goes on drawing into the presented one, which

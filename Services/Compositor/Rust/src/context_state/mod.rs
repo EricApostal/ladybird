@@ -369,9 +369,9 @@ const ZOOM_SETTLES_AFTER: Duration = Duration::from_milliseconds(150);
 
 // INTEROP: The modifier that makes a press beside the thumb page instead of jumping there or the other way around, as in
 //          Chromium and Firefox.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const SCROLLBAR_TRACK_PRESS_INVERTING_MODIFIER: KeyModifier = KeyModifier::Mod_Alt;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 const SCROLLBAR_TRACK_PRESS_INVERTING_MODIFIER: KeyModifier = KeyModifier::Mod_Shift;
 
 // The offset of the visual viewport in the layout viewport, in device pixels of the content it scales.

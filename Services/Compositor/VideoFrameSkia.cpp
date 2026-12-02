@@ -31,7 +31,7 @@
 
 namespace Compositor {
 
-#if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES)
+#if !defined(AK_OS_APPLE) && !defined(USE_VULKAN_DMABUF_IMAGES)
 sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const&, Media::CodingIndependentCodePoints, Gfx::SkiaBackendContext&)
 {
     return nullptr;

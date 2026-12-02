@@ -11,7 +11,7 @@
 #include <AK/Types.h>
 #include <LibCore/Export.h>
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 #    include <pthread.h>
 #endif
 
@@ -27,7 +27,7 @@ enum class ThreadQoS : u8 {
     Background,
 };
 
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
 
 // relative_priority is 0 or negative, down to QOS_MIN_RELATIVE_PRIORITY. Threading::Thread::set_priority() goes
 // through pthread_setschedparam(), which resets the QoS class, so the two must not be combined on one thread.

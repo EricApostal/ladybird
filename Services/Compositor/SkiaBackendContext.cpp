@@ -40,7 +40,7 @@ template<>
 constexpr bool AllocatedWithSystemAllocator<skgpu::VulkanExtensions> = true;
 #endif
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <gpu/ganesh/GrBackendSurface.h>
 #    include <gpu/ganesh/mtl/GrMtlBackendContext.h>
 #    include <gpu/ganesh/mtl/GrMtlBackendSurface.h>
@@ -63,7 +63,7 @@ static constexpr auto skia_resource_cache_critical_watermark = 512 * MiB;
 #else
 static constexpr size_t skia_resource_cache_limit = 96 * MiB;
 static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(2);
-#    ifdef AK_OS_MACOS
+#    ifdef AK_OS_APPLE
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(5);
 #    else
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(1);
@@ -251,7 +251,7 @@ void SkiaBackendContext::initialize_gpu_backend(Optional<GpuDeviceIdentity> cons
 
 RefPtr<SkiaBackendContext> SkiaBackendContext::create_independent_gpu_backend([[maybe_unused]] Optional<GpuDeviceIdentity> const& preferred_device)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto metal_context = get_metal_context();
     if (!metal_context)
         return {};
@@ -410,7 +410,7 @@ RefPtr<SkiaBackendContext> SkiaBackendContext::create_vulkan_context(VulkanConte
 }
 #endif
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 class SkiaMetalBackendContext final : public SkiaBackendContext {
     AK_MAKE_NONCOPYABLE(SkiaMetalBackendContext);
     AK_MAKE_NONMOVABLE(SkiaMetalBackendContext);

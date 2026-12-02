@@ -13,7 +13,7 @@
 #include <LibGfx/Font/SystemFontMatcher.h>
 #include <LibGfx/Font/WOFF/Loader.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 
@@ -80,7 +80,7 @@ static Optional<SystemFontFile> find_loadable_file(StringView path, u32 ttc_inde
     auto typeface = load_mapped_file(mapped_file.release_value(), ttc_index, format);
     if (typeface.is_error())
         return {};
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // The compositor draws the faces of installed fonts with CoreText, which does not load every face that HarfBuzz
     // reads, such as one with hvgl outlines.
     if (!core_text_accepts_font_data(*typeface.value()->font_data_backing(), ttc_index))
@@ -124,7 +124,7 @@ ErrorOr<NonnullRefPtr<Typeface>> load(SystemFontMatch const& match)
             return caches.typefaces.ensure(file, [&] { return move(typeface); });
         },
         [&](PlatformFontName const& name) -> ErrorOr<NonnullRefPtr<Typeface>> {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
             {
                 MutexLocker locker { caches.mutex };
                 if (auto it = caches.platform_typefaces.find(name.postscript_name); it != caches.platform_typefaces.end())

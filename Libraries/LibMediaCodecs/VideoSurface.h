@@ -17,7 +17,7 @@
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Subsampling.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibCore/IOSurface.h>
 #endif
 #ifdef AK_OS_LINUX
@@ -47,7 +47,7 @@ public:
     // Reads the pixels back into memory, which works only where the platform lets this process map the surface.
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> read_back_bitmap(CodingIndependentCodePoints const&) const;
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     static ErrorOr<NonnullRefPtr<VideoSurface>> create(Core::IOSurfaceHandle);
     static ErrorOr<NonnullRefPtr<VideoSurface>> create_from_mach_port(Core::MachPort const&);
     Core::MachPort create_mach_port() const { return m_io_surface.create_mach_port(); }
@@ -63,7 +63,7 @@ public:
 #endif
 
 private:
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     VideoSurface(Core::IOSurfaceHandle io_surface, u64 id)
         : m_io_surface(move(io_surface))
         , m_id(id)

@@ -58,7 +58,7 @@ static Optional<UnixDateTime> start_time_of_browser_with(StringView pid_path)
     auto pid_file_status = Core::File::stat(pid_path);
     if (pid_file_status.is_error())
         return {};
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtimespec);
 #elif !defined(AK_OS_WINDOWS)
     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtim);
@@ -395,7 +395,7 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
     return ProcessDisposition::ContinueMainProcess;
 }
 
-static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration timeout)
+[[maybe_unused]] static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration timeout)
 {
     auto deadline = MonotonicTime::now() + timeout;
     bool done = false;
@@ -453,6 +453,13 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteSt
         browser_pid = peer_pid.value();
 #    endif
 
+#    if defined(AK_OS_IOS)
+    // NB: An app is the only instance of itself there, so nothing is handed over.
+    (void)raw_urls;
+    (void)new_window;
+    (void)handover_timeout;
+    return Error::from_string_literal("There is no other Browser process to connect to on iOS");
+#    else
     auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
     auto client = UIProcessClient::construct(move(transport));
     auto handover = hand_over(*client, raw_urls, new_window, handover_timeout);
@@ -463,6 +470,7 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteSt
         return Error::from_string_literal("The browser that is already running did not take what it was asked to open");
 #    endif
     return HandoverResult { handover, browser_pid };
+#    endif
 }
 #endif
 
@@ -483,6 +491,10 @@ ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
     TRY(m_local_server->take_over_fd(socket_fd));
 
     m_local_server->on_accept = [this](auto client_socket) {
+#    if defined(AK_OS_IOS)
+        (void)this;
+        (void)client_socket;
+#    else
         auto transport = IPC::Transport::from_socket(move(client_socket));
         if (transport.is_error()) {
             dbgln("Failed to create IPC transport for UIProcess client: {}", transport.error());
@@ -490,6 +502,7 @@ ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
         }
 
         accept_transport(transport.release_value());
+#    endif
     };
 
     return {};

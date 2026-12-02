@@ -49,7 +49,7 @@ add_executable(Compositor main.cpp)
 
 if (LINUX)
     target_sources(Compositor PRIVATE SandboxLinux.cpp)
-elseif (APPLE)
+elseif (APPLE AND NOT IOS)
     target_sources(Compositor PRIVATE SandboxMacOS.cpp)
 elseif (ANDROID)
     target_sources(Compositor PRIVATE SandboxAndroid.cpp)

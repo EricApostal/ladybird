@@ -20,7 +20,7 @@
 
 class SkImage;
 
-#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#if defined(AK_OS_APPLE) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
 #    define ENABLE_WEBGL
 #endif
 
@@ -91,7 +91,7 @@ private:
     u32 color_buffer_texture_target() const;
     bool supports_copy_texture();
     bool is_webgl2_or_has_enabled_extension(StringView) const;
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     void allocate_iosurface_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
 #endif
 #if defined(USE_VULKAN_DMABUF_IMAGES)

@@ -47,7 +47,7 @@ public:
         CopySend = MACH_MSG_TYPE_COPY_SEND,
         MakeSend = MACH_MSG_TYPE_MAKE_SEND,
         MakeSendOnce = MACH_MSG_TYPE_MAKE_SEND_ONCE,
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
         CopyReceive = MACH_MSG_TYPE_COPY_RECEIVE,
         DisposeReceive = MACH_MSG_TYPE_DISPOSE_RECEIVE,
         DisposeSend = MACH_MSG_TYPE_DISPOSE_SEND,

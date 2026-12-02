@@ -76,7 +76,7 @@ ErrorOr<void> encode(Encoder& encoder, Gfx::BitmapSequence const& bitmap_sequenc
     for (auto const& bitmap : bitmaps) {
         if (!bitmap)
             continue;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (auto const* iosurface = bitmap->iosurface()) {
             TRY(encoder.encode(to_underlying(Gfx::BitmapBacking::IOSurface)));
             TRY(encoder.append_attachment(Attachment::from_mach_port(iosurface->create_mach_port(), Core::MachPort::MessageRight::MoveSend)));
@@ -98,7 +98,7 @@ static ErrorOr<NonnullRefPtr<Gfx::Bitmap>> decode_bitmap_of(Decoder& decoder, Gf
 
     auto backing = TRY(decoder.decode<UnderlyingType<Gfx::BitmapBacking>>());
     if (backing == to_underlying(Gfx::BitmapBacking::IOSurface)) {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         auto attachment = TRY(decoder.attachments().try_dequeue());
         if (attachment.message_right() != Core::MachPort::MessageRight::MoveSend)
             return Error::from_string_literal("IPC: Gfx::BitmapSequence IOSurface attachment is not a moved send right");

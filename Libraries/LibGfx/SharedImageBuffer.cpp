@@ -19,7 +19,7 @@
 
 namespace Gfx {
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static constexpr auto shared_image_buffer_format = BitmapFormat::BGRA8888;
 static constexpr auto shared_image_buffer_alpha_type = AlphaType::Premultiplied;
 
@@ -142,7 +142,7 @@ SharedImageBuffer SharedImageBuffer::create(IntSize size)
 
 ErrorOr<SharedImageBuffer> SharedImageBuffer::try_create(IntSize size)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto iosurface_handle = TRY(Core::IOSurfaceHandle::try_create(size.width(), size.height()));
     auto bitmap = create_bitmap_from_iosurface(iosurface_handle);
     return SharedImageBuffer(move(iosurface_handle), move(bitmap));
@@ -153,7 +153,7 @@ ErrorOr<SharedImageBuffer> SharedImageBuffer::try_create(IntSize size)
 
 ErrorOr<void> SharedImageBuffer::check_can_import(SharedImage const& shared_image)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     TRY(Core::IOSurfaceHandle::from_mach_port(shared_image.m_port));
 #else
     (void)shared_image;
@@ -163,7 +163,7 @@ ErrorOr<void> SharedImageBuffer::check_can_import(SharedImage const& shared_imag
 
 ErrorOr<SharedImageBuffer> SharedImageBuffer::import_from_shared_image(SharedImage shared_image)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto iosurface_handle = TRY(Core::IOSurfaceHandle::from_mach_port(shared_image.m_port));
     auto bitmap = create_bitmap_from_iosurface(iosurface_handle);
     return SharedImageBuffer(move(iosurface_handle), move(bitmap));
@@ -250,7 +250,7 @@ SharedImageBuffer::~SharedImageBuffer()
 
 SharedImage SharedImageBuffer::export_shared_image() const
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     return SharedImage { m_iosurface_handle.create_mach_port() };
 #elif defined(USE_VULKAN_AHB_IMAGES)
     // Hand out the same buffer again rather than a copy of its pixels: the embedder's other views, and the compositor's

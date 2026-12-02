@@ -18,6 +18,10 @@
 #include <LibGC/HeapBlock.h>
 #include <LibGC/HeapRegion.h>
 
+#if defined(AK_OS_IOS)
+#    include <sys/mman.h>
+#endif
+
 extern "C" {
 GC_API FlatPtr js_heap_region_base = 0;
 }
@@ -35,6 +39,47 @@ class HeapRegion {
 public:
     static constexpr size_t size = HEAP_REGION_SIZE;
 
+#if defined(AK_OS_IOS)
+    // AD-HOC: An iOS process has a few GiB of address space, far too little to reserve a region of 32 GiB. So reserve
+    //         only what the heap may grow to, and take the region to be the 32 GiB aligned range around it. The blocks
+    //         have to start past the low guard of that range and end before its top.
+    static constexpr size_t ios_heap_size = 1 * GiB;
+    static constexpr size_t ios_reservation_size = ios_heap_size + FFI::CHUNK_SIZE + HEAP_REGION_HIGH_GUARD_SIZE;
+
+    static bool fits_in_a_region(FlatPtr reservation)
+    {
+        auto offset = reservation & (size - 1);
+        return offset >= HEAP_REGION_LOW_GUARD_SIZE && offset + ios_reservation_size <= size;
+    }
+
+    // Returns 0 unless the reservation, made near the hint if the kernel can, is one that fits_in_a_region().
+    static FlatPtr try_reserve_near(FlatPtr hint)
+    {
+        auto* reservation = ::mmap(reinterpret_cast<void*>(hint), ios_reservation_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (reservation == MAP_FAILED)
+            return 0;
+        if (fits_in_a_region(reinterpret_cast<FlatPtr>(reservation)))
+            return reinterpret_cast<FlatPtr>(reservation);
+        ::munmap(reservation, ios_reservation_size);
+        return 0;
+    }
+
+    HeapRegion()
+    {
+        // The kernel's own choice, and failing that, places further and further up.
+        auto reservation = try_reserve_near(0);
+        for (FlatPtr region = 0; !reservation && region < 16 * size; region += size) {
+            for (FlatPtr offset = HEAP_REGION_LOW_GUARD_SIZE; !reservation && offset + ios_reservation_size <= size; offset += 2 * GiB)
+                reservation = try_reserve_near(region + offset);
+        }
+        VERIFY(reservation);
+
+        m_base = reservation & ~(size - 1);
+        auto start = align_up_to(reservation, static_cast<FlatPtr>(FFI::CHUNK_SIZE)) - m_base;
+        FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), start, start + ios_heap_size - FFI::CHUNK_SIZE);
+        publish_base(m_base);
+    }
+#else
     HeapRegion()
     {
         static_assert(sizeof(FlatPtr) >= sizeof(u64));
@@ -67,6 +112,7 @@ public:
         FFI::rust_gc_heap_region_init(reinterpret_cast<u8*>(m_base), HEAP_REGION_LOW_GUARD_SIZE, size - HEAP_REGION_HIGH_GUARD_SIZE - FFI::CHUNK_SIZE);
         publish_base(m_base);
     }
+#endif
 
     static void register_base_copy(HeapRegionBaseCopyRegistration& registration)
     {

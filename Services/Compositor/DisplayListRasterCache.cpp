@@ -486,7 +486,7 @@ static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, Read
     if (!maybe_sk_font.has_value())
         return nullptr;
     auto& sk_font = *maybe_sk_font;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     // INTEROP: Blink disables CoreGraphics outline dilation for antialiased text.
     // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/fonts/mac/font_platform_data_mac.mm
     switch (static_cast<FontSmoothing>(font_smoothing)) {

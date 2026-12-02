@@ -13,7 +13,7 @@
 #include <LibGfx/Font/PathFontProvider.h>
 #include <LibWebView/FontService.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 
@@ -106,7 +106,7 @@ ErrorOr<void> FontService::build_catalog()
             // A face without a family name cannot be matched.
             if (typeface->family().is_empty())
                 return;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
             // The compositor draws the faces of installed fonts with CoreText, which does not load every face that
             // HarfBuzz reads, such as one with hvgl outlines.
             if (!Gfx::core_text_accepts_font_data(*typeface->font_data_backing(), ttc_index))
@@ -193,6 +193,27 @@ ErrorOr<IPC::File> FontService::create_immutable_font_data(ReadonlyBytes bytes)
     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
     return IPC::File::clone_fd(buffer.fd());
+#elif defined(AK_OS_IOS)
+    // AD-HOC: An iOS app's sandbox refuses shm_open(), so the data goes in an unlinked temporary file. As below, hand
+    //         out a descriptor that was opened read-only.
+    auto const* temporary_directory = getenv("TMPDIR");
+    auto path = ByteString::formatted("{}/font-XXXXXX", temporary_directory ? temporary_directory : "/tmp");
+    Vector<char> path_template;
+    path_template.append(path.characters(), path.length() + 1);
+    auto writable_fd = mkstemp(path_template.data());
+    if (writable_fd < 0)
+        return Error::from_syscall("mkstemp"sv, errno);
+    auto writable_file = IPC::File::adopt_fd(writable_fd);
+    auto read_only_fd = ::open(path_template.data(), O_RDONLY | O_CLOEXEC);
+    auto saved_errno = errno;
+    ::unlink(path_template.data());
+    if (read_only_fd < 0)
+        return Error::from_syscall("open"sv, saved_errno);
+    auto read_only_file = IPC::File::adopt_fd(read_only_fd);
+    auto remaining = bytes;
+    while (!remaining.is_empty())
+        remaining = remaining.slice(TRY(Core::System::write(writable_file.fd(), remaining)));
+    return read_only_file;
 #else
     // Without file seals, hand out a descriptor that was opened read-only, so that a helper cannot map the data writable
     // and change it for every other process that uses it. Fill the object through a descriptor that nobody else sees.

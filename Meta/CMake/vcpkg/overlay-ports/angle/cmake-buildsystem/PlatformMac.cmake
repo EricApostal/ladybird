@@ -1,18 +1,38 @@
 find_package(ZLIB REQUIRED)
 
-list(APPEND ANGLE_SOURCES
-    ${libangle_gpu_info_util_mac_sources}
-    ${libangle_gpu_info_util_sources}
-    ${libangle_mac_sources}
-)
+# This file serves iOS as well, which has Metal alone: no desktop OpenGL, and no Quartz.
+if(is_ios)
+    list(APPEND ANGLE_SOURCES
+        ${libangle_gpu_info_util_ios_sources}
+        ${libangle_gpu_info_util_sources}
+        ${libangle_mac_sources}
+        # As in BUILD.gn: iOS has these beside what every Apple platform has.
+        "src/libANGLE/renderer/driver_utils_ios.mm"
+    )
 
-list(APPEND ANGLEGLESv2_LIBRARIES
-    "-framework CoreGraphics"
-    "-framework Foundation"
-    "-framework IOKit"
-    "-framework IOSurface"
-    "-framework Quartz"
-)
+    list(APPEND ANGLEGLESv2_LIBRARIES
+        "-framework CoreGraphics"
+        "-framework Foundation"
+        "-framework IOKit"
+        "-framework IOSurface"
+        "-framework QuartzCore"
+        "-framework UIKit"
+    )
+else()
+    list(APPEND ANGLE_SOURCES
+        ${libangle_gpu_info_util_mac_sources}
+        ${libangle_gpu_info_util_sources}
+        ${libangle_mac_sources}
+    )
+
+    list(APPEND ANGLEGLESv2_LIBRARIES
+        "-framework CoreGraphics"
+        "-framework Foundation"
+        "-framework IOKit"
+        "-framework IOSurface"
+        "-framework Quartz"
+    )
+endif()
 
 # Metal backend
 if(USE_METAL)
@@ -34,7 +54,7 @@ if(USE_METAL)
 endif()
 
 # OpenGL backend
-if(USE_OPENGL)
+if(USE_OPENGL AND NOT is_ios)
     list(APPEND ANGLE_SOURCES
         ${angle_translator_glsl_base_sources}
         ${angle_translator_glsl_sources}
@@ -49,7 +69,7 @@ if(USE_OPENGL)
     )
 endif()
 
-if(USE_OPENGL OR ENABLE_WEBGL)
+if((USE_OPENGL OR ENABLE_WEBGL) AND NOT is_ios)
     list(APPEND ANGLE_SOURCES
         ${gl_backend_sources}
 

@@ -22,7 +22,7 @@
 #    include <LibGfx/VulkanContext.h>
 #endif
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <LibGfx/MetalContext.h>
 #endif
 
@@ -49,7 +49,7 @@ public:
     static RefPtr<SkiaBackendContext> create_vulkan_context(VulkanContext const& vulkan_context);
 #endif
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     static RefPtr<SkiaBackendContext> create_metal_context(NonnullRefPtr<MetalContext>);
 #endif
 

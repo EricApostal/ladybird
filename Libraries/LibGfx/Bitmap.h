@@ -15,7 +15,7 @@
 #include <LibGfx/Rect.h>
 #include <LibGfx/ScalingMode.h>
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <AK/Optional.h>
 #    include <LibCore/IOSurface.h>
 #endif
@@ -68,7 +68,7 @@ public:
     // which is an IOSurface on macOS. Elsewhere, or when no such memory can be had, this is create_shareable().
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable_with_gpu_access(BitmapFormat, AlphaType, IntSize);
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_iosurface(BitmapFormat, AlphaType, IntSize, Core::IOSurfaceHandle);
     [[nodiscard]] static ErrorOr<void> validate_iosurface_holds_pixels_of(Core::IOSurfaceHandle const&, BitmapFormat, IntSize);
 #endif
@@ -122,13 +122,13 @@ public:
     [[nodiscard]] Core::AnonymousBuffer& anonymous_buffer() { return m_buffer; }
     [[nodiscard]] Core::AnonymousBuffer const& anonymous_buffer() const { return m_buffer; }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     [[nodiscard]] Core::IOSurfaceHandle const* iosurface() const { return m_iosurface.has_value() ? &m_iosurface.value() : nullptr; }
 #endif
 
     [[nodiscard]] bool is_in_shareable_memory() const
     {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (m_iosurface.has_value())
             return true;
 #endif
@@ -165,7 +165,7 @@ private:
     Bitmap(BitmapFormat, AlphaType, IntSize, BackingStore const&);
     Bitmap(BitmapFormat, AlphaType, IntSize, size_t pitch, void*, Function<void()>&& destruction_callback);
     Bitmap(BitmapFormat, AlphaType, Core::AnonymousBuffer, IntSize);
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     Bitmap(BitmapFormat, AlphaType, IntSize, Core::IOSurfaceHandle);
 #endif
 
@@ -182,7 +182,7 @@ private:
     AlphaType m_alpha_type { AlphaType::Premultiplied };
     Core::AnonymousBuffer m_buffer;
     Function<void()> m_destruction_callback;
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     Optional<Core::IOSurfaceHandle> m_iosurface;
 #endif
 };

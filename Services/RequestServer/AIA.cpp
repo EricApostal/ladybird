@@ -6,7 +6,7 @@
 
 #include <LibCrypto/OpenSSL.h>
 #include <RequestServer/AIA.h>
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 #    include <RequestServer/SystemTrustMacOS.h>
 #endif
 #include <RequestServer/CertificateExceptions.h>
@@ -38,7 +38,7 @@ static constexpr size_t max_ca_issuers_urls_per_certificate = 5;
 
 // On macOS, curl leaves OpenSSL's trust store empty, so OpenSSL cannot identify missing issuers or untrusted roots.
 // SecTrust fetches missing intermediates and verifies after the handshake unless OpenSSL already verified.
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static constexpr bool openssl_trust_store_is_authoritative = false;
 #else
 static constexpr bool openssl_trust_store_is_authoritative = true;
@@ -269,7 +269,7 @@ struct VerificationFailure {
         details = details.is_empty() ? move(description) : ByteString::formatted("{}; {}", details, description);
     }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     void add_system_verdict(X509* leaf, ReadonlySpan<X509*> intermediates)
     {
         auto verdict = system_trust_verdict(leaf, intermediates);
@@ -317,7 +317,7 @@ static VerificationFailure verification_failure(X509_STORE_CTX* context, int res
     return failure;
 }
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 static Vector<X509*> intermediates_of(X509_STORE_CTX* context)
 {
     Vector<X509*> intermediates;
@@ -347,7 +347,7 @@ static bool apply_certificate_exception(X509_STORE_CTX* context, int result, AIA
         return false;
 
     if (failure.is_decided_by_system_verifier) {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         // An exception bypasses curl's system verification, so ask here first. Otherwise, curl asks after the
         // handshake and we collect the reasons only if it fails.
         if (collector.checks_host_name) {
@@ -381,7 +381,7 @@ static bool apply_certificate_exception(X509_STORE_CTX* context, int result, AIA
 
 void explain_system_verifier_refusal([[maybe_unused]] AIACollector& collector)
 {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     auto chain = exchange(collector.chain_for_system_verifier, {});
     if (!chain.has_value() || chain->certificates.is_empty())
         return;

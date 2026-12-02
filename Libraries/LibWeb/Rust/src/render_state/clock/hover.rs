@@ -692,9 +692,9 @@ fn monotonic_milliseconds() -> f64 {
     unsafe extern "C" {
         safe fn clock_gettime(clock: i32, time: &mut Timespec) -> i32;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const CLOCK_MONOTONIC: i32 = 6;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     const CLOCK_MONOTONIC: i32 = 1;
     let mut time = Timespec {
         seconds: 0,

@@ -728,7 +728,7 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
     if (page_height <= 0)
         return;
     auto distance = static_cast<i32>(page_height * 0.875);
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
     distance = max(distance, page_height - 40);
 #endif
     distance = max(distance, 1);
