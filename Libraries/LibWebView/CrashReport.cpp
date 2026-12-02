@@ -27,7 +27,8 @@ namespace WebView {
 
 using namespace Core::CrashReportData;
 
-static DisableSandbox s_disable_sandbox { DisableSandbox::No };
+// NB: Windows builds no report that reads this.
+[[maybe_unused]] static DisableSandbox s_disable_sandbox { DisableSandbox::No };
 
 void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
 {
