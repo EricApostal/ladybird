@@ -9,6 +9,8 @@ if (LINUX)
         GpuDriverPaths.cpp
         Seccomp.cpp
     )
+elseif (ANDROID)
+    list(APPEND SOURCES FileBrokerAndroid.cpp)
 elseif (WIN32)
     list(APPEND SOURCES
         LaunchWindows.cpp
