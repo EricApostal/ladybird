@@ -19,6 +19,8 @@ elseif (APPLE)
     list(APPEND SOURCES SandboxMacOS.cpp SystemTrustMacOS.cpp)
 elseif (WIN32)
     list(APPEND SOURCES SystemTrustWindows.cpp)
+elseif (ANDROID)
+    list(APPEND SOURCES SandboxAndroid.cpp)
 endif()
 
 set(GENERATED_SOURCES

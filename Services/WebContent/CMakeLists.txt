@@ -41,6 +41,8 @@ elseif (APPLE)
     target_sources(WebContent PRIVATE ../RendererSandboxMacOS.cpp)
 elseif (WIN32)
     target_sources(WebContent PRIVATE ../RendererSandboxWindows.cpp)
+elseif (ANDROID)
+    target_sources(WebContent PRIVATE ../RendererSandboxAndroid.cpp)
 endif()
 
 target_link_libraries(WebContent PRIVATE webcontentservice LibSandbox LibURL)

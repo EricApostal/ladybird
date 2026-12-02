@@ -10,6 +10,8 @@ if (LINUX)
     target_sources(MediaServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(MediaServer PRIVATE SandboxMacOS.cpp)
+elseif (ANDROID)
+    target_sources(MediaServer PRIVATE SandboxAndroid.cpp)
 endif()
 
 add_dependencies(mediaserverservice

@@ -15,6 +15,8 @@ if (LINUX)
     target_sources(CameraServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(CameraServer PRIVATE SandboxMacOS.cpp)
+elseif (ANDROID)
+    target_sources(CameraServer PRIVATE SandboxAndroid.cpp)
 endif()
 
 add_dependencies(cameraserverservice
