@@ -105,6 +105,8 @@ add_cxx_compile_options(-Wno-maybe-uninitialized)
 add_cxx_compile_options(-Wno-shorten-64-to-32)
 add_cxx_compile_options(-Wno-unknown-warning-option)
 add_cxx_compile_options(-Wno-unused-command-line-argument)
+# Newer Clang warns of globals that a platform's code only writes, which upstream has and builds with -Werror.
+add_cxx_compile_options(-Wno-unused-but-set-global)
 add_cxx_only_compile_options(-Wno-user-defined-literals)
 
 add_cxx_compile_options(-Werror)
