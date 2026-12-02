@@ -2311,12 +2311,135 @@ impl<'context> InlineFormattingContext<'context> {
             false,
             self.block_container.percentage_block_insets_have_definite_basis,
         );
+        self.accept_laid_out_atomic_inline(node, laid_out)
+    }
+
+    fn atomic_inline_run_request(&self, node: Node) -> (used_values::RootInputCells, LayoutInput) {
+        let mut input = LayoutInput::new(
+            self.input.available_space,
+            self.input.containing_block_constraints,
+            ParticipationInParentFormattingContext::AtomicInline,
+        );
+        self.parent
+            .adjust_table_cell_child_input(node, &self.block_container, &mut input);
+        let cells = used_values::cells_before_sizing(&self.pass, node, input.containing_block_constraints);
+        (cells, input)
+    }
+
+    fn accept_laid_out_atomic_inline(
+        &self,
+        node: Node,
+        laid_out: formatting_context::ChildLayout,
+    ) -> (DerivedBaselines, used_values::RootInputCells) {
         laid_out.report_percentage_block_size_dependency_of(self.run, node);
         let baselines = laid_out.baselines();
         let cells = laid_out.cells();
         self.keep_placed_atomic_inline(node, laid_out.placed_child());
         self.keep_atomic_inline_fragment_arrival(node, laid_out.into_fragment_arrival(self.run));
         (baselines, cells)
+    }
+
+    pub(super) fn atomic_inline_fork_candidates(
+        &self,
+        items: &[prepared_inline_content::PreparedItem],
+    ) -> Vec<(usize, Node)> {
+        if self.run.fragmentainer.is_some()
+            || self.pass.lays_out_with_position_option()
+            || self.run.collects_devtools_layout_data()
+        {
+            return Vec::new();
+        }
+        parallel_layout::fork_candidates(
+            &self.pass,
+            items.iter().enumerate().filter_map(|(index, item)| {
+                if item.type_() != inline_level_iterator::ItemType::Element {
+                    return None;
+                }
+                let node = item.node();
+                let facts = self.facts(node);
+                (!self.pass.first_child(node).is_invalid()
+                    && !facts.is_fragmented_inline()
+                    && !facts.display().is_table_inside())
+                .then_some((index, node))
+            }),
+            |(_, node)| node,
+        )
+    }
+
+    /// Lays out `node`, an atomic inline-level box on a line, using or populating `laid_out_ahead` when parallel
+    /// atomic inline layout is active.
+    pub(crate) fn dimension_box_on_line_with_ahead(
+        &self,
+        item_index: usize,
+        node: Node,
+        candidates: &[(usize, Node)],
+        next_candidate: &mut usize,
+        laid_out_ahead: &mut formatting_context::ChildRunsLaidOutAhead,
+        handed_over_to_runs_laid_out_ahead: &mut bool,
+    ) -> (DerivedBaselines, used_values::RootInputCells) {
+        let is_candidate = candidates
+            .get(*next_candidate)
+            .is_some_and(|&(idx, _)| idx == item_index);
+        *next_candidate += usize::from(is_candidate);
+
+        if let Some(laid_out) = laid_out_ahead.take(self.run, item_index) {
+            let (content_baselines, laid_out_cells) = self.accept_laid_out_atomic_inline(node, laid_out);
+            debug_assert!(
+                laid_out_cells.has_definite_inline_size(),
+                "atomic inline-level run left its root's inline size unresolved"
+            );
+            return (content_baselines, laid_out_cells);
+        }
+
+        if is_candidate && !*handed_over_to_runs_laid_out_ahead {
+            let (cells, input) = self.atomic_inline_run_request(node);
+            let percentage_block_insets_have_definite_basis =
+                self.block_container.percentage_block_insets_have_definite_basis;
+            match formatting_context::plan_child_run(
+                self.run,
+                node,
+                input,
+                cells,
+                percentage_block_insets_have_definite_basis,
+            ) {
+                formatting_context::PlannedChildRun::Job(job) if job.reuses_stored_run() => {
+                    let laid_out = formatting_context::lay_out_child_run_job(self.run.pass, job);
+                    let (content_baselines, laid_out_cells) = self.accept_laid_out_atomic_inline(node, laid_out);
+                    debug_assert!(
+                        laid_out_cells.has_definite_inline_size(),
+                        "atomic inline-level run left its root's inline size unresolved"
+                    );
+                    return (content_baselines, laid_out_cells);
+                }
+                formatting_context::PlannedChildRun::Job(job) => {
+                    *handed_over_to_runs_laid_out_ahead = true;
+                    *laid_out_ahead = formatting_context::ChildRunsLaidOutAhead::lay_out_from_first_miss(
+                        self.run,
+                        (item_index, job),
+                        candidates[*next_candidate..].iter().map(|&(later_index, later_node)| {
+                            let (later_cells, later_input) = self.atomic_inline_run_request(later_node);
+                            (later_index, later_node, later_cells, later_input)
+                        }),
+                        percentage_block_insets_have_definite_basis,
+                    );
+                    let laid_out = laid_out_ahead
+                        .take(self.run, item_index)
+                        .expect("the item was laid out ahead");
+                    let (content_baselines, laid_out_cells) = self.accept_laid_out_atomic_inline(node, laid_out);
+                    debug_assert!(
+                        laid_out_cells.has_definite_inline_size(),
+                        "atomic inline-level run left its root's inline size unresolved"
+                    );
+                    return (content_baselines, laid_out_cells);
+                }
+                formatting_context::PlannedChildRun::Unplanned(cells, _) => {
+                    return self.dimension_box_on_line(node, cells);
+                }
+            }
+        }
+
+        let cells = self.hold_atomic_inline(node);
+        self.dimension_box_on_line(node, cells)
     }
 
     /// Lays out `node`, an atomic inline-level box on a line that starts out with the cells `cells`, and returns the
@@ -2331,6 +2454,74 @@ impl<'context> InlineFormattingContext<'context> {
         // Any fragmented inline box should have generated line box fragments already.
         if facts.is_fragmented_inline() {
             return (DerivedBaselines::default(), cells);
+        }
+
+        if self.pass.first_child(node).is_invalid()
+            && !self.pass.frame.is_transposed()
+            && self.run.fragmentainer.is_none()
+            && !self.run.collects_devtools_layout_data()
+            && !self.pass.lays_out_with_position_option()
+            && !self.facts(self.containing_block).display().is_table_cell()
+            && !facts.is_replaced_box()
+            && !facts.display().is_math_inside()
+            && !facts.uses_button_layout()
+            && !facts.has_preferred_aspect_ratio()
+            && !facts.node_has_size_containment()
+            && !facts.is_native_form_control_box()
+            && !node_facts::has_flag(facts.data(), NodeFlag::InsetsUseAnchorFunctions)
+            && !self.style(node).height().contains_percentage()
+            && !self.style(node).min_height().contains_percentage()
+            && !self.style(node).max_height().contains_percentage()
+            && formatting_context::independent_formatting_context_type(node, &self.pass)
+                == formatting_context::FormattingContextType::Block
+            && formatting_context::frame_established_by(&self.pass, node) == self.pass.frame
+        {
+            let root = Cell::new(cells);
+            let sized_root = sizing_context::SizedCells::new(node, &root, self.pass.frame);
+            let sizing = self.sizing();
+            sizing.dimension_atomic_root(
+                sized_root,
+                available_space,
+                self.input.containing_block_constraints,
+                false,
+            );
+            // NB: An empty block container's contents have no automatic block size, so its block size is finalized
+            //     exactly as layout of its (empty) contents would finalize it.
+            formatting_context::finalize_atomic_root_block_size(
+                &sizing,
+                self.pass,
+                sized_root,
+                available_space,
+                self.input.containing_block_constraints,
+                CssPixels::default(),
+            );
+            let laid_out_cells = root.get();
+            let depends = sizing.own_style_depends_on_percentage_block_size(node);
+            formatting_context::propagate_percentage_block_size_dependency_to_containing_block(
+                self.run.state,
+                &self.pass,
+                node,
+                depends,
+            );
+            self.keep_placed_atomic_inline(
+                node,
+                formatting_context::PlacedChild::new(fragment_tree::FragmentGeometry {
+                    cells: laid_out_cells,
+                    line_data: None,
+                }),
+            );
+            if self.run.fragments.is_some() {
+                let fragment = fragment_tree::snapshot_empty_box_fragment(&self.pass, node, laid_out_cells);
+                self.keep_atomic_inline_fragment_arrival(
+                    node,
+                    Some(fragment_tree::RunRootFragment::new(fragment, Default::default())),
+                );
+            }
+            debug_assert!(
+                laid_out_cells.has_definite_inline_size(),
+                "atomic inline-level run left its root's inline size unresolved"
+            );
+            return (DerivedBaselines::default(), laid_out_cells);
         }
 
         let (content_baselines, laid_out_cells) = self.layout_inside(node, available_space, cells);

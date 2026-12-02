@@ -187,6 +187,7 @@ public:
     void appearance_changed(Badge<ApplicationSettingsObserver>);
     void tab_settings_changed(Badge<ApplicationSettingsObserver>);
     void languages_changed(Badge<ApplicationSettingsObserver>);
+    void global_privacy_control_changed(Badge<ApplicationSettingsObserver>);
 
     // The spoofing choices in effect: what every page and worker reports from its navigator.
     String user_agent_string() const;
@@ -202,6 +203,8 @@ public:
     void permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const&);
 
     bool content_blocking_enabled() const;
+    // The canonical hosts of the sites the user turned content blocking off for.
+    HashTable<String> sites_without_content_blocking() const;
     bool has_content_blocking_rules() const;
     void apply_content_blocking_policy(WebContentPage&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
@@ -235,6 +238,7 @@ public:
     static ProcessManager& process_manager() { return *the().m_process_manager; }
 #if defined(AK_OS_WINDOWS)
     static IPC::HandleBrokerServer& handle_broker_server() { return *the().m_handle_broker_server; }
+    static HelperOutputRelay& helper_output_relay() { return *the().m_helper_output_relay; }
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -514,6 +518,7 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
+    void install_content_blocker_rules_in_ui_process();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -533,6 +538,8 @@ private:
     void schedule_permission_expiry();
 
     void initialize_page_options();
+
+    void update_ui_process_loader_config();
 
     WebDriverBrowserConnection* webdriver_browser_connection();
 
@@ -731,7 +738,7 @@ private:
     HashTable<int> m_unrestricted_request_server_clients;
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
-    bool request_server_client_may_use_cookies_in(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&) const;
+    bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;
 
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
     OwnPtr<SpellChecker> m_spell_checker;
@@ -743,6 +750,8 @@ private:
     Core::EventLoop* m_event_loop { nullptr };
 #if defined(AK_OS_WINDOWS)
     OwnPtr<IPC::HandleBrokerServer> m_handle_broker_server;
+    // NB: This is declared before the processes that write to it, so it prints what they wrote once they are gone.
+    OwnPtr<HelperOutputRelay> m_helper_output_relay;
 #endif
     OwnPtr<ProcessManager> m_process_manager;
     OwnPtr<TabDiscarder> m_tab_discarder;

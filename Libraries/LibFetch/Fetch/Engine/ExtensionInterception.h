@@ -10,9 +10,16 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
+#include <LibFetch/Export.h>
 #include <LibHTTP/Header.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Page/PageId.h>
+
+namespace Web::Fetch::Infrastructure {
+
+class Request;
+
+}
 
 namespace Web::Fetch::Engine {
 
@@ -42,5 +49,12 @@ struct ExtensionInterceptVerdict {
     // All the headers the response is to have, in place of those it came with.
     Optional<Vector<HTTP::Header>> response_headers {};
 };
+
+// The `type` an extension's `webRequest` listener is told a request has.
+FETCH_API String extension_resource_type_for(Infrastructure::Request const&);
+// The details a `webRequest` listener is given, as JSON.
+FETCH_API String serialize_extension_intercept_details(ExtensionInterceptedRequest const&);
+// Reads what the extensions decided, as JSON. Anything unreadable lets the request be.
+FETCH_API ExtensionInterceptVerdict parse_extension_intercept_verdict(String const& json);
 
 }

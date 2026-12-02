@@ -46,10 +46,9 @@ public:
     Optional<Utf16String> title() const { return attribute(HTML::AttributeNames::title); }
 
     virtual bool is_focusable() const override;
-    bool is_content_editable() const;
-    Utf16FlyString content_editable() const;
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-iscontenteditable
+    bool is_content_editable() const { return is_editable_or_editing_host(); }
     ContentEditableState content_editable_state() const { return m_content_editable_state; }
-    WebIDL::ExceptionOr<void> set_content_editable(Utf16FlyString const&);
 
     Utf16String inner_text();
     void set_inner_text(Utf16View const&);
@@ -64,9 +63,9 @@ public:
     GC::Ptr<Element> offset_parent() const;
     GC::Ptr<Element> scroll_parent() const;
 
+    // https://html.spec.whatwg.org/multipage/interaction.html#dom-click
+    // NB: libweb_rust runs the steps, see Rust/src/html/html_element.rs.
     void click();
-
-    [[nodiscard]] Utf16String access_key_label() const;
 
     // NB: libweb_rust implements these and the IDL attributes that read and write the content attributes they are
     //     built on, see Rust/src/html/html_element.rs.
@@ -159,8 +158,13 @@ public:
         return has_class_category(DOM::RustFFI::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE) && input_element_is_devolvable_widget();
     }
 
+    // https://html.spec.whatwg.org/multipage/sections.html#get-an-element's-computed-heading-level
+    // NB: libweb_rust works this out, see Rust/src/html/html_element.rs.
     WebIDL::UnsignedLong computed_heading_level() const;
-    WebIDL::UnsignedLong computed_heading_offset() const;
+
+    static void rust_rendered_text_box(void const* read, DOM::Node*, DOM::RustFFI::RenderedTextBox*);
+    static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
+    static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
 
 protected:
     explicit HTMLElement(DOM::VtableProbe);
@@ -208,12 +212,11 @@ private:
     virtual void did_receive_focus() override;
     virtual void did_lose_focus() override;
 
-    GC::Ref<DOM::DocumentFragment> rendered_text_fragment(Utf16View const& input);
-
     // https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
     ContentEditableState m_content_editable_state { ContentEditableState::Inherit };
 
     // https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
+    // NB: Only libweb_rust reads and writes this.
     bool m_click_in_progress { false };
 
     // Popover API

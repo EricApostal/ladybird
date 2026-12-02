@@ -221,6 +221,14 @@ private:
         GC::Weak<DOM::Node> target;
     };
     struct PointerState {
+        struct SliderDrag {
+            GC::Weak<HTML::HTMLInputElement> input;
+            Utf16String value_before_edit;
+        };
+        Optional<SliderDrag> slider_drag;
+        void start_slider_drag_for_press(DOM::Node&, CSSPixelPoint, u32 button, u32 modifiers);
+        void handle_slider_mouse_event(Utf16FlyString const&, CSSPixelPoint, u32 button);
+
         PointerProperties properties;
         bool active { false };
         bool is_primary { true };
@@ -345,6 +353,8 @@ private:
         GC::Ptr<DOM::Node> pointer_capture_target;
     };
     DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, RefPtr<Painting::ChromeWidget>, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    template<typename Callback>
+    Optional<EventResult> dispatch_mouse_event_to_captured_child(Layout::BegunRead const&, CSSPixelPoint, Callback&&);
     // Whether the next pointer event goes to a capturing element rather than to the hit test target.
     bool next_pointer_event_is_captured() const;
     enum class PointerCaptureEventsFired : u8 {

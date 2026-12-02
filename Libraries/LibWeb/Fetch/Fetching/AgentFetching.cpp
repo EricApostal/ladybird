@@ -415,7 +415,7 @@ void populate_request_from_client(Infrastructure::Request& request, Optional<HTM
 
 GC::Ref<Infrastructure::FetchController> fetch_controller_of(Infrastructure::FetchParams const& fetch_params)
 {
-    auto controller = HTML::surrounding_agent().fetch_controller_registry.find(fetch_params.controller_token());
+    auto controller = HTML::surrounding_agent().fetch_controller_registry.find(fetch_params.controller_token().value());
     VERIFY(controller);
     return *controller;
 }
@@ -428,17 +428,6 @@ static void continue_main_fetch_in_parallel(Infrastructure::FetchParams const& f
 
     // 11. If recursive is false, then run the remaining steps in parallel.
     auto controller = fetch_controller_of(fetch_params);
-
-    // AD-HOC: A manual redirect's next hop runs under its fetch's id once the engine is told of the follow. It does not
-    //         run for a redirect answered before, or for a fetch no longer ongoing, whose hop could only stop or fail.
-    if (controller->started_fetch_id().has_value()) {
-        if (controller->has_unanswered_redirect()) {
-            controller->set_observed_request(observed_request(request, fetch_params.timing_info()));
-            Engine::MainFetchInput next_hop { NonnullRefPtr { fetch_params }, response };
-            controller->resolve_redirect(Engine::Command::ResolveRedirect::Follow { move(next_hop) });
-        }
-        return;
-    }
 
     auto& agent = HTML::surrounding_agent();
     auto fetch_id = Engine::FetchEngineRecords::next_fetch_id();
@@ -455,7 +444,7 @@ static void continue_main_fetch_in_parallel(Infrastructure::FetchParams const& f
 }
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
-// NB: This is main fetch given recursive false, which the agent runs for a fetch and a manual redirect's next hop.
+// NB: This is main fetch given recursive false, which the agent runs for a fetch.
 void main_fetch(Infrastructure::FetchParams const& fetch_params, ContentSecurityPolicy::ViolationReporter const& report_violation, Engine::KnownHSTSHostProvider& known_hsts_host_provider)
 {
     auto steps = prepare_main_fetch(fetch_params, report_violation, known_hsts_host_provider);
@@ -494,30 +483,9 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
     auto& realm = controller->realm();
     auto request = controller->request();
     auto const& response = *delivery.response;
-    controller->set_redirect_continuation_id(delivery.manual_redirect.has_value() ? delivery.manual_redirect->continuation_id : Optional<Engine::ContinuationId> {});
 
-    // https://fetch.spec.whatwg.org/#concept-http-fetch
-    // NB: This is HTTP fetch's step for a navigation's manual redirect, which sets fetchParams's controller's next
-    //     manual redirect steps to run HTTP-redirect fetch given fetchParams and response.
-    if (auto const& manual_redirect = delivery.manual_redirect; manual_redirect.has_value()) {
-        controller->set_next_manual_redirect_steps(GC::create_function(controller->heap(), GC::captures(manual_redirect->fetch_params, manual_redirect->response), [](NonnullRefPtr<Infrastructure::FetchParams const>& fetch_params, NonnullRefPtr<Infrastructure::Response>& response) {
-            // https://fetch.spec.whatwg.org/#concept-http-redirect-fetch
-            auto steps = prepare_redirect_hop(*fetch_params, *response);
-            auto controller = fetch_controller_of(*fetch_params);
-
-            // AD-HOC: Abandon the redirect when HTTP-redirect fetch returns early, as nothing else answers it.
-            if (steps.has<NonnullRefPtr<Infrastructure::Response>>()) {
-                controller->resolve_redirect(Engine::Command::ResolveRedirect::Abandon {});
-                return;
-            }
-            VERIFY(steps.get<Recursive>() == Recursive::No);
-
-            // 22. Return the result of running main fetch given fetchParams and recursive.
-            auto& realm = controller->realm();
-            auto& known_hsts_host_provider = controller->started_fetch_executor().known_hsts_host_provider();
-            main_fetch(*fetch_params, ContentSecurityPolicy::violation_reporter_for_request(realm, fetch_params->request()), known_hsts_host_provider);
-        }));
-    }
+    // NB: Only a navigation processes a manual redirect, and the UI process fetches navigations.
+    VERIFY(!delivery.manual_redirect.has_value());
 
     // NB: The body view takes the channel that the internal response's body arrives through.
     auto body_view = delivery.body.visit(
@@ -896,7 +864,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
     }
 }
 
-GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled)
+GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled, GC::Ptr<GC::Function<void(Engine::Event::TransportActivity::Activity)>> report_network_activity)
 {
     if (!ResourceLoader::is_initialized())
         return {};
@@ -952,22 +920,38 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     };
 
     auto cross_origin_isolated_capability = Bindings::principal_host_defined_environment_settings_object(realm).cross_origin_isolated_capability();
+    // NB: The Hub gives DevTools' id for the request only to a response whose request DevTools shows, which another
+    //     process than this one can display.
+    auto devtools_report = GC::make_root(report_network_activity);
+    auto reports_to_devtools = [devtools_report] { return static_cast<bool>(devtools_report); };
     request->set_unbuffered_request_callbacks(
         [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
-        [body_pump, is_stop_requested](Requests::ResponseData data) {
+        [body_pump, is_stop_requested, devtools_report, reports_to_devtools](Requests::ResponseData data) {
             if (is_stop_requested())
                 return;
+            if (reports_to_devtools()) {
+                auto const* file_backed_slice = data.file_backed_slice();
+                auto bytes = file_backed_slice ? file_backed_slice->slice : MUST(Core::ImmutableBytes::copy(data.bytes()));
+                devtools_report->function()(Engine::Event::TransportActivity::ResponseBodyBytes { move(bytes) });
+            }
             body_pump->handle_network_data(move(data));
         },
         [body_pump](Core::ImmutableBytes data) {
             body_pump->set_cached_response_body(move(data));
         },
-        [body_pump, timing_info, cross_origin_isolated_capability, network_settled, is_stop_requested, take_stopped_report](u64, Requests::RequestTimingInfo const& request_timing_info, Optional<Requests::NetworkError> network_error) {
+        [body_pump, timing_info, cross_origin_isolated_capability, network_settled, is_stop_requested, take_stopped_report, devtools_report, reports_to_devtools](u64 total_size, Requests::RequestTimingInfo const& request_timing_info, Optional<Requests::NetworkError> network_error) {
             // A stop requested after the body ended reports nothing.
             (void)take_stopped_report();
             if (is_stop_requested()) {
                 body_pump->handle_network_teardown(Requests::Request::TeardownReason::Stopped);
                 return;
+            }
+            if (reports_to_devtools()) {
+                devtools_report->function()(Engine::Event::TransportActivity::RequestFinished {
+                    .total_size = total_size,
+                    .timing_info = request_timing_info,
+                    .network_error = network_error,
+                });
             }
             if (network_error.has_value()) {
                 network_settled->function()("Transferred navigation response failed"sv);

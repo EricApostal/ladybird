@@ -133,6 +133,8 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
+pub use super::xml_serialization::XmlSerializationException;
+use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
 use crate::html::attr_associated;
 pub use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::button;
@@ -165,9 +167,11 @@ pub use crate::html::html_element::HTMLElementBooleanMember;
 pub use crate::html::html_element::HTMLElementStringMember;
 pub use crate::html::html_element::Hidden;
 pub use crate::html::html_element::HiddenValue;
+pub use crate::html::html_element::InvalidContentEditableValue;
 use crate::html::hyperlink;
 use crate::html::input;
 pub use crate::html::input::InputException;
+use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::option;
@@ -182,6 +186,9 @@ use crate::html::select;
 use crate::html::table;
 pub use crate::html::table::TableException;
 use crate::html::template;
+use crate::html::text_area;
+use crate::html::text_control;
+pub use crate::html::text_control::SelectionMode;
 use crate::html::title;
 use crate::stage::MainThread;
 
@@ -789,24 +796,19 @@ pub unsafe fn constraint_validation_set_custom_validity(this: &NodeCell, error: 
 /// The node must be a live input element, and the call must be made on the main thread.
 pub unsafe fn input_value_as_number(this: &NodeCell) -> f64 {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
-    input::value_as_number(&mut main_thread, input)
+    let (_main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::value_as_number(input)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
 ///
 /// # Safety
 ///
-/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
-/// thread.
-pub unsafe fn input_set_value_as_number(
-    this: &NodeCell,
-    value: f64,
-    exception: &mut HookException,
-) -> Result<(), InputException> {
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_value_as_number(this: &NodeCell, value: f64) -> Result<(), InputException> {
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
-    input::set_value_as_number(&mut main_thread, exception, input, value)
+    input::set_value_as_number(&mut main_thread, input, value)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
@@ -818,8 +820,8 @@ pub unsafe fn input_set_value_as_number(
 /// The node must be a live input element, and the call must be made on the main thread.
 pub unsafe fn input_value_as_date(this: &NodeCell) -> Option<f64> {
     // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
-    input::value_as_date(&mut main_thread, input)
+    let (_main_thread, input) = unsafe { constraint_validation_element(this) };
+    input::value_as_date(input)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
@@ -828,16 +830,11 @@ pub unsafe fn input_value_as_date(this: &NodeCell) -> Option<f64> {
 ///
 /// # Safety
 ///
-/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
-/// thread.
-pub unsafe fn input_set_value_as_date(
-    this: &NodeCell,
-    value: Option<f64>,
-    exception: &mut HookException,
-) -> Result<(), InputException> {
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_value_as_date(this: &NodeCell, value: Option<f64>) -> Result<(), InputException> {
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
-    input::set_value_as_date(&mut main_thread, exception, input, value)
+    input::set_value_as_date(&mut main_thread, input, value)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
@@ -845,17 +842,205 @@ pub unsafe fn input_set_value_as_date(
 ///
 /// # Safety
 ///
-/// The node must be a live input element, the slot must hold no exception, and the call must be made on the main
-/// thread.
-pub unsafe fn input_step_up_or_down(
-    this: &NodeCell,
-    is_down: bool,
-    n: i32,
-    exception: &mut HookException,
-) -> Result<(), InputException> {
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_step_up_or_down(this: &NodeCell, is_down: bool, n: i32) -> Result<(), InputException> {
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
-    input::step_up_or_down(&mut main_thread, exception, input, is_down, n, false).map(|_| ())
+    input::step_up_or_down(&mut main_thread, input, is_down, n, false).map(|_| ())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_value(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input_state::value(&mut main_thread, input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_value(this: &NodeCell, value: ak::Utf16String) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    input_state::set_value_binding(&mut main_thread, input, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-select
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_select(this: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::select(&mut main_thread, text_control);
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_selection_start(this: &NodeCell) -> Option<u32> {
+    // SAFETY: Guaranteed by the caller.
+    let (_main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::selection_start_binding(text_control)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_set_selection_start(this: &NodeCell, value: Option<u32>) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::set_selection_start_binding(&mut main_thread, text_control, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_selection_end(this: &NodeCell) -> Option<u32> {
+    // SAFETY: Guaranteed by the caller.
+    let (_main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::selection_end_binding(text_control)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_set_selection_end(this: &NodeCell, value: Option<u32>) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::set_selection_end_binding(&mut main_thread, text_control, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_selection_direction(this: &NodeCell) -> Option<&'static str> {
+    // SAFETY: Guaranteed by the caller.
+    let (_main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::selection_direction_binding(text_control)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_set_selection_direction(
+    this: &NodeCell,
+    direction: Option<&ak::Utf16String>,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::set_selection_direction_binding(&mut main_thread, text_control, direction)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
+/// `range` holds the second, third and fourth arguments, where the method has more than one.
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_set_range_text(
+    this: &NodeCell,
+    replacement: &ak::Utf16String,
+    range: Option<(u32, u32, SelectionMode)>,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::set_range_text_binding(&mut main_thread, text_control, replacement, range)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setselectionrange
+///
+/// # Safety
+///
+/// The node must be a live input or textarea element, and the call must be made on the main thread.
+pub unsafe fn text_control_set_selection_range(
+    this: &NodeCell,
+    start: u32,
+    end: u32,
+    direction: Option<&ak::Utf16String>,
+) -> Result<(), InputException> {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_control) = unsafe { constraint_validation_element(this) };
+    text_control::set_selection_range(&mut main_thread, text_control, Some(start), Some(end), direction)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
+///
+/// # Safety
+///
+/// The node must be a live textarea element, and the call must be made on the main thread.
+pub unsafe fn text_area_value(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let (_main_thread, text_area) = unsafe { constraint_validation_element(this) };
+    text_area::api_value(text_area)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
+///
+/// # Safety
+///
+/// The node must be a live textarea element, and the call must be made on the main thread.
+pub unsafe fn text_area_set_value(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_area) = unsafe { constraint_validation_element(this) };
+    text_area::set_value(&mut main_thread, text_area, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
+///
+/// # Safety
+///
+/// The node must be a live textarea element, and the call must be made on the main thread.
+pub unsafe fn text_area_default_value(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, text_area) = unsafe { constraint_validation_element(this) };
+    text_area::default_value(&main_thread, text_area)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
+///
+/// # Safety
+///
+/// The node must be a live textarea element, and the call must be made on the main thread.
+pub unsafe fn text_area_set_default_value(this: &NodeCell, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_area) = unsafe { constraint_validation_element(this) };
+    // SAFETY: The value lives for the call.
+    let value = unsafe { BorrowedString::from_raw(value.raw_identity()) };
+    // SAFETY: The list lives on the stack of rooted node lists for the call.
+    unsafe {
+        with_rooted_node_list(|list| text_area::set_default_value(&mut main_thread, text_area, value, list));
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-textlength
+///
+/// # Safety
+///
+/// The node must be a live textarea element, and the call must be made on the main thread.
+pub unsafe fn text_area_text_length(this: &NodeCell) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let (_main_thread, text_area) = unsafe { constraint_validation_element(this) };
+    text_area::text_length(text_area)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fae-form
@@ -873,6 +1058,32 @@ pub unsafe fn form_associated_element_form(this: &NodeCell) -> Option<&NodeCell>
     // getting, must return the element's form owner, or null if there isn't one.
     let form = form_owner::form_owner(element)?;
     Some(cell_of(this, form))
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
+///
+/// # Safety
+///
+/// The node must be a live button or input element, and the call must be made on the main thread.
+pub unsafe fn form_associated_element_form_action(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    form::form_action(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
+///
+/// # Safety
+///
+/// The node must be a live button or input element, and the call must be made on the main thread.
+pub unsafe fn set_form_associated_element_form_action(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    form::set_form_action(&mut main_thread, element, value);
 }
 
 /// The getter steps of the IDL attribute of type Element? of the element that reflects `attribute`, which return the
@@ -1085,6 +1296,79 @@ pub unsafe fn set_html_element_string_member(this: &NodeCell, member: HTMLElemen
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     html_element::set_string_member(&mut main_thread, element, member, value);
+}
+
+/// The contentEditable IDL attribute of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_content_editable(this: &NodeCell) -> &'static str {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::content_editable(element)
+}
+
+/// Sets the contentEditable IDL attribute of `this`, an HTML element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_html_element_content_editable(
+    this: &NodeCell,
+    value: ak::Utf16String,
+) -> Result<(), InvalidContentEditableValue> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::set_content_editable(&mut main_thread, element, value)
+}
+
+/// The isContentEditable IDL attribute of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_is_content_editable(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::is_content_editable(&mut main_thread, element)
+}
+
+/// The accessKeyLabel IDL attribute of `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_access_key_label(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::access_key_label(&main_thread, element)
+}
+
+/// Runs the click() method steps for `this`, an HTML element.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_click(this: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_element::click(&mut main_thread, element);
 }
 
 /// The dir IDL attribute of `this`, a document.
@@ -2348,6 +2632,28 @@ pub unsafe fn node_name(this: &NodeCell) -> ak::Utf16String {
         NodeType::DOCUMENT_FRAGMENT_NODE => constant_node_name(&main_thread, ConstantNodeName::DocumentFragment),
         _ => unreachable!("a node has one of the types of the interfaces that inherit from Node"),
     }
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-xmlserializer-serializetostring
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn xml_serializer_serialize_to_string(
+    root: &NodeCell,
+) -> Result<ak::Utf16String, XmlSerializationException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    xml_serialization_serialize_to_string(&mut main_thread, root)
+}
+
+/// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-floating-point-number-values
+/// NB: The algorithm only matches ASCII characters, so it runs on the UTF-8 bytes of `string` as they are.
+pub fn parse_floating_point_number(string: &str) -> Option<f64> {
+    crate::html::microsyntaxes::parse_floating_point_number(string.as_bytes())
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-textcontent

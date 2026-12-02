@@ -7,6 +7,7 @@
 #include <AK/MemoryStream.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Random.h>
+#include <AK/Utf16View.h>
 #include <LibCore/System.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
@@ -15,13 +16,16 @@
 #include <LibIPC/Limits.h>
 #include <LibIPC/Message.h>
 #include <LibIPC/RustFFI.h>
+#include <fcntl.h>
+
+#include <AK/Windows.h>
 
 namespace IPC {
 
 static NeverDestroyed<Mutex> s_installed_broker_mutex;
 static NeverDestroyed<OwnPtr<HandleBroker>> s_installed_broker;
 
-static constexpr size_t MAX_HANDLE_BROKER_MESSAGE_SIZE = sizeof(HandleBrokerOperation) + sizeof(HandleBrokerToken) + sizeof(HandleBrokerChannel) + sizeof(u32) + MAX_MESSAGE_FD_COUNT_WITH_SHARED_MEMORY * sizeof(u64);
+static constexpr size_t MAX_HANDLE_BROKER_MESSAGE_SIZE = sizeof(HandleBrokerOperation) + sizeof(HandleBrokerToken) + sizeof(HandleBrokerChannel) + sizeof(u32) + MAX_MESSAGE_FD_COUNT_WITH_SHARED_MEMORY * sizeof(u64) + sizeof(HandleBroker::Pipe) + sizeof(u32) + MAX_HANDLE_BROKER_PATH_SIZE + sizeof(Core::AccessBroker::File);
 static_assert(MAX_HANDLE_BROKER_MESSAGE_SIZE <= MAX_INLINE_PAYLOAD_SIZE_ON_WINDOWS);
 
 HandleBroker& HandleBroker::the()
@@ -63,9 +67,25 @@ static ErrorOr<Vector<u64>> decode_handle_values(Decoder& decoder)
 static ErrorOr<HandleBrokerOperation> decode_operation(Decoder& decoder)
 {
     auto operation = TRY(decoder.decode<u8>());
-    if (operation > to_underlying(HandleBrokerOperation::Discard))
+    if (operation > to_underlying(HandleBrokerOperation::OpenSocketPoller))
         return Error::from_string_literal("Unknown handle broker operation");
     return static_cast<HandleBrokerOperation>(operation);
+}
+
+static ErrorOr<Core::AccessBroker::File> decode_file(Decoder& decoder)
+{
+    auto file = TRY(decoder.decode<u8>());
+    if (file > to_underlying(Core::AccessBroker::File::Attributes))
+        return Error::from_string_literal("Unknown way to open a file through the handle broker");
+    return static_cast<Core::AccessBroker::File>(file);
+}
+
+static ErrorOr<HandleBroker::Pipe> decode_pipe(Decoder& decoder)
+{
+    auto pipe = TRY(decoder.decode<u8>());
+    if (pipe > to_underlying(HandleBroker::Pipe::ReadNotification))
+        return Error::from_string_literal("Unknown handle broker pipe");
+    return static_cast<HandleBroker::Pipe>(pipe);
 }
 
 template<>
@@ -74,7 +94,10 @@ ErrorOr<void> encode(Encoder& encoder, HandleBrokerRequest const& request)
     TRY(encoder.encode(to_underlying(request.operation)));
     TRY(encoder.encode(request.token));
     TRY(encoder.encode(request.channel));
-    return encode_handle_values(encoder, request.handle_values);
+    TRY(encode_handle_values(encoder, request.handle_values));
+    TRY(encoder.encode(to_underlying(request.pipe)));
+    TRY(encoder.encode(request.path));
+    return encoder.encode(to_underlying(request.file));
 }
 
 template<>
@@ -85,6 +108,11 @@ ErrorOr<HandleBrokerRequest> decode(Decoder& decoder)
     request.token = TRY(decoder.decode<HandleBrokerToken>());
     request.channel = TRY(decoder.decode<HandleBrokerChannel>());
     request.handle_values = TRY(decode_handle_values(decoder));
+    request.pipe = TRY(decode_pipe(decoder));
+    request.path = TRY(decoder.decode<ByteString>());
+    if (request.path.length() > MAX_HANDLE_BROKER_PATH_SIZE)
+        return Error::from_string_literal("Handle broker message names a path that is too long");
+    request.file = TRY(decode_file(decoder));
     return request;
 }
 
@@ -161,6 +189,17 @@ void LocalHandleBroker::discard_of(pid_t owner, HandleBrokerToken token)
         m_parked_attachments.remove(parked_attachments);
 }
 
+ErrorOr<Array<int, 2>> LocalHandleBroker::make_pipe(Pipe pipe)
+{
+    switch (pipe) {
+    case Pipe::Duplex:
+        return Core::System::duplex_pipe();
+    case Pipe::ReadNotification:
+        return Core::System::pipe2(O_CLOEXEC);
+    }
+    VERIFY_NOT_REACHED();
+}
+
 ErrorOr<NonnullOwnPtr<HandleBrokerClient>> HandleBrokerClient::create(int channel_handle)
 {
     auto* channel = FFI::ipc_blocking_channel_create(channel_handle);
@@ -223,6 +262,66 @@ void HandleBrokerClient::discard(HandleBrokerToken token)
     request.token = token;
     if (auto result = exchange(request); result.is_error())
         dbgln("HandleBrokerClient: Could not discard token: {}", result.error());
+}
+
+ErrorOr<Array<int, 2>> HandleBrokerClient::make_pipe(Pipe pipe)
+{
+    HandleBrokerRequest request;
+    request.operation = HandleBrokerOperation::MakePipe;
+    request.pipe = pipe;
+    auto response = TRY(exchange(request));
+
+    if (response.handle_values.size() != 2) {
+        for (auto value : response.handle_values)
+            (void)Core::System::close(static_cast<int>(value));
+        return Error::from_string_literal("The handle broker did not answer with the two ends of a pipe");
+    }
+    return Array<int, 2> { static_cast<int>(response.handle_values[0]), static_cast<int>(response.handle_values[1]) };
+}
+
+ErrorOr<int> HandleBrokerClient::take_the_one_handle(HandleBrokerResponse const& response)
+{
+    if (response.handle_values.size() != 1) {
+        for (auto value : response.handle_values)
+            (void)Core::System::close(static_cast<int>(value));
+        return Error::from_string_literal("The handle broker did not answer with one handle");
+    }
+    return static_cast<int>(response.handle_values[0]);
+}
+
+// The path as it reads from the root of a drive or a share. The Browser cannot tell where any other path starts, as that
+// depends on the directory that this process is in.
+static ErrorOr<ByteString> absolute_path(StringView path)
+{
+    auto wide_path = TRY(to_wide_string(path));
+    Vector<wchar_t> absolute_path;
+    TRY(absolute_path.try_resize(MAX_PATH));
+    for (;;) {
+        auto length = GetFullPathNameW(wide_path.data(), static_cast<DWORD>(absolute_path.size()), absolute_path.data(), nullptr);
+        if (length == 0)
+            return Error::from_windows_error();
+        if (length < absolute_path.size())
+            return Utf16View { reinterpret_cast<char16_t const*>(absolute_path.data()), length }.to_byte_string();
+        TRY(absolute_path.try_resize(length));
+    }
+}
+
+ErrorOr<int> HandleBrokerClient::open_file(StringView path, Core::AccessBroker::File file)
+{
+    HandleBrokerRequest request;
+    request.operation = HandleBrokerOperation::OpenFile;
+    request.path = TRY(absolute_path(path));
+    if (request.path.length() > MAX_HANDLE_BROKER_PATH_SIZE)
+        return Error::from_errno(ENAMETOOLONG);
+    request.file = file;
+    return take_the_one_handle(TRY(exchange(request)));
+}
+
+ErrorOr<int> HandleBrokerClient::open_socket_poller()
+{
+    HandleBrokerRequest request;
+    request.operation = HandleBrokerOperation::OpenSocketPoller;
+    return take_the_one_handle(TRY(exchange(request)));
 }
 
 ErrorOr<HandleBrokerResponse> HandleBrokerClient::exchange(HandleBrokerRequest const& request)

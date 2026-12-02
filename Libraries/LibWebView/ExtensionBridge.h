@@ -16,6 +16,8 @@
 #include <AK/String.h>
 #include <AK/WeakPtr.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibFetch/Fetch/Engine/ExtensionMatching.h>
+#include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Forward.h>
@@ -52,6 +54,13 @@ public:
     // Answers a request from on_intercept with what to do with it, as JSON.
     bool respond_to_intercept(u64 request_id, String const& verdict_json);
 
+    // What this process answers for the navigations it fetches itself, as web content processes do for other requests.
+    bool allows_extension_resource(URL::URL const&, URL::Origin const* requesting_origin) const;
+    bool wants_request_interception() const { return m_intercept_requests && on_intercept; }
+    bool wants_response_interception() const { return m_intercept_responses && on_intercept; }
+    // Asks the embedder about a request of this process. The answer comes through respond_to_intercept().
+    void intercept_for_this_process(Optional<u64> view_id, String details, Function<void(String const& verdict_json)>);
+
     // A file of an extension, as `moz-extension://<uuid>/<path>` names it.
     struct Resource {
         ByteBuffer data;
@@ -78,9 +87,15 @@ private:
     static u64 global_id(u32 serial, u64 local_context_id) { return (static_cast<u64>(serial) << 32) | (local_context_id & 0xFFFFFFFFu); }
 
     Optional<Core::AnonymousBuffer> m_state_buffer;
-    // From the state: where extensions are unpacked, and which extension uuids exist.
+    // From the state: where extensions are unpacked, which exist with what web pages may load of each, and whether any
+    // wants to see requests and responses.
     ByteString m_installed_root;
-    HashTable<String> m_extension_uuids;
+    HashMap<String, Vector<Web::Fetch::Engine::ExtensionWebAccessibleRule>> m_extensions;
+    bool m_intercept_requests { false };
+    bool m_intercept_responses { false };
+    // This process's own requests that wait for a verdict. Their IDs have no client serial, as serials start at 1.
+    HashMap<u64, Function<void(String const&)>> m_own_intercepts;
+    u32 m_next_own_intercept_id { 1 };
     u32 m_next_serial { 1 };
     HashMap<WebContentClient const*, u32> m_serials;
     HashMap<u32, WeakPtr<WebContentClient>> m_clients;

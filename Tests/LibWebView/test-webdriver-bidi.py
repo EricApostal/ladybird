@@ -375,6 +375,15 @@ class ReloadHandler(http.server.BaseHTTPRequestHandler):
             server.request_received.set()
             if not server.release_response.wait(30):
                 raise TimeoutError("The test did not release the reload response")
+        if self.path == "/network-refused-frame":
+            body = b"<!doctype html><title>Refused frame</title>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/input-parent":
             body = (
                 '<!doctype html><title>Input parent</title><input id="target">'
@@ -1679,6 +1688,8 @@ def check_network_intercepted_adopted_navigation(bidi, context, server, action):
         assert server.document_headers_sent.wait(10)
         expected_size = len(provided) if action == "provide" else len(server.document_body)
         if action == "continue":
+            result = bidi.response(bidi.send("network.continueRequest", {"request": request_id}))
+            assert result["type"] == "error" and result["error"] == "invalid argument", result
             bidi.command("network.continueResponse", {"request": request_id})
             wait_for_value("document.URL", url)
             server.release_document.set()
@@ -1750,6 +1761,11 @@ def check_network_provided_reload(bidi, context, server):
         assert result["type"] == "success", result
         title = bidi.evaluate(context, "document.title")["result"]["value"]
         assert title == "Provided reload", title
+        sizes = bidi.evaluate(
+            context,
+            "(entry => `${entry.encodedBodySize} ${entry.decodedBodySize}`)(performance.getEntriesByType('navigation')[0])",
+        )["result"]["value"]
+        assert sizes == f"{len(provided)} {len(provided)}", sizes
     finally:
         if sys.exc_info()[0] is None:
             bidi.command("network.removeIntercept", {"intercept": intercept})
@@ -2273,6 +2289,29 @@ def check_network_abort_before_transport(bidi, context, server):
         server.release_preflight.set()
         if sys.exc_info()[0] is None:
             bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
+
+
+def check_network_refused_frame_events(bidi, context, server):
+    # A response that X-Frame-Options keeps out of a frame reaches no document, and still ends with a fetch error.
+    port = server.server_port
+    bidi.command(
+        "browsingContext.navigate", {"context": context, "url": f"http://127.0.0.1:{port}/reload", "wait": "complete"}
+    )
+    url = f"http://127.0.0.1:{port}/network-refused-frame"
+    methods = ["network.responseStarted", "network.responseCompleted", "network.fetchError"]
+    subscription = bidi.command("session.subscribe", {"events": methods})["subscription"]
+    try:
+        bidi.evaluate(
+            context, f"document.body.append(Object.assign(document.createElement('iframe'), {{ src: '{url}' }})); 0"
+        )
+        started = next_network_event(bidi, url, methods)
+        assert started["method"] == "network.responseStarted", started
+        terminal = next_network_event(bidi, url, ["network.responseCompleted", "network.fetchError"])
+        assert terminal["method"] == "network.fetchError", terminal
+    finally:
+        bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
+        drop_network_events(bidi, url)
+    print("PASS: A framed response that X-Frame-Options refuses ends with a fetch error")
 
 
 def check_network_subresource_events(bidi, context, server):
@@ -3130,6 +3169,7 @@ def run_test(
             check_network_download_events(bidi, context, server, downloads)
             check_network_adopted_navigation_events(bidi, context, server)
             check_network_adopted_frame_events(bidi, context, server)
+            check_network_refused_frame_events(bidi, context, server)
             check_network_abort_before_transport(bidi, context, server)
             check_network_subresource_events(bidi, context, server)
             check_screenshot_handles(bidi, context)

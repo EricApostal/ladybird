@@ -1496,8 +1496,6 @@ public:
     // https://drafts.csswg.org/css-anchor-position-1/#determining
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
 
-    HTML::RadioButtonGroupRegistry& ensure_radio_button_group_registry();
-
     bool design_mode_enabled_state() const { return m_design_mode_enabled; }
     void set_design_mode_enabled_state(bool);
     Utf16FlyString design_mode() const;
@@ -2349,9 +2347,7 @@ private:
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> m_navigation_id;
 
-    // AD-HOC: The main resource fetch is not part of the document's subresource fetch group, so retain its controller,
-    //         or the network transport of a body adopted without one, separately while the navigation fetch is ongoing.
-    Variant<Empty, GC::Ref<Fetch::Infrastructure::FetchController>, NonnullRefPtr<Fetch::Engine::NetworkTransportHandle>> m_ongoing_navigation_fetch;
+    RefPtr<Fetch::Engine::NetworkTransportHandle> m_ongoing_navigation_fetch;
 
     // https://html.spec.whatwg.org/multipage/origin.html#active-sandboxing-flag-set
     HTML::SandboxingFlagSet m_active_sandboxing_flag_set;
@@ -2511,8 +2507,6 @@ private:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
     bool m_ready_to_run_scripts { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
-
-    GC::Ptr<HTML::RadioButtonGroupRegistry> m_radio_button_group_registry;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
 

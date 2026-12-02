@@ -27,6 +27,8 @@
 #include <LibDevTools/DevToolsServer.h>
 #include <LibDevTools/FirefoxClient.h>
 #include <LibDevTools/StorageHelpers.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibHTTP/Cache/CacheMode.h>
@@ -41,6 +43,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
+#include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -102,6 +105,7 @@
 
 #if defined(AK_OS_WINDOWS)
 #    include <LibIPC/HandleBrokerServer.h>
+#    include <LibWebView/HelperOutputRelay.h>
 #endif
 
 #ifdef USE_DIRECTX
@@ -149,6 +153,11 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void languages_changed() override
     {
         Application::the().languages_changed({});
+    }
+
+    virtual void global_privacy_control_changed() override
+    {
+        Application::the().global_privacy_control_changed({});
     }
 
     virtual void dns_settings_changed() override
@@ -912,6 +921,7 @@ ErrorOr<bool> Application::load_content_blocker_lists()
         if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->size() == 0)
             return false;
         m_content_blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(0));
+        install_content_blocker_rules_in_ui_process();
         return true;
     }
 
@@ -947,7 +957,24 @@ ErrorOr<bool> Application::load_content_blocker_lists()
         return false;
 
     m_content_blocker_list_buffer = move(blocker_list_buffer);
+    install_content_blocker_rules_in_ui_process();
     return true;
+}
+
+void Application::install_content_blocker_rules_in_ui_process()
+{
+    if (auto result = Web::ContentBlocker::the().set_rules_from_bytes(m_content_blocker_list_buffer->bytes()); result.is_error())
+        warnln("Unable to set the content blocker rules of the UI process: {}", result.error());
+}
+
+HashTable<String> Application::sites_without_content_blocking() const
+{
+    HashTable<String> sites;
+    for (auto const& site : m_settings->content_blocker_disabled_sites()) {
+        if (auto host = Web::canonical_content_blocking_host(site); host.has_value())
+            sites.set(host.release_value());
+    }
+    return sites;
 }
 
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
@@ -1236,6 +1263,7 @@ ErrorOr<void> Application::reload_site_compatibility_data()
 {
     auto data = TRY(load_site_compatibility_data());
     m_site_compatibility_data = move(data);
+    Web::set_site_compatibility_data(MUST(Web::SiteCompatibilityData::from_json(m_site_compatibility_data)));
 
     WebContentClient::for_each_client([&](auto& client) {
         client.async_set_site_compatibility_data(m_site_compatibility_data);
@@ -1289,21 +1317,15 @@ void Application::did_disconnect_request_server_client(int client_id)
 {
     m_request_server_client_sessions.remove(client_id);
     m_unrestricted_request_server_clients.remove(client_id);
-
-    WebContentClient::for_each_client([&](WebContentClient& client) {
-        client.request_server_site_bindings().did_disconnect(client_id);
-        return IterationDecision::Continue;
-    });
-    WorkerAgentManager::the().for_each_request_server_site_bindings([&](RequestServerSiteBindings& bindings) {
-        bindings.did_disconnect(client_id);
-        return IterationDecision::Continue;
-    });
 }
 
-bool Application::request_server_client_may_use_cookies_in(int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& context) const
+bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
 {
     if (m_unrestricted_request_server_clients.contains(client_id))
         return true;
+
+    if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id))
+        return context.has_value() && instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
 
     // NB: A bound client makes a request without a context for a document under a top-level document with an opaque
     //     origin. That is a third-party context of no site, which has no cookies.
@@ -1314,7 +1336,7 @@ bool Application::request_server_client_may_use_cookies_in(int client_id, URL::U
     auto check_bindings = [&](RequestServerSiteBindings& bindings) {
         if (!bindings.has_client(client_id))
             return IterationDecision::Continue;
-        may_use_cookies = bindings.may_use_cookies_under(client_id, context->top_level_site, url);
+        may_use_cookies = bindings.may_use_cookies_under(client_id, context->top_level_site);
         return IterationDecision::Break;
     };
     WebContentClient::for_each_client([&](WebContentClient& client) { return check_bindings(client.request_server_site_bindings()); });
@@ -1825,6 +1847,9 @@ void Application::launch_spare_web_content_process()
 // keeps the page's storage under are two namings of one origin, and the tab's is the one its storage panel knows.
 static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange const& change)
 {
+    if (change.storage_endpoint == Web::StorageAPI::StorageEndpointType::MediaDeviceIdSalt)
+        return;
+
     DevTools::DevToolsDelegate::StorageChange::Type type;
     switch (change.type) {
     case StorageChange::Type::Set:
@@ -1895,6 +1920,7 @@ ErrorOr<void> Application::launch_services()
 
 #if defined(AK_OS_WINDOWS)
     m_handle_broker_server = IPC::HandleBrokerServer::create();
+    m_helper_output_relay = HelperOutputRelay::create();
 #endif
     m_process_manager = make<ProcessManager>();
     m_process_manager->on_process_exited = [this](Process&& process, Optional<int> exit_status) {
@@ -2489,7 +2515,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         if (!session)
             return;
 
-        if (the().request_server_client_may_use_cookies_in(client_id, url, partition_context)) {
+        if (the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
@@ -2502,7 +2528,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         auto session = the().session_for_request_server_client(client_id);
         if (!session)
             return {};
-        if (!the().request_server_client_may_use_cookies_in(client_id, url, partition_context))
+        if (!the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
         auto& cookie_jar = *session->cookie_jar;
         if constexpr (!REQUESTSERVER_WIRE_DEBUG)
@@ -2999,6 +3025,7 @@ void Application::initialize_page_options()
     m_user_agent_string = MUST(String::from_utf8(m_web_content_options.user_agent_preset.has_value()
             ? *WebView::user_agents.get(*m_web_content_options.user_agent_preset)
             : Web::default_user_agent));
+    update_ui_process_loader_config();
     m_scripting_enabled = m_browser_options.disable_scripting == DisableScripting::No;
     m_blocks_pop_ups = m_browser_options.allow_popups == AllowPopups::No;
     update_website_color_scheme();
@@ -3049,6 +3076,7 @@ void Application::platform_motion_preference_changed()
 void Application::set_user_agent_string(String user_agent)
 {
     m_user_agent_string = move(user_agent);
+    update_ui_process_loader_config();
 
     // Workers take no debug requests; the worker process manager hands the new value to every live worker.
     WorkerAgentManager::the().update_user_agent(m_user_agent_string);
@@ -3244,6 +3272,21 @@ void Application::update_permission_defaults()
 void Application::languages_changed(Badge<ApplicationSettingsObserver>)
 {
     WorkerAgentManager::the().update_preferred_languages(m_settings->languages());
+    update_ui_process_loader_config();
+}
+
+void Application::global_privacy_control_changed(Badge<ApplicationSettingsObserver>)
+{
+    update_ui_process_loader_config();
+}
+
+void Application::update_ui_process_loader_config()
+{
+    Web::update_loader_config([&](auto& config) {
+        config.user_agent = m_user_agent_string;
+        config.preferred_languages = m_settings->languages();
+        config.enable_global_privacy_control = m_settings->global_privacy_control() == GlobalPrivacyControl::Yes;
+    });
 }
 
 String Application::user_agent_string() const

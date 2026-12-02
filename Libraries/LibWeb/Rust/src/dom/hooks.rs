@@ -28,6 +28,7 @@ use super::event_target::EventTargetRef;
 use super::event_target::RawEventTargetRef;
 use super::mutation_observers::InterestedObserver;
 use super::mutation_observers::MutationRecordFacts;
+use super::node::NodeCell;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_ref::NodeRef;
 use super::node_ref::NullableNodeRef;
@@ -35,10 +36,12 @@ use super::node_ref::RawNodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::qualified_name::QualifiedNameImpl;
 use super::range::RangeCell;
+use super::rooted_nodes::RootedNodes;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::traversal::NodeFilterCall;
 use crate::html::close_watcher::CloseWatcherManagerField;
+use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
 
 /// Whether a node a removing step runs for is the root of the subtree that is removed, laid out as C++'s
@@ -542,8 +545,15 @@ pub struct ElementStepHooks {
     pub clear_search_input_of_cancel_button: unsafe extern "C" fn(button: RawNodeRef) -> bool,
     /// See [`constraint_flags`].
     pub constraint_flags: unsafe extern "C" fn(element: RawNodeRef, wanted: u16) -> u16,
-    /// See [`set_input_value`].
-    pub set_input_value: unsafe extern "C" fn(exception: &mut HookException, input: RawNodeRef, value: usize) -> bool,
+    /// See [`input_step`].
+    pub input_step: unsafe extern "C" fn(input: RawNodeRef, step: InputStep, flag: bool) -> bool,
+    /// See [`text_area_step`].
+    pub text_area_step: unsafe extern "C" fn(text_area: RawNodeRef, step: TextAreaStep),
+    /// See [`text_control_step`].
+    pub text_control_step:
+        unsafe extern "C" fn(text_control: RawNodeRef, step: TextControlStep, flag: bool, source: SelectionSource),
+    /// See [`input_string`].
+    pub input_string: unsafe extern "C" fn(input: RawNodeRef, string: InputString, value: usize) -> usize,
     /// See [`before_stepping_by_user_interaction`].
     pub before_stepping_by_user_interaction: unsafe extern "C" fn(input: RawNodeRef, value: usize) -> bool,
     /// See [`form_step`].
@@ -599,6 +609,10 @@ pub struct ElementStepHooks {
     pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
     /// See [`is_editable_or_editing_host`].
     pub is_editable_or_editing_host: unsafe extern "C" fn(element: RawNodeRef) -> bool,
+    /// See [`fire_an_untrusted_synthetic_click_event`].
+    pub fire_an_untrusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef),
+    /// See [`focus_step`].
+    pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
     /// See [`fullscreen_step`].
     pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
     /// See [`fullscreen_node`].
@@ -627,6 +641,56 @@ pub struct ElementStepHooks {
     pub select_step: unsafe extern "C" fn(select: RawNodeRef, step: SelectStep),
     /// See [`data_list_step`].
     pub data_list_step: unsafe extern "C" fn(data_list: RawNodeRef, step: DataListStep, root: RawNodeRef),
+    /// See [`source_step`].
+    pub source_step: unsafe extern "C" fn(element: RawNodeRef, step: SourceStep, source: RawNodeRef) -> bool,
+    /// See [`media_step`].
+    pub media_step: unsafe extern "C" fn(element: RawNodeRef, step: MediaStep, argument: f64) -> bool,
+    /// See [`media_position`].
+    pub media_position: unsafe extern "C" fn(element: RawNodeRef, position: MediaPosition) -> f64,
+    /// See [`queue_media_element_task`].
+    pub queue_media_element_task: unsafe extern "C" fn(element: RawNodeRef, task: MediaTask, argument: u64),
+    /// See [`image_step`].
+    pub image_step:
+        unsafe extern "C" fn(node: RawNodeRef, step: ImageStep, string: usize, other: RawNullableNodeRef) -> f64,
+    /// See [`image_request_step`].
+    pub image_request_step: unsafe extern "C" fn(
+        img: RawNodeRef,
+        step: ImageRequestStep,
+        request: *mut c_void,
+        string: usize,
+        number: f64,
+        document: RawNullableNodeRef,
+    ) -> usize,
+    /// See [`queue_image_continuation`].
+    pub queue_image_continuation:
+        unsafe extern "C" fn(img: RawNodeRef, continuation: ImageContinuation, state: &ImageContinuationState),
+    /// See [`rendered_text_box`].
+    pub rendered_text_box:
+        unsafe extern "C" fn(read: *const c_void, node: RawNodeRef, rendered_box: &mut RenderedTextBox),
+    /// See [`aria_step`].
+    pub aria_step: unsafe extern "C" fn(element: RawNodeRef, step: AriaStep) -> u8,
+    /// See [`offset_parent_step`].
+    pub offset_parent_step:
+        unsafe extern "C" fn(read: *const c_void, element: RawNodeRef, step: OffsetParentStep) -> bool,
+    /// See [`html_serialization_step`].
+    pub html_serialization_step:
+        unsafe extern "C" fn(node: RawNodeRef, step: HtmlSerializationStep, string: &mut usize) -> bool,
+    /// See [`accessible_name_step`].
+    pub accessible_name_step: unsafe extern "C" fn(
+        context: *const c_void,
+        node: RawNodeRef,
+        step: AccessibleNameStep,
+        string: &mut usize,
+    ) -> bool,
+    /// See [`accessible_name_elements`].
+    pub accessible_name_elements: unsafe extern "C" fn(
+        element: RawNodeRef,
+        elements: AccessibleNameElements,
+        list: *mut c_void,
+        append: unsafe extern "C" fn(list: *mut c_void, node: RawNodeRef),
+    ),
+    /// See [`directionality_step`].
+    pub directionality_step: unsafe extern "C" fn(node: RawNodeRef, step: DirectionalityStep) -> u8,
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -701,6 +765,12 @@ fn insertion_hooks<I: Inserter>(main_thread: &mut MainThread<'_>) -> &'static In
 fn document_has_editing_history_or_deferred_style_change_event(document: NodeRef) -> bool {
     document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
         || document.document_core().may_have_deferred_style_change_event()
+}
+
+/// Whether `document` has an editing history.
+#[inline(always)]
+pub(crate) fn document_has_editing_history(document: NodeRef) -> bool {
+    document.document_core().flags() & DOCUMENT_HAS_EDITING_HISTORY != 0
 }
 
 #[inline]
@@ -914,9 +984,9 @@ pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'
     unsafe { (hooks(main_thread).element_steps.clear_search_input_of_cancel_button)(button) }
 }
 
-/// What `element`, an input or textarea element, is suffering from, as the VALIDITY_* bits of
-/// html/constraint_validation.rs but for VALIDITY_CUSTOM_ERROR and the range and step bits of an input element, which
-/// C++ works out.
+/// Which of the VALIDITY_* bits of html/constraint_validation.rs in `wanted` `element`, an input element, is suffering
+/// from, among being missing in the Radio Button and File Upload states, a type mismatch, a pattern mismatch and bad
+/// input, which C++ works out.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
@@ -926,21 +996,136 @@ pub(crate) fn constraint_flags(main_thread: &mut MainThread<'_>, element: NodeRe
     unsafe { (hooks(main_thread).element_steps.constraint_flags)(element, wanted) }
 }
 
-/// Sets the value of `input`, an input element, to `value`, as the setter of its value IDL attribute does, but for
-/// forgetting the undo history. Answers false where that threw, whose exception `exception` then holds.
-/// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+/// A step that C++ takes for an input element, whose user interface, selected files and radio button group C++ keeps,
+/// see [`input_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputStep {
+    /// Updates what shows the checkedness of the target, which just changed to the flag: its style, its accessibility
+    /// data and its painting.
+    CheckednessChanged,
+    /// Updates what shows the indeterminateness of the target, which just changed to the flag: its style, its
+    /// accessibility data and its painting.
+    IndeterminatenessChanged,
+    /// Empties the list of selected files of the target, where it has one.
+    EmptySelectedFiles,
+    /// Empties the list of selected files of the target, as setting its value to the empty string in the filename mode
+    /// does, and updates its shadow tree.
+    ClearSelectedFiles,
+    /// Has the target, whose value a script just set, show it: its text node, its selection and its shadow tree. The
+    /// flag says whether the value changed.
+    ShowValueSetByScript,
+    /// Has the target, whose value the reset or clear algorithm just set, show it, as for ShowValueSetByScript. The
+    /// flag says whether the value changed.
+    ShowResetValue,
+    /// Fires the input event that a change of the value of the target that the user made fires. The event is dispatched
+    /// synchronously, so this step runs script, which can change the value and the checkedness of the target again.
+    UserInteractionDidChangeValue,
+    /// Forgets the undo history of the target, a text control whose value a script sets.
+    ForgetUndoHistory,
+    /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
+    UpdateTextInputDecorations,
+}
+
+/// Runs `step` for `input`, with `flag` as `step` says.
 ///
-/// Allocates and changes the shadow tree of `input`, and can run script through the events of its user interface.
+/// Allocates and changes the shadow tree of `input`. Runs no script, but for UserInteractionDidChangeValue, which runs
+/// script, so a caller must read the state of `input` again after it.
 #[inline]
-pub(crate) fn set_input_value(
+pub(crate) fn input_step(main_thread: &mut MainThread<'_>, input: NodeRef, step: InputStep, flag: bool) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.input_step)(input, step, flag) }
+}
+
+/// A step that C++ takes for a textarea element, whose user interface C++ keeps, see [`text_area_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAreaStep {
+    /// Has the target, whose API value changed, show it: its text node, its placeholder and its style.
+    ShowValue,
+    /// Has the target, whose value the reset algorithm just set, show it, as for ShowValue.
+    ShowResetValue,
+    /// Forgets the user edit of the target that no change event has committed yet.
+    ForgetUserEdit,
+    /// Forgets the undo history of the target, a text control whose value a script sets.
+    ForgetUndoHistory,
+}
+
+/// Runs `step` for `text_area`.
+///
+/// Allocates and changes the shadow tree of `text_area`. Runs no script.
+#[inline]
+pub(crate) fn text_area_step(main_thread: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.text_area_step)(text_area, step) }
+}
+
+/// A step that C++ takes for a text control, an input or textarea element, whose cursor, rendering and events C++
+/// keeps, see [`text_control_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextControlStep {
+    /// Scrolls the cursor of the target into view, which ends a reveal of it that an edit left pending.
+    ScrollCursorIntoView,
+    /// Responds to a change of the selection of the target that the source made: queues an element task to fire a
+    /// select event at the target where the flag says so, ends typing coalescence in the editing history, schedules a
+    /// selectionchange event, and repaints the target.
+    SelectionWasChanged,
+    /// Ends typing coalescence in the editing history of the node document of the target.
+    EndTypingCoalescence,
+    /// Restyles the target, whose directionality may have changed with its relevant value.
+    InvalidateStyleAfterDirectionalityChange,
+    /// Focuses the target without scrolling it into view.
+    FocusWithoutScrolling,
+}
+
+/// Runs `step` for `text_control`, with `flag` and `source` as `step` says.
+///
+/// Can run script for FocusWithoutScrolling, and allocates. The other steps run no script, and leave the tree as it is.
+#[inline]
+pub(crate) fn text_control_step(
     main_thread: &mut MainThread<'_>,
-    exception: &mut HookException,
+    text_control: NodeRef,
+    step: TextControlStep,
+    flag: bool,
+    source: SelectionSource,
+) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.text_control_step)(text_control, step, flag, source) }
+}
+
+/// A string that C++ works out for an input element, see [`input_string`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputString {
+    /// The result of running update a color well control color for the target, given the value.
+    /// https://html.spec.whatwg.org/multipage/input.html#update-a-color-well-control-color
+    UpdateColorWellControlColor,
+    /// The value of the target in the filename mode: "C:\fakepath\" followed by the name of the first selected file,
+    /// or the empty string where it has none.
+    /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value-filename
+    Filename,
+}
+
+/// The string `string` of `input`, given `value`.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn input_string(
+    main_thread: &mut MainThread<'_>,
     input: NodeRef,
+    string: InputString,
     value: ak::Utf16String,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element, the slot of the exception, and one
-    //         reference to the string.
-    unsafe { (hooks(main_thread).element_steps.set_input_value)(exception, input, value.into_raw()) }
+) -> ak::Utf16String {
+    // SAFETY: The callback is called on the main thread with a live element and one reference to the string, and
+    //         passes one reference to the string it returns to the caller.
+    unsafe {
+        ak::Utf16String::from_raw_owned((hooks(main_thread).element_steps.input_string)(
+            input,
+            string,
+            value.into_raw(),
+        ))
+    }
 }
 
 /// Fires a cancelable beforeinput event at `input`, an input element whose value the user steps to `value`, and answers
@@ -982,8 +1167,6 @@ pub enum FormStep {
     IsSandboxedForms,
     /// Answers whether the target, a default button, has activation behavior.
     HasActivationBehavior,
-    /// Runs the click() steps of the target, a default button.
-    Click,
     /// Restyles the target, whose :default state was the flag, as it may have changed.
     InvalidateStyleAfterDefaultStateChange,
     /// Answers the checkedness of the target, an input element.
@@ -1264,9 +1447,6 @@ pub(crate) fn fire_command_event(
 pub enum PopoverStep {
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
-    /// Runs the popover focusing steps given the element.
-    /// https://html.spec.whatwg.org/multipage/popover.html#popover-focusing-steps
-    RunPopoverFocusingSteps,
     /// Answers the focused area of the element, a document, or null.
     /// https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     FocusedArea,
@@ -1375,6 +1555,54 @@ pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRe
 pub(crate) fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.is_editable_or_editing_host)(element) }
+}
+
+/// Fires a synthetic pointer event named click at `element`, with the not trusted flag set.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+///
+/// Can run script, allocate and change the tree.
+#[inline]
+pub(crate) fn fire_an_untrusted_synthetic_click_event(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.fire_an_untrusted_synthetic_click_event)(element) }
+}
+
+/// A step that C++ takes for the focus algorithms in Rust, see [`focus_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusStep {
+    /// Answers whether the node, an element, is focusable, as DOM::Node::is_focusable() works it out from its kind,
+    /// its attributes and its rendering.
+    IsFocusable,
+    /// Answers whether the viewport of the node, a document, is a focusable area: whether the document has a browsing
+    /// context and is not inert.
+    HasFocusableViewport,
+    /// Answers whether the allow focus steps given the node, a document, return true.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#allow-focus-steps
+    AllowFocus,
+    /// Answers whether the node, a navigable container, meets the rendering requirements of a focusable area and has a
+    /// content navigable, and gives the focusable area that stands for that navigable: its active document, or null,
+    /// where the navigable is in this process, and the container otherwise.
+    ContentNavigableFocusableArea,
+    /// Gives the currently focused area of the top-level traversable of the node, a document, or the area that would
+    /// be focused with system focus, or null.
+    CurrentlyFocusedAreaOfFocusRoot,
+    /// Takes steps 7 to 10 of the dialog focusing steps, which the popover focusing steps share, given the node as
+    /// control: empties the autofocus candidates of its top-level traversable's active document, where that has the
+    /// same origin, and sets its autofocus processed flag.
+    /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
+    ClearAutofocusCandidatesOfTopDocument,
+}
+
+/// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
+///
+/// Allocates and updates the style where the step is IsFocusable. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn focus_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: FocusStep) -> (bool, Option<NodeRef>) {
+    let mut result = NullableNodeRef::from(None);
+    // SAFETY: The callback is called on the main thread with a live node.
+    let answer = unsafe { (hooks(main_thread).element_steps.focus_step)(node, step, &mut result) };
+    (answer, result.into())
 }
 
 /// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
@@ -1501,6 +1729,249 @@ pub(crate) fn top_layer_step(main_thread: &mut MainThread<'_>, node: NodeRef, st
     unsafe { (hooks(main_thread).element_steps.top_layer_step)(node, step) }
 }
 
+/// A step that C++ takes for an element that a source element affects, see [`source_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceStep {
+    /// Counts a relevant mutation for the element, an img element.
+    /// https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
+    CountRelevantMutationForImage,
+    /// Republishes the presentational hints of the element, an img element, where the source element is the source of
+    /// its dimension attributes.
+    RepublishImageDimensionsFromSource,
+}
+
+/// A step that C++ takes for a media element, whose media resource, playback and tracks it keeps, see [`media_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStep {
+    /// Whether the element has a playback manager.
+    HasPlaybackManager,
+    /// Whether the playback manager of the element, which it must have, has reached the end of the media resource.
+    PlaybackManagerHasEnded,
+    /// Whether the MediaStream that the element plays is active.
+    MediaStreamIsActive,
+    /// https://html.spec.whatwg.org/multipage/media.html#allowed-to-play
+    IsAllowedToPlay,
+    /// Whether the node document of the element lets it autoplay: its active sandboxing flag set does not have the
+    /// sandboxed automatic features browsing context flag set, and it is allowed to use the "autoplay" feature.
+    NodeDocumentAllowsAutoplay,
+    /// Marks the media session state of the page of the element as needing an update.
+    MarkMediaSessionDirty,
+    /// Asks for a rendering update where the element runs video frame callbacks.
+    RequestRenderingUpdateForVideoFrameCallbacks,
+    /// Pauses the playback manager of the element, where it has one.
+    PausePlaybackManager,
+    /// Starts the playback manager of the element playing, where it has one.
+    PlayPlaybackManager,
+    /// Updates whether the element counts as playing audio.
+    UpdateAudioPlayState,
+    /// Takes or releases the screen wake lock of the element as it now needs.
+    UpdateScreenWakeLock,
+    /// Updates what the element represents: its poster or its video frame.
+    UpdateRepresentation,
+    /// Suspends or resumes the download of the media resource of the element as it now should.
+    UpdateDownloadSuspension,
+    /// Updates whether the element keeps itself alive.
+    UpdatePendingActivity,
+    /// Tells the playback manager of the element, where it has one, its effective media volume.
+    UpdateVolume,
+    /// Tells the playback manager of the element, where it has one, that the playback rate is the argument.
+    SetPlaybackManagerRate,
+    /// Seeks the playback manager of the element, where it has one, to the argument, and answers whether it has one.
+    SeekPlaybackManager,
+    /// As SeekPlaybackManager, with the approximate-for-speed flag set.
+    SeekPlaybackManagerApproximatelyForSpeed,
+    /// Invalidates the style of the element after its paused attribute changed to the argument.
+    InvalidateStyleAfterPausedChange,
+    /// Invalidates the style of the element after its seeking attribute changed to the argument.
+    InvalidateStyleAfterSeekingChange,
+    /// Invalidates the style of the element after its muted attribute changed to the argument.
+    InvalidateStyleAfterMutedChange,
+    /// Invalidates the style of the element after its readyState changed, where the argument says whether the element
+    /// was buffering before.
+    InvalidateStyleAfterReadyStateChange,
+    /// Keeps fetching the media resource of the element once it has its first frame.
+    StopSuspendingTheDownloadAfterFirstFrame,
+    /// Goes on with fetching the media resource of the element, where the resource fetch algorithm waits for an
+    /// implementation-defined event.
+    ContinueFetchingTheResourceAfterAnImplementationDefinedEvent,
+    /// Whether the element has an assigned media provider object.
+    /// https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
+    HasAssignedMediaProviderObject,
+    /// Runs the steps of the resource selection algorithm of the element for its object mode.
+    LoadAssignedMediaProviderObject,
+    /// Runs the steps of the resource selection algorithm of the element for its attribute mode.
+    LoadSrcAttribute,
+    /// Whether the node document of the element is fully active.
+    NodeDocumentIsFullyActive,
+    /// Runs the steps of the resource selection algorithm of the element from encoding-parsing the src attribute of
+    /// its candidate through the resource fetch algorithm, and answers false where they fail before the fetch.
+    FetchSourceCandidate,
+    /// Fires an event named error at the candidate of the resource selection algorithm of the element. Runs script.
+    FireErrorAtSourceCandidate,
+    /// https://html.spec.whatwg.org/multipage/media.html#time-marches-on
+    TimeMarchesOn,
+    /// The time marches on steps, for a time that was not reached through the usual monotonic increase of the
+    /// current playback position during normal playback.
+    TimeMarchesOnForOtherReason,
+    /// Unsets the text track cue active flag of the cues of the text tracks of the element.
+    /// https://html.spec.whatwg.org/multipage/media.html#text-track-cue-active-flag
+    UnsetActiveFlagOfCues,
+    /// Runs the steps for when the current playback position of the element may have changed.
+    UponCurrentPlaybackPositionPossiblyChanged,
+    /// Updates the ended attribute of the element when the event loop next reaches step 1.
+    UponHasEndedPlaybackPossiblyChanged,
+    /// Sets the delaying-the-load-event flag of the element to the argument.
+    /// https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    SetDelayingTheLoadEvent,
+    /// Sets the official playback position of the element to the argument.
+    /// https://html.spec.whatwg.org/multipage/media.html#official-playback-position
+    SetOfficialPlaybackPosition,
+    /// Tells the page of the element that its duration changed.
+    DurationChanged,
+    /// Repaints the element.
+    SetNeedsRepaint,
+    /// Aborts the running resource selection algorithm of the element, and removes the tasks of its media element
+    /// event task source from their task queues, as the media element load algorithm does.
+    AbortTheResourceSelectionAndPendingTasks,
+    /// Stops the fetching process of the element.
+    CancelTheFetchingProcess,
+    /// Detaches the MediaSource that is attached to the element, if any.
+    /// https://w3c.github.io/media-source/#mediasource-detach
+    DetachAttachedMediaSource,
+    /// https://html.spec.whatwg.org/multipage/media.html#forget-the-media-element's-media-resource-specific-tracks
+    ForgetMediaResourceSpecificTracks,
+    /// Takes the pending play promises of the element and rejects them with an "AbortError" DOMException, as the
+    /// media element load algorithm does.
+    RejectPendingPlayPromisesForAbortedLoad,
+    /// Takes the pending play promises of the element, fires an event named pause at it, and rejects the promises with
+    /// an "AbortError" DOMException. Runs script.
+    FirePauseAndRejectPendingPlayPromisesForEndedPlayback,
+    /// Sets the timeline offset of the element to NaN.
+    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
+    ResetTimelineOffset,
+    /// Sets the error attribute of the element to null.
+    ClearError,
+    /// Fires an event named change at the TextTrackList of the element. Runs script.
+    FireChangeAtTextTracks,
+}
+
+/// Runs `step` for `element`, a media element, with `argument` where it takes one, and answers what the step asks, or
+/// false.
+///
+/// Can allocate. Runs no script but where the step says so, and leaves the tree as it is.
+#[inline]
+pub(crate) fn media_step(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep, argument: f64) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.media_step)(element, step, argument) }
+}
+
+/// A position on the media timeline of a media element, see [`media_position`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPosition {
+    /// https://html.spec.whatwg.org/multipage/media.html#current-playback-position
+    CurrentPlaybackPosition,
+    /// https://html.spec.whatwg.org/multipage/media.html#earliest-possible-position
+    EarliestPossiblePosition,
+}
+
+/// The position `position` of `element`, a media element, in seconds.
+///
+/// Can allocate. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn media_position(main_thread: &mut MainThread<'_>, element: NodeRef, position: MediaPosition) -> f64 {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.media_position)(element, position) }
+}
+
+/// The steps of a media element task, see [`queue_media_element_task`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaTask {
+    FireAbort,
+    FireCanplay,
+    FireCanplaythrough,
+    FireDurationchange,
+    FireEmptied,
+    FireEnded,
+    FireLoadeddata,
+    FireLoadedmetadata,
+    FireLoadstart,
+    FirePlay,
+    FireRatechange,
+    FireSeeked,
+    FireSeeking,
+    FireVolumechange,
+    FireWaiting,
+    /// Fires an event named timeupdate at the element.
+    TimeUpdate,
+    /// Takes the pending play promises of the element as the task is queued, and resolves them.
+    /// https://html.spec.whatwg.org/multipage/media.html#resolve-pending-play-promises
+    ResolvePendingPlayPromises,
+    /// The steps that the internal pause steps queue, with the pending play promises taken as the task is queued.
+    /// https://html.spec.whatwg.org/multipage/media.html#internal-pause-steps
+    InternalPauseSteps,
+    /// The steps that notifying about playing queues, with the pending play promises taken, and the current playback
+    /// position read, as the task is queued.
+    /// https://html.spec.whatwg.org/multipage/media.html#notify-about-playing
+    NotifyAboutPlaying,
+    /// The steps that finish a seek, which rust_html_media_element_task_ran() runs.
+    FinishSeeking,
+    /// The steps that pause the element once it reached the end of its media resource, which
+    /// rust_html_media_element_task_ran() runs.
+    PauseIfEndedPlayback,
+    /// The steps that the text track mode change notification queues, which rust_html_media_element_task_ran() runs.
+    NotifyAboutTextTrackChange,
+    /// The steps of the resource selection algorithm in its first synchronous section, which
+    /// rust_html_media_element_task_ran() runs.
+    SelectResourceInStableState,
+    /// The steps that the failed with elements step of the resource selection algorithm queues, for the run of the
+    /// algorithm that the argument names, which rust_html_media_element_task_ran() runs.
+    FailedWithElements,
+    /// The steps of the resource selection algorithm after its failed with elements step, for the run of the algorithm
+    /// that the argument names, which rust_html_media_element_task_ran() runs.
+    ContinueAfterFailure,
+    /// Stops delaying the load event where the resource selection algorithm still waits in the wait that the argument
+    /// names, which rust_html_media_element_task_ran() runs.
+    StopDelayingTheLoadEventForWait,
+    /// Resumes the resource selection algorithm, which the argument names, where it still waits, which
+    /// rust_html_media_element_task_ran() runs.
+    ResumeWaitingSourceSelection,
+}
+
+/// Queues a media element task given `element`, a media element, to run the steps of `task`, with `argument` for steps
+/// that rust_html_media_element_task_ran() runs.
+/// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn queue_media_element_task(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    task: MediaTask,
+    argument: u64,
+) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.queue_media_element_task)(element, task, argument) }
+}
+
+/// Runs `step` for `element`, which `source`, a source element, affects, and returns whether the step holds, for a step
+/// that asks.
+///
+/// Can allocate. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn source_step(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    step: SourceStep,
+    source: NodeRef,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with live elements.
+    unsafe { (hooks(main_thread).element_steps.source_step)(element, step, source) }
+}
+
 /// A step that C++ takes for a dialog element, see [`dialog_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1511,17 +1982,13 @@ pub enum DialogStep {
     /// Has the style engine restyle the element, whose open attribute was set where the flag is true, and removed
     /// otherwise, and the elements whose style depends on it.
     OpenStateChanged,
-    /// Runs the dialog focusing steps given the element.
-    /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
-    RunDialogFocusingSteps,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }
 
 /// Runs `step` for `dialog`, a dialog element, with `flag`.
 ///
-/// Can run script, allocate and change the tree where the step runs the focusing steps. The other steps run no script
-/// and leave the tree as it is.
+/// Can allocate. Runs no script, and leaves the tree as it is.
 #[inline]
 pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, step: DialogStep, flag: bool) {
     // SAFETY: The callback is called on the main thread with a live element.
@@ -1617,6 +2084,310 @@ pub enum DataListStep {
 pub(crate) fn data_list_step(main_thread: &mut MainThread<'_>, data_list: NodeRef, step: DataListStep, root: NodeRef) {
     // SAFETY: The callback is called on the main thread with live nodes.
     unsafe { (hooks(main_thread).element_steps.data_list_step)(data_list, step, root) }
+}
+
+/// A step that C++ takes for the source set of an img or link element, see [`image_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageStep {
+    /// The source size that parsing the string as a sizes attribute with the img element `other`, or null, gives for
+    /// the node document of the node, in CSS pixels.
+    /// https://html.spec.whatwg.org/multipage/images.html#parse-a-sizes-attribute
+    SourceSizeInPixels,
+    /// Whether the string, a media query list, matches the environment of the node document of the node, as 1 or 0.
+    MediaMatchesTheEnvironment,
+    /// Whether the string is a supported image MIME type, or the empty string, as 1 or 0.
+    IsSupportedImageType,
+    /// Sets the dimension attribute source of the node, an img element, to `other`, a source element, or to the node
+    /// itself where `other` is null.
+    /// https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attribute-source
+    SetDimensionAttributeSource,
+    /// The device pixel ratio of the window of the node document of the node, or 1 where it has none.
+    DevicePixelRatio,
+}
+
+/// Runs `step` for `node` with `string`, the raw word of a live string or 0, and `other`.
+///
+/// Parsing a sizes attribute with an img element records its last auto-sizes width, and may update the layout of its
+/// document. Runs no script.
+#[inline]
+pub(crate) fn image_step(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    step: ImageStep,
+    string: usize,
+    other: Option<NodeRef>,
+) -> f64 {
+    // SAFETY: The callback is called on the main thread with live nodes and a live string.
+    unsafe { (hooks(main_thread).element_steps.image_step)(node, step, string, other.into()) }
+}
+
+/// An ImageRequest of an img element, which C++ keeps alive for as long as Rust holds it: as the img element's current
+/// or pending request, or in the state of a continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageRequestHandle(NonNull<c_void>);
+
+impl ImageRequestHandle {
+    #[inline(always)]
+    pub(crate) fn from_raw(raw: *mut c_void) -> Option<Self> {
+        NonNull::new(raw).map(Self)
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_raw(self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+#[inline(always)]
+fn raw_image_request(request: Option<ImageRequestHandle>) -> *mut c_void {
+    request.map_or(core::ptr::null_mut(), ImageRequestHandle::as_raw)
+}
+
+/// A step that C++ takes for "update the image data" of an img element and the algorithms around it, see
+/// [`image_request_step`]. A step that names no request acts on the img element itself.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRequestStep {
+    /// Whether the node document of the img element is fully active, as 1 or 0.
+    IsFullyActive,
+    /// The current request.
+    CurrentRequest,
+    /// The pending request, or 0 where it is null.
+    PendingRequest,
+    /// The state of the request, an IMAGE_REQUEST_STATE_*.
+    RequestState,
+    /// Sets the state of the request to the number, an IMAGE_REQUEST_STATE_*.
+    SetRequestState,
+    /// The current URL of the request, as a string whose reference passes to the caller.
+    RequestCurrentUrl,
+    /// Sets the current URL of the request to the string, for the node document and the crossorigin attribute state of
+    /// the img element.
+    SetRequestCurrentUrl,
+    /// Whether the current pixel density of the current request is the number, as 1 or 0.
+    CurrentPixelDensityIs,
+    /// Whether the request was aborted, as 1 or 0.
+    RequestWasAborted,
+    /// Whether the request is available or fetching, as 1 or 0.
+    RequestIsAvailableOrFetching,
+    /// The result of encoding-parsing-and-serializing a URL given the string, relative to the node document, as a
+    /// string whose reference passes to the caller, or 0 for failure.
+    EncodingParseAndSerializeUrl,
+    /// Whether the will lazy load element steps given the img element return true, as 1 or 0.
+    WillLazyLoadElement,
+    /// Stops delaying the load event of the node document for the img element.
+    ClearLoadEventDelayer,
+    /// Delays the load event of the node document for the img element.
+    DelayLoadEvent,
+    /// Where the list of available images has an entry for the key of the string, sets its ignore higher-layer caching
+    /// flag, aborts the image request for the current and the pending request, sets the pending request to null, sets
+    /// the current request to a new completely available one with its image data and the number as its current pixel
+    /// density, prepares it for presentation and tells the rendering of the image data, and returns 1. Returns 0 where
+    /// the list has no entry for the key.
+    UseAvailableImage,
+    /// UseAvailableImage, which also stops delaying the load event of the node document for the img element.
+    UseAvailableImageForSelectedSource,
+    /// Aborts the image request for the current request and the pending request.
+    AbortCurrentAndPendingRequests,
+    /// Stops waiting for the fetches of the aborted current and pending request, and stops delaying the load event.
+    StopDelayingTheLoadEventForAbortedRequests,
+    /// Aborts the image request for the pending request.
+    AbortPendingRequest,
+    /// Sets the pending request to null.
+    ClearPendingRequest,
+    /// Tells the layout, the rendering and the alternative text of the img element that its image data changed.
+    ImageDataChanged,
+    /// https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation
+    RestartTheAnimation,
+    /// Takes the lazy load resumption steps of the img element and invokes them, and returns 1, or returns 0 where they
+    /// are null.
+    RunLazyLoadResumptionSteps,
+    /// Rejects the decode() calls that wait for the lazy load resumption steps, as these were superseded.
+    RejectDecodesWaitingForLazyLoad,
+    /// A new image request whose current URL is the string and whose current pixel density is the number, or which
+    /// presents the resource from a navigation response that the img element was given.
+    CreateImageRequest,
+    /// A new image request whose current URL is the string and whose current pixel density is the number.
+    CreateImageRequestForEnvironment,
+    /// Makes the request the current request.
+    SetCurrentRequest,
+    /// Makes the request the pending request.
+    SetPendingRequest,
+    /// Removes the shadow tree that shows the alternative text of the img element.
+    RemoveAltTextShadowTree,
+    /// Sets the image data of the request to that of its fetched resource.
+    SetImageDataFromFetch,
+    /// Aborts the image request for the current request, upgrades the pending request to the current request and
+    /// prepares the request for presentation.
+    UpgradeFetchedPendingRequest,
+    /// https://html.spec.whatwg.org/multipage/images.html#upgrade-the-pending-request-to-the-current-request
+    UpgradePendingRequest,
+    /// Registers the img element with the decoded image data of its current request.
+    RegisterWithDecodedImageData,
+    /// Adds the image of the fetched request to the list of available images of the document, using the key of the
+    /// string, the crossorigin attribute state in the number and the origin of the document, where the document still
+    /// has that fetch for its key, and prunes its image caches.
+    AddFetchedImageToListOfAvailableImages,
+    /// Adds the image data of the request to the list of available images of the node document, using the key of the
+    /// string, the crossorigin attribute state in the number and the origin of the document, with the ignore
+    /// higher-layer caching flag set, and prunes its image caches.
+    AddImageToListOfAvailableImages,
+    /// Sets the image data of the request to that of the entry for the key of the string and the crossorigin attribute
+    /// state in the number in the list of available images, and returns 1, or returns 0 where the list has none.
+    TakeImageDataFromListOfAvailableImages,
+    /// Tells paint timing that the request became completely available and fires an event named load at the img element.
+    FireLoadEvent,
+    /// Fires an event named error at the img element.
+    FireErrorEvent,
+}
+
+// The states of an image request, as C++'s ImageRequest::State has them.
+// https://html.spec.whatwg.org/multipage/images.html#img-req-state
+
+pub const IMAGE_REQUEST_STATE_UNAVAILABLE: u8 = 0;
+pub const IMAGE_REQUEST_STATE_PARTIALLY_AVAILABLE: u8 = 1;
+pub const IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE: u8 = 2;
+pub const IMAGE_REQUEST_STATE_BROKEN: u8 = 3;
+
+/// Runs `step` for `img`, an img element, with `request`, `string`, the raw word of a live string or 0, `number` and
+/// `document`.
+///
+/// Firing events runs script, and so does running the lazy load resumption steps where they resume the fetch, as adding
+/// callbacks to a fetch that already failed fires an error event. Aborting requests and rejecting decode() calls queue
+/// tasks but run no script; the other steps run no script either.
+#[inline]
+pub(crate) fn image_request_step(
+    main_thread: &mut MainThread<'_>,
+    img: NodeRef,
+    step: ImageRequestStep,
+    request: Option<ImageRequestHandle>,
+    string: usize,
+    number: f64,
+    document: Option<NodeRef>,
+) -> usize {
+    // SAFETY: The callback is called on the main thread with a live img element, a request C++ keeps alive, a live
+    //         string and a live document.
+    unsafe {
+        (hooks(main_thread).element_steps.image_request_step)(
+            img,
+            step,
+            raw_image_request(request),
+            string,
+            number,
+            document.into(),
+        )
+    }
+}
+
+/// A point at which an algorithm of an img element continues later, see [`queue_image_continuation`]. C++ keeps its
+/// ImageContinuationState until it continues, and then runs rust_html_image_continue() with it.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageContinuation {
+    /// Once the node document is fully active, queue a microtask to continue "update the image data".
+    UpdateTheImageDataWhenFullyActive,
+    /// A microtask, the rest of "update the image data" from its step 9.
+    RestOfUpdateTheImageData,
+    /// An element task that finishes presenting an image from the list of available images.
+    AvailableImageTask,
+    /// An element task that finishes "update the image data" without a selected source.
+    NoSelectedSourceTask,
+    /// An element task that finishes "update the image data" where parsing the selected source failed.
+    InvalidSelectedSourceTask,
+    /// An element task that restarts the animation.
+    RestartTheAnimationTask,
+    /// Fetches the image: creates the request for the selected source, adds callbacks for the fetch to the image
+    /// request, and fetches the image.
+    FetchTheImage,
+    /// Sets the lazy load resumption steps of the img element to fetch the image, and starts intersection-observing it.
+    DeferFetchingTheImage,
+    /// The lazy load resumption steps.
+    LazyLoadResumption,
+    /// Adds callbacks for the fetch of the image request, which continue with FetchFinished and FetchFailed.
+    AwaitTheFetch,
+    /// The fetch of the image finished, which continues with FetchSucceeded in a task of its own.
+    FetchFinished,
+    FetchSucceeded,
+    FetchFailed,
+    /// Fetches the image for "react to changes in the environment": creates the request for the selected source, adds
+    /// callbacks for the fetch, which continue with EnvironmentFetchFinished, and fetches it.
+    FetchTheImageForEnvironment,
+    /// The fetch of the image for "react to changes in the environment" finished, which continues with
+    /// EnvironmentFetchSucceeded in a task of its own.
+    EnvironmentFetchFinished,
+    EnvironmentFetchSucceeded,
+    /// An element task, step 16 of "react to changes in the environment".
+    EnvironmentImageTask,
+}
+
+// The flags of an ImageContinuationState.
+
+/// https://html.spec.whatwg.org/multipage/images.html#restart-the-animation
+pub const IMAGE_CONTINUATION_RESTART_ANIMATIONS: u8 = 1 << 0;
+pub const IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS: u8 = 1 << 1;
+/// Whether fetching the image delays the load event of the node document.
+pub const IMAGE_CONTINUATION_DELAYS_LOAD_EVENT: u8 = 1 << 2;
+/// Whether the request that fetches the image has "imageset" as its initiator.
+pub const IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET: u8 = 1 << 3;
+
+/// What an ImageContinuation continues with: the strings are raw words of live strings or 0 for the empty string, and
+/// C++ copies them as it queues the continuation.
+#[repr(C)]
+pub struct ImageContinuationState {
+    pub image_request: *mut c_void,
+    /// The document that a fetch belongs to, as the start of its cell, or null.
+    // NB: An opaque pointer, as C++ keeps the document alive through the continuation that holds the state.
+    pub document: *mut c_void,
+    /// The URL string, the result of encoding-parsing-and-serializing the selected source.
+    pub url: usize,
+    pub previous_url: usize,
+    pub selected_source: usize,
+    pub update_the_image_data_count: u64,
+    pub flags: u8,
+    /// The crossorigin attribute state that the key of the image in the list of available images has.
+    pub cors_setting: u8,
+}
+
+impl ImageContinuationState {
+    #[inline(always)]
+    pub(crate) fn image_request(&self) -> Option<ImageRequestHandle> {
+        ImageRequestHandle::from_raw(self.image_request)
+    }
+
+    /// The document that a fetch belongs to, or none.
+    #[inline(always)]
+    pub(crate) fn document(&self) -> Option<NodeRef> {
+        // SAFETY: C++ keeps the document of the state alive for as long as the state is.
+        NonNull::new(self.document.cast::<NodeCell>()).map(|cell| unsafe { NodeRef::from_cell_unchecked(cell) })
+    }
+
+    /// Sets the document that a fetch belongs to.
+    #[inline(always)]
+    pub(crate) fn set_document(&mut self, document: Option<NodeRef>) {
+        self.document = document.map_or(core::ptr::null_mut(), |document| {
+            core::ptr::from_ref(document.cell()).cast_mut().cast()
+        });
+    }
+
+    #[inline(always)]
+    pub(crate) fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+/// Queues `continuation` for `img`, an img element, with `state`.
+///
+/// Adding the callbacks of a fetch that already failed runs FetchFailed right away, which fires an error event and so
+/// runs script. Queuing any other continuation runs no script.
+#[inline]
+pub(crate) fn queue_image_continuation(
+    main_thread: &mut MainThread<'_>,
+    img: NodeRef,
+    continuation: ImageContinuation,
+    state: &ImageContinuationState,
+) {
+    // SAFETY: The callback is called on the main thread with a live img element and live strings.
+    unsafe { (hooks(main_thread).element_steps.queue_image_continuation)(img, continuation, state) }
 }
 
 /// The toggle task tracker of an element that a toggle event task is queued for, see [`queue_toggle_event_task`].
@@ -2065,7 +2836,8 @@ pub(crate) fn event_handler_content_attribute_changed(
 }
 
 /// The local names of the HTML elements that Rust creates through [`create_html_element`]: those that the methods of
-/// tables, table sections and rows create, and the option elements that an HTMLOptionsCollection appends.
+/// tables, table sections and rows create, the option elements that an HTMLOptionsCollection appends, and the br
+/// elements of a rendered text fragment.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreatedElementName {
@@ -2076,6 +2848,7 @@ pub enum CreatedElementName {
     Tr,
     Td,
     Option,
+    Br,
 }
 
 /// The result of creating an element given the node document `document`, the local name `name` and the HTML namespace,
@@ -2927,4 +3700,308 @@ pub(crate) fn append_presentational_hints(
 pub(crate) fn box_kind(main_thread: &mut MainThread<'_>, element: NodeRef) -> u8 {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).box_kind)(element) }
+}
+
+// What the rendered text collection steps read from the box of a node, see [`RenderedTextBox`].
+pub const RENDERED_TEXT_BOX_HAS_LAYOUT_NODE: u16 = 1 << 0;
+pub const RENDERED_TEXT_BOX_HAS_STYLE: u16 = 1 << 1;
+pub const RENDERED_TEXT_BOX_VISIBLE: u16 = 1 << 2;
+pub const RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN: u16 = 1 << 3;
+pub const RENDERED_TEXT_BOX_TEXT: u16 = 1 << 4;
+pub const RENDERED_TEXT_BOX_ATOMIC_INLINE: u16 = 1 << 5;
+pub const RENDERED_TEXT_BOX_TABLE_CELL: u16 = 1 << 6;
+pub const RENDERED_TEXT_BOX_TABLE_ROW: u16 = 1 << 7;
+pub const RENDERED_TEXT_BOX_BLOCK_LEVEL_OR_TABLE_CAPTION: u16 = 1 << 8;
+
+/// What the rendered text collection steps read from the layout node of a node, which C++ fills in.
+/// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
+#[repr(C)]
+#[derive(Default)]
+pub struct RenderedTextBox {
+    /// The RENDERED_TEXT_BOX_* flags. HAS_STYLE says whether the layout node or one of its ancestors has style, and only
+    /// then are the others set, from the layout node with style that is the node's or its parent: VISIBLE for a
+    /// 'visibility' of 'visible', CONTENT_VISIBILITY_HIDDEN for a 'content-visibility' of 'hidden', and the 'display'
+    /// flags. TEXT says the layout node is a text node.
+    pub flags: u16,
+    /// The 'white-space-collapse' of a text node, as css_enums::white_space_collapse has it.
+    pub white_space_collapse: u8,
+    /// The raw word of the rendered text of a text node, owned, before the 'white-space' processing rules apply to it,
+    /// or 0. C++ only computes it for a visible text node whose 'content-visibility' is not 'hidden'.
+    pub text: usize,
+}
+
+/// Fills `rendered_box` in with what the rendered text collection steps read from the layout node of `node`, where
+/// `read` is the C++ Layout::BegunRead that the caller holds. Runs no script.
+#[inline]
+pub(crate) fn rendered_text_box(
+    main_thread: &mut MainThread<'_>,
+    read: *const c_void,
+    node: NodeRef,
+) -> RenderedTextBox {
+    let mut rendered_box = RenderedTextBox::default();
+    // SAFETY: The callback is called on the main thread with a live node and the read that the caller holds.
+    unsafe { (hooks(main_thread).element_steps.rendered_text_box)(read, node, &mut rendered_box) };
+    rendered_box
+}
+
+/// No ARIA role, where [`aria_step`] answers with one.
+pub const ARIA_ROLE_NONE: u8 = 0xFF;
+/// No role in the internal content attribute map, where [`AriaStep::DefaultSemanticsRole`] answers.
+pub const ARIA_ROLE_NOT_IN_MAP: u8 = 0xFE;
+
+/// What working out the default ARIA role of an HTML element asks C++, see [`aria_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AriaStep {
+    /// The role of the element, an ARIA::Role, or ARIA_ROLE_NONE.
+    /// https://w3c.github.io/core-aam/#roleMappingComputedRole
+    RoleOrDefault,
+    /// Whether the accessible name of the element is the empty string, as 1 or 0.
+    /// https://w3c.github.io/accname/#dfn-accessible-name
+    AccessibleNameIsEmpty,
+    /// Whether the element is custom, as 1 or 0.
+    /// https://dom.spec.whatwg.org/#concept-element-custom
+    IsCustom,
+    /// The role that the "role" entry of the element's internal content attribute map gives, an ARIA::Role or
+    /// ARIA_ROLE_NONE, or ARIA_ROLE_NOT_IN_MAP where the map has no such entry.
+    /// https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
+    DefaultSemanticsRole,
+    /// Whether the hyperlink href of the element, an a or area element, is the empty string, as 1 or 0.
+    HyperlinkHrefIsEmpty,
+    /// The role that the role attribute of the element gives, an ARIA::Role, or ARIA_ROLE_NONE.
+    /// https://w3c.github.io/aria/#document-handling_author-errors_roles
+    RoleFromRoleAttribute,
+    /// The default role of the element, an ARIA::Role, or ARIA_ROLE_NONE.
+    DefaultRole,
+    /// Whether the accessible name of the element, computed without looking up its role, is the empty string, as 1 or
+    /// 0.
+    AccessibleNameWithoutRoleIsEmpty,
+    /// Whether the element is focusable, as 1 or 0.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#focusable
+    IsFocusable,
+    /// Whether the element has a global WAI-ARIA state or property, as 1 or 0.
+    /// https://www.w3.org/TR/wai-aria-1.2/#global_states
+    HasGlobalAriaAttribute,
+}
+
+/// Asks C++ `step` about `element`. Runs no script.
+#[inline]
+pub(crate) fn aria_step(main_thread: &mut MainThread<'_>, element: NodeRef, step: AriaStep) -> u8 {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.aria_step)(element, step) }
+}
+
+/// What finding the offsetParent of an element asks C++ about an element, see [`offset_parent_step`]. A step that
+/// reads the layout node is false for an element without one.
+/// https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffsetParentStep {
+    /// Whether the element has a layout node.
+    HasLayoutNode,
+    /// Whether the layout node of the element is fixed-positioned.
+    LayoutNodeIsFixedPosition,
+    /// Whether no ancestor of the layout node of the element, which it has, establishes a fixed position containing
+    /// block.
+    NoAncestorEstablishesAFixedPositionContainingBlock,
+    /// Whether the computed value of the position property of the element, which has style, is fixed.
+    StylePositionIsFixed,
+    /// Whether the computed value of the position property of the element, which has style, is static.
+    StylePositionIsStatic,
+    /// Whether the layout node of the element establishes a fixed positioning containing block.
+    EstablishesAFixedPositioningContainingBlock,
+    /// Whether the layout node of the element is positioned or establishes an absolute positioning containing block.
+    IsPositionedOrEstablishesAnAbsolutePositioningContainingBlock,
+}
+
+/// Asks C++ `step` about `element`, where `read` is the C++ Layout::BegunRead that the caller holds. Runs no script.
+#[inline]
+pub(crate) fn offset_parent_step(
+    main_thread: &mut MainThread<'_>,
+    read: *const c_void,
+    element: NodeRef,
+    step: OffsetParentStep,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element and the read that the caller holds.
+    unsafe { (hooks(main_thread).element_steps.offset_parent_step)(read, element, step) }
+}
+
+/// What the HTML fragment serialization algorithm asks C++ about a node, see [`html_serialization_step`].
+/// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HtmlSerializationStep {
+    /// Whether the element has an is value, which C++ then lends as the raw word of a Utf16FlyString.
+    /// https://dom.spec.whatwg.org/#concept-element-is-value
+    IsValue,
+    /// Whether scripting is disabled for the node.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+    ScriptingIsDisabled,
+    /// Whether the serialization of the shadow root gets a shadowrootcustomelementregistry attribute, which the
+    /// shouldAppendRegistryAttribute steps decide from the custom element registries of the shadow root and of its
+    /// node document.
+    ShouldAppendRegistryAttribute,
+}
+
+/// Asks C++ `step` about `node`. Runs no script.
+#[inline]
+pub(crate) fn html_serialization_step(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    step: HtmlSerializationStep,
+) -> bool {
+    let mut unused = 0;
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.html_serialization_step)(node, step, &mut unused) }
+}
+
+/// The is value of `element`, or none.
+/// https://dom.spec.whatwg.org/#concept-element-is-value
+#[inline]
+pub(crate) fn html_serialization_is_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> Option<ak::Utf16FlyString> {
+    let mut raw = 0;
+    // SAFETY: The callback is called on the main thread with a live element.
+    let has_is_value = unsafe {
+        (hooks(main_thread).element_steps.html_serialization_step)(element, HtmlSerializationStep::IsValue, &mut raw)
+    };
+    // SAFETY: C++ lends the raw word of the element's is value, which stays alive for the call.
+    has_is_value.then(|| unsafe { ak::Utf16FlyString::from_raw_borrowed(raw) })
+}
+
+/// What the accessible name and description computation asks C++ about a node, see [`accessible_name_step`]. A step
+/// that gives a string answers whether there is one.
+/// https://w3c.github.io/accname/#computation-steps
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessibleNameStep {
+    /// The aria-label of the element, or its default ARIA state and property semantics for it.
+    AriaLabel,
+    /// The aria-description of the element, or its default ARIA state and property semantics for it.
+    AriaDescription,
+    /// The aria-selected of the element, or its default ARIA state and property semantics for it.
+    AriaSelected,
+    /// The aria-valuenow of the element, or its default ARIA state and property semantics for it.
+    AriaValueNow,
+    /// The aria-valuetext of the element, or its default ARIA state and property semantics for it.
+    AriaValueText,
+    /// The value of the element, an input element.
+    /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
+    InputValue,
+    /// The form value of the element, a select element.
+    SelectFormValue,
+    /// The CSS generated content of the ::before pseudo-element of the element, where it has a box.
+    GeneratedContentBefore,
+    /// The CSS generated content of the ::after pseudo-element of the element, where it has a box.
+    GeneratedContentAfter,
+    /// Whether the text alternative of the node, a child of the element whose content is the text alternative, takes
+    /// a space before it, which it does unless its box is an inline-level box of flow layout. Updates the layout.
+    ChildTakesSpace,
+    /// The text alternative of the node, a Text node, where it has one: its rendered text, or otherwise its data.
+    TextAlternative,
+}
+
+/// Asks C++ `step` about `node`, with the context of the computation that C++ began. Runs no script.
+#[inline]
+pub(crate) fn accessible_name_step(
+    main_thread: &mut MainThread<'_>,
+    context: *const c_void,
+    node: NodeRef,
+    step: AccessibleNameStep,
+) -> Option<ak::Utf16String> {
+    let mut raw = 0;
+    // SAFETY: The callback is called on the main thread with a live node and the context that the caller holds.
+    let has_string = unsafe { (hooks(main_thread).element_steps.accessible_name_step)(context, node, step, &mut raw) };
+    // SAFETY: C++ hands over a reference to the string.
+    has_string.then(|| unsafe { ak::Utf16String::from_raw_owned(raw) })
+}
+
+/// Asks C++ whether `step` holds for `node`, with the context of the computation that C++ began. Runs no script.
+#[inline]
+pub(crate) fn accessible_name_condition(
+    main_thread: &mut MainThread<'_>,
+    context: *const c_void,
+    node: NodeRef,
+    step: AccessibleNameStep,
+) -> bool {
+    let mut unused = 0;
+    // SAFETY: The callback is called on the main thread with a live node and the context that the caller holds.
+    unsafe { (hooks(main_thread).element_steps.accessible_name_step)(context, node, step, &mut unused) }
+}
+
+/// Elements that the accessible name and description computation reads, see [`accessible_name_elements`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessibleNameElements {
+    /// The attr-associated elements of the aria-labelledby attribute of the element where it has the attribute, and
+    /// otherwise those of its default ARIA state and property semantics, if any. None at all and none that exists are
+    /// alike to the computation.
+    LabelledBy,
+    /// As for LabelledBy, of aria-describedby.
+    DescribedBy,
+    /// The labels of the element, an HTML element, if it is labelable.
+    /// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
+    Labels,
+}
+
+unsafe extern "C" fn append_to_rooted_nodes(list: *mut c_void, node: RawNodeRef) {
+    // SAFETY: The list is the one that accessible_name_elements() lends.
+    let list = unsafe { &mut *list.cast::<RootedNodes<'_>>() };
+    list.push(node);
+}
+
+/// Appends the `elements` of `element` to `list`. Runs no script.
+#[inline]
+pub(crate) fn accessible_name_elements(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    elements: AccessibleNameElements,
+    list: &mut RootedNodes<'_>,
+) {
+    // SAFETY: The callback is called on the main thread with a live element, and appends live nodes to the list.
+    unsafe {
+        (hooks(main_thread).element_steps.accessible_name_elements)(
+            element,
+            elements,
+            core::ptr::from_mut(list).cast(),
+            append_to_rooted_nodes,
+        );
+    }
+}
+
+/// The dir attribute states of an element, which C++ keeps, see [`DirectionalityStep::DirAttributeState`].
+/// https://html.spec.whatwg.org/multipage/dom.html#the-dir-attribute
+pub const DIR_STATE_UNDEFINED: u8 = 0;
+pub const DIR_STATE_LTR: u8 = 1;
+pub const DIR_STATE_RTL: u8 = 2;
+pub const DIR_STATE_AUTO: u8 = 3;
+
+/// A directionality, numbered as C++'s DOM::Element::Directionality numbers them, or null.
+/// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
+pub const DIRECTIONALITY_LTR: u8 = 0;
+pub const DIRECTIONALITY_RTL: u8 = 1;
+pub const DIRECTIONALITY_NULL: u8 = 2;
+
+/// What finding the directionality of an element asks C++, see [`directionality_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectionalityStep {
+    /// The state of the dir attribute of the element, a DIR_STATE_*.
+    DirAttributeState,
+    /// The auto directionality of the element, an auto-directionality form-associated element, which its value gives,
+    /// a DIRECTIONALITY_*.
+    /// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality
+    ValueDirectionality,
+    /// The text node directionality of the node, a Text node, a DIRECTIONALITY_*.
+    /// https://html.spec.whatwg.org/multipage/dom.html#text-node-directionality
+    TextNodeDirectionality,
+}
+
+/// Asks C++ `step` about `node`. Runs no script.
+#[inline]
+pub(crate) fn directionality_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: DirectionalityStep) -> u8 {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.directionality_step)(node, step) }
 }

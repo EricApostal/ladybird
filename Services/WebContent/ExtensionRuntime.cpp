@@ -276,7 +276,7 @@ void ExtensionRuntime::set_state(ReadonlyBytes bytes)
                         return;
                     auto const& rule_object = rule_value.as_object();
 
-                    ExtensionWebAccessibleRule rule;
+                    Web::Fetch::Engine::ExtensionWebAccessibleRule rule;
                     for (auto const& resource : read_strings(rule_object, "resources"sv))
                         rule.resources.append(resource.to_byte_string());
                     for (auto const& source : read_strings(rule_object, "matches"sv)) {
@@ -723,50 +723,7 @@ bool ExtensionRuntime::allows_cross_origin_request(URL::Origin const& origin, UR
 bool ExtensionRuntime::allows_extension_resource(URL::URL const& url, URL::Origin const* requesting_origin)
 {
     auto const* extension = find_extension(url.serialized_host());
-    if (!extension)
-        return false;
-
-    // An extension's own documents may load its files.
-    if (requesting_origin && !requesting_origin->is_opaque() && requesting_origin->scheme() == "moz-extension"sv) {
-        auto requesting_extension = requesting_origin->host().serialize();
-        if (requesting_extension == url.serialized_host())
-            return true;
-    }
-
-    // Anything else may load only what the extension made web accessible, to origins it named.
-    if (!requesting_origin) {
-        dbgln("ExtensionRuntime: {} has no requesting origin", url);
-        return false;
-    }
-
-    auto decoded = URL::percent_decode(url.serialize_path());
-    auto path = decoded.view();
-    while (path.starts_with('/'))
-        path = path.substring_view(1);
-
-    auto requester = URL::Parser::basic_parse(MUST(String::formatted("{}/", requesting_origin->serialize())));
-
-    for (auto const& rule : extension->web_accessible) {
-        auto names_the_file = false;
-        for (auto const& glob : rule.resources) {
-            auto pattern = glob.view();
-            while (pattern.starts_with('/'))
-                pattern = pattern.substring_view(1);
-            if (glob_matches(pattern, path, false, false)) {
-                names_the_file = true;
-                break;
-            }
-        }
-        if (!names_the_file || !requester.has_value())
-            continue;
-
-        for (auto const& pattern : rule.matches) {
-            if (pattern.matches(*requester))
-                return true;
-        }
-    }
-    dbgln("ExtensionRuntime: {} is not web accessible to {} ({} rules)", url, requesting_origin->serialize(), extension->web_accessible.size());
-    return false;
+    return extension && Web::Fetch::Engine::allows_extension_resource_request(url, requesting_origin, extension->web_accessible);
 }
 
 void ExtensionRuntime::load_extension_resource(URL::URL const& url, Web::PageId page_id, Function<void(Optional<ExtensionResource>)> callback)
@@ -815,33 +772,9 @@ void ExtensionRuntime::intercept_request(InterceptedRequest request, Function<vo
         return;
     }
 
-    // The details an extension's webRequest listener is given.
-    JsonObject details;
-    details.set("requestId"sv, request.request_id);
-    details.set("url"sv, request.url.serialize());
-    details.set("method"sv, MUST(String::from_byte_string(request.method)));
-    details.set("type"sv, request.resource_type);
-    details.set("documentUrl"sv, request.document_url.serialize());
-    details.set("originUrl"sv, request.document_url.serialize());
-    details.set("frameId"sv, request.is_top_level ? 0 : 1);
-    details.set("parentFrameId"sv, request.is_top_level ? -1 : 0);
-
-    if (request.status_code.has_value()) {
-        details.set("statusCode"sv, *request.status_code);
-        details.set("statusLine"sv, MUST(String::formatted("HTTP/1.1 {}", *request.status_code)));
-        JsonArray response_headers;
-        for (auto const& header : request.response_headers) {
-            JsonObject entry;
-            entry.set("name"sv, String::from_utf8_with_replacement_character(header.name));
-            entry.set("value"sv, String::from_utf8_with_replacement_character(header.value));
-            MUST(response_headers.append(move(entry)));
-        }
-        details.set("responseHeaders"sv, move(response_headers));
-    }
-
     auto request_id = m_next_intercept_id++;
     m_pending_intercepts.set(request_id, move(callback));
-    connection->async_request_extension_intercept(request.page_id, request_id, JsonValue { move(details) }.serialized());
+    connection->async_request_extension_intercept(request.page_id, request_id, Web::Fetch::Engine::serialize_extension_intercept_details(request));
 }
 
 void ExtensionRuntime::intercept_verdict(u64 request_id, String const& verdict_json)
@@ -850,39 +783,7 @@ void ExtensionRuntime::intercept_verdict(u64 request_id, String const& verdict_j
     if (!callback.has_value())
         return;
 
-    InterceptVerdict verdict;
-    if (auto json = JsonValue::from_string(verdict_json); !json.is_error() && json.value().is_object()) {
-        auto const& object = json.value().as_object();
-        verdict.cancel = object.get_bool("cancel"sv).value_or(false);
-
-        if (auto redirect = object.get_string("redirectUrl"sv); redirect.has_value())
-            verdict.redirect_url = URL::Parser::basic_parse(*redirect);
-
-        if (auto headers = object.get_array("responseHeaders"sv); headers.has_value()) {
-            Vector<HTTP::Header> response_headers;
-            headers.value().for_each([&](JsonValue const& value) {
-                if (!value.is_object())
-                    return;
-                auto name = value.as_object().get_string("name"sv);
-                auto header_value = value.as_object().get_string("value"sv);
-                if (name.has_value() && header_value.has_value())
-                    response_headers.append({ name->to_byte_string(), header_value->to_byte_string() });
-            });
-            verdict.response_headers = move(response_headers);
-        }
-
-        if (auto headers = object.get_array("requestHeaders"sv); headers.has_value()) {
-            headers.value().for_each([&](JsonValue const& value) {
-                if (!value.is_object())
-                    return;
-                auto name = value.as_object().get_string("name"sv);
-                auto header_value = value.as_object().get_string("value"sv);
-                if (name.has_value() && header_value.has_value())
-                    verdict.request_headers.append({ name->to_byte_string(), header_value->to_byte_string() });
-            });
-        }
-    }
-    (*callback)(move(verdict));
+    (*callback)(Web::Fetch::Engine::parse_extension_intercept_verdict(verdict_json));
 }
 
 }

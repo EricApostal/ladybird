@@ -26,7 +26,6 @@
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibURL/Parser.h>
-#include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/Sanitizer.h>
@@ -3687,23 +3686,47 @@ static CSSPixelPoint determine_the_scroll_into_view_position(Layout::BegunRead c
     }
 
     // NB: The block flow and inline base directions of the scrolling box decide which physical axis each runs along and
-    //     which way. The edges below are positions along those directions, which increase from their beginning edge
-    //     towards their ending edge.
+    //     which way.
     auto writing_mode = scrolling_box_layout_node ? scrolling_box_layout_node->writing_mode() : CSS::WritingMode::HorizontalTb;
     auto direction = scrolling_box_layout_node ? scrolling_box_layout_node->direction() : CSS::Direction::Ltr;
-    bool block_axis_is_horizontal = writing_mode != CSS::WritingMode::HorizontalTb;
-    bool block_axis_is_reversed = writing_mode == CSS::WritingMode::VerticalRl || writing_mode == CSS::WritingMode::SidewaysRl;
-    bool inline_axis_is_reversed = (direction == CSS::Direction::Rtl) != (writing_mode == CSS::WritingMode::SidewaysLr);
-    auto start_edge = [](CSSPixelRect const& rect, bool horizontal, bool reversed) {
-        if (horizontal)
-            return reversed ? -rect.right() : rect.left();
-        return reversed ? -rect.bottom() : rect.top();
+
+    auto to_ffi = [](CSSPixelRect const& rect) {
+        return RustFFI::ScrollIntoViewRect { rect.x().raw_value(), rect.y().raw_value(), rect.width().raw_value(), rect.height().raw_value() };
     };
-    auto end_edge = [](CSSPixelRect const& rect, bool horizontal, bool reversed) {
-        if (horizontal)
-            return reversed ? -rect.left() : rect.right();
-        return reversed ? -rect.top() : rect.bottom();
+    auto alignment = [](Element::ScrollLogicalPosition position) {
+        switch (position) {
+        case Element::ScrollLogicalPosition::Start:
+            return RustFFI::ScrollIntoViewAlignment::Start;
+        case Element::ScrollLogicalPosition::Center:
+            return RustFFI::ScrollIntoViewAlignment::Center;
+        case Element::ScrollLogicalPosition::End:
+            return RustFFI::ScrollIntoViewAlignment::End;
+        case Element::ScrollLogicalPosition::Nearest:
+            return RustFFI::ScrollIntoViewAlignment::Nearest;
+        }
+        VERIFY_NOT_REACHED();
     };
+
+    RustFFI::ScrollIntoViewGeometry geometry {
+        .target_bounding_border_box = to_ffi(target_bounding_border_box),
+        .scrolling_box_rect = to_ffi(scrolling_box_rect),
+        .visible_scrollport_rect = to_ffi(visible_scrollport_rect),
+        .current_scroll_x = current_scroll_position.x().raw_value(),
+        .current_scroll_y = current_scroll_position.y().raw_value(),
+        .scroll_margin = {},
+        .has_scroll_margin = target.has<Element*>(),
+        .block_axis_is_horizontal = writing_mode != CSS::WritingMode::HorizontalTb,
+        .block_axis_is_reversed = writing_mode == CSS::WritingMode::VerticalRl || writing_mode == CSS::WritingMode::SidewaysRl,
+        .inline_axis_is_reversed = (direction == CSS::Direction::Rtl) != (writing_mode == CSS::WritingMode::SidewaysLr),
+        .scroll_only_if_needed = scroll_mode == ScrollIntoViewMode::IfNeeded,
+    };
+    if (target.has<Element*>()) {
+        auto scroll_margin = target.get<Element*>()->computed_style()->scroll_margin();
+        geometry.scroll_margin[0] = scroll_margin.top().to_px_or_zero(CSSPixels { 0 }).raw_value();
+        geometry.scroll_margin[1] = scroll_margin.right().to_px_or_zero(CSSPixels { 0 }).raw_value();
+        geometry.scroll_margin[2] = scroll_margin.bottom().to_px_or_zero(CSSPixels { 0 }).raw_value();
+        geometry.scroll_margin[3] = scroll_margin.left().to_px_or_zero(CSSPixels { 0 }).raw_value();
+    }
 
     // 1. Let target bounding border box be the box represented by the return value of invoking Element’s
     //    getBoundingClientRect(), if target is an Element, or Range’s getBoundingClientRect(),
@@ -3711,157 +3734,11 @@ static CSSPixelPoint determine_the_scroll_into_view_position(Layout::BegunRead c
     // AD-HOC: The caller performs this step once and passes the result in, moving it outward as each scrolling box is
     //         scrolled, so that an outer scrolling box sees where the target is going to be.
 
-    // AD-HOC: focus() requires centered alignment, but for interoperability, leave each axis unchanged if the target is
-    //         fully visible or covers the scrollport. Compare the border box without scroll-margin or scroll-padding.
-    bool preserve_x = scroll_mode == ScrollIntoViewMode::IfNeeded
-        && ((target_bounding_border_box.left() >= visible_scrollport_rect.left()
-                && target_bounding_border_box.right() <= visible_scrollport_rect.right())
-            || (target_bounding_border_box.left() <= visible_scrollport_rect.left()
-                && target_bounding_border_box.right() >= visible_scrollport_rect.right()));
-    bool preserve_y = scroll_mode == ScrollIntoViewMode::IfNeeded
-        && ((target_bounding_border_box.top() >= visible_scrollport_rect.top()
-                && target_bounding_border_box.bottom() <= visible_scrollport_rect.bottom())
-            || (target_bounding_border_box.top() <= visible_scrollport_rect.top()
-                && target_bounding_border_box.bottom() >= visible_scrollport_rect.bottom()));
-
-    // AD-HOC: The spec doesn't specify when to do this, but we need to apply scroll-margin and scroll-margin to target
-    //         bounding border box (https://drafts.csswg.org/cssom-view-1/#example-51af1565).
-    if (target.has<Element*>()) {
-        auto scroll_margin = target.get<Element*>()->computed_style()->scroll_margin();
-        auto scroll_margin_top = scroll_margin.top().to_px_or_zero(CSSPixels { 0 });
-        auto scroll_margin_right = scroll_margin.right().to_px_or_zero(CSSPixels { 0 });
-        auto scroll_margin_bottom = scroll_margin.bottom().to_px_or_zero(CSSPixels { 0 });
-        auto scroll_margin_left = scroll_margin.left().to_px_or_zero(CSSPixels { 0 });
-
-        target_bounding_border_box.set_top(target_bounding_border_box.top() - scroll_margin_top);
-        target_bounding_border_box.set_right(target_bounding_border_box.right() + scroll_margin_left + scroll_margin_right);
-        target_bounding_border_box.set_bottom(target_bounding_border_box.bottom() + scroll_margin_top + scroll_margin_bottom);
-        target_bounding_border_box.set_left(target_bounding_border_box.left() - scroll_margin_left);
-    }
-
-    // 2. Let scrolling box edge A be the beginning edge in the block flow direction of scrolling box, and
-    //    let element edge A be target bounding border box’s edge on the same physical side as that of
-    //    scrolling box edge A.
-    CSSPixels element_edge_a = start_edge(target_bounding_border_box, block_axis_is_horizontal, block_axis_is_reversed);
-    CSSPixels scrolling_box_edge_a = start_edge(scrolling_box_rect, block_axis_is_horizontal, block_axis_is_reversed);
-
-    // 3. Let scrolling box edge B be the ending edge in the block flow direction of scrolling box, and let
-    //    element edge B be target bounding border box’s edge on the same physical side as that of scrolling
-    //    box edge B.
-    CSSPixels element_edge_b = end_edge(target_bounding_border_box, block_axis_is_horizontal, block_axis_is_reversed);
-    CSSPixels scrolling_box_edge_b = end_edge(scrolling_box_rect, block_axis_is_horizontal, block_axis_is_reversed);
-
-    // 4. Let scrolling box edge C be the beginning edge in the inline base direction of scrolling box, and
-    //    let element edge C be target bounding border box’s edge on the same physical side as that of scrolling
-    //    box edge C.
-    CSSPixels element_edge_c = start_edge(target_bounding_border_box, !block_axis_is_horizontal, inline_axis_is_reversed);
-    CSSPixels scrolling_box_edge_c = start_edge(scrolling_box_rect, !block_axis_is_horizontal, inline_axis_is_reversed);
-
-    // 5. Let scrolling box edge D be the ending edge in the inline base direction of scrolling box, and let element
-    //    edge D be target bounding border box’s edge on the same physical side as that of scrolling box edge D.
-    CSSPixels element_edge_d = end_edge(target_bounding_border_box, !block_axis_is_horizontal, inline_axis_is_reversed);
-    CSSPixels scrolling_box_edge_d = end_edge(scrolling_box_rect, !block_axis_is_horizontal, inline_axis_is_reversed);
-
-    // 6. Let element height be the distance between element edge A and element edge B.
-    CSSPixels element_height = element_edge_b - element_edge_a;
-
-    // 7. Let scrolling box height be the distance between scrolling box edge A and scrolling box edge B.
-    CSSPixels scrolling_box_height = scrolling_box_edge_b - scrolling_box_edge_a;
-
-    // 8. Let element width be the distance between element edge C and element edge D.
-    CSSPixels element_width = element_edge_d - element_edge_c;
-
-    // 9. Let scrolling box width be the distance between scrolling box edge C and scrolling box edge D.
-    CSSPixels scrolling_box_width = scrolling_box_edge_d - scrolling_box_edge_c;
-
-    // 10. Let position be the scroll position scrolling box would have by following these steps:
-    auto position = [&]() -> CSSPixelPoint {
-        // NB: These are distances to scroll along the block flow and inline base directions.
-        CSSPixels block_delta = 0;
-        CSSPixels inline_delta = 0;
-
-        // 1. If block is "start", then align element edge A with scrolling box edge A.
-        if (block == Element::ScrollLogicalPosition::Start) {
-            block_delta += element_edge_a - scrolling_box_edge_a;
-        }
-        // 2. Otherwise, if block is "end", then align element edge B with scrolling box edge B.
-        else if (block == Element::ScrollLogicalPosition::End) {
-            block_delta += element_edge_b - scrolling_box_edge_b;
-        }
-        // 3. Otherwise, if block is "center", then align the center of target bounding border box with the center of
-        //    scrolling box in scrolling box’s block flow direction.
-        else if (block == Element::ScrollLogicalPosition::Center) {
-            block_delta += (element_edge_a + element_height / 2) - (scrolling_box_edge_a + scrolling_box_height / 2);
-        }
-        // 4. Otherwise, block is "nearest":
-        else {
-            // If element edge A and element edge B are both outside scrolling box edge A and scrolling box edge B
-            if (element_edge_a <= scrolling_box_edge_a && element_edge_b >= scrolling_box_edge_b) {
-                // Do nothing.
-            }
-            // If element edge A is outside scrolling box edge A and element height is less than scrolling box height
-            // If element edge B is outside scrolling box edge B and element height is greater than scrolling box height
-            else if ((element_edge_a <= scrolling_box_edge_a && element_height < scrolling_box_height) || (element_edge_b >= scrolling_box_edge_b && element_height > scrolling_box_height)) {
-                // Align element edge A with scrolling box edge A.
-                block_delta += element_edge_a - scrolling_box_edge_a;
-            }
-            // If element edge A is outside scrolling box edge A and element height is greater than scrolling box height
-            // If element edge B is outside scrolling box edge B and element height is less than scrolling box height
-            else if ((element_edge_b >= scrolling_box_edge_b && element_height < scrolling_box_height) || (element_edge_a <= scrolling_box_edge_a && element_height > scrolling_box_height)) {
-                // Align element edge B with scrolling box edge B.
-                block_delta += element_edge_b - scrolling_box_edge_b;
-            }
-        }
-
-        // 5. If inline is "start", then align element edge C with scrolling box edge C.
-        if (inline_ == Element::ScrollLogicalPosition::Start) {
-            inline_delta += element_edge_c - scrolling_box_edge_c;
-        }
-        // 6. Otherwise, if inline is "end", then align element edge D with scrolling box edge D.
-        else if (inline_ == Element::ScrollLogicalPosition::End) {
-            inline_delta += element_edge_d - scrolling_box_edge_d;
-        }
-        // 7. Otherwise, if inline is "center", then align the center of target bounding border box with the center of
-        //    scrolling box in scrolling box’s inline base direction.
-        else if (inline_ == Element::ScrollLogicalPosition::Center) {
-            inline_delta += (element_edge_c + element_width / 2) - (scrolling_box_edge_c + scrolling_box_width / 2);
-        }
-        // 8. Otherwise, inline is "nearest":
-        else {
-            // If element edge C and element edge D are both outside scrolling box edge C and scrolling box edge D
-            if (element_edge_c <= scrolling_box_edge_c && element_edge_d >= scrolling_box_edge_d) {
-                // Do nothing.
-            }
-            // If element edge C is outside scrolling box edge C and element width is less than scrolling box width
-            // If element edge D is outside scrolling box edge D and element width is greater than scrolling box width
-            else if ((element_edge_c <= scrolling_box_edge_c && element_width < scrolling_box_width) || (element_edge_d >= scrolling_box_edge_d && element_width > scrolling_box_width)) {
-                // Align element edge C with scrolling box edge C.
-                inline_delta += element_edge_c - scrolling_box_edge_c;
-            }
-            // If element edge C is outside scrolling box edge C and element width is greater than scrolling box width
-            // If element edge D is outside scrolling box edge D and element width is less than scrolling box width
-            else if ((element_edge_d >= scrolling_box_edge_d && element_width < scrolling_box_width) || (element_edge_c <= scrolling_box_edge_c && element_width > scrolling_box_width)) {
-                // Align element edge D with scrolling box edge D.
-                inline_delta += element_edge_d - scrolling_box_edge_d;
-            }
-        }
-
-        // FIXME: 9. If target is an Element, and the target element defines some scroll snap positions, then the user
-        //           agent must scroll snap the resulting position to one of that element’s scroll snap positions if its
-        //           nearest scroll container is a scroll snap container. The user agent may also do this even when the
-        //           scroll container has scroll-snap-type: none.
-
-        if (block_axis_is_reversed)
-            block_delta = -block_delta;
-        if (inline_axis_is_reversed)
-            inline_delta = -inline_delta;
-        auto x = current_scroll_position.x() + (block_axis_is_horizontal ? block_delta : inline_delta);
-        auto y = current_scroll_position.y() + (block_axis_is_horizontal ? inline_delta : block_delta);
-        return CSSPixelPoint { preserve_x ? current_scroll_position.x() : x, preserve_y ? current_scroll_position.y() : y };
-    }();
-
-    // 11. Return position.
-    return position;
+    // NB: libweb_rust runs the remaining steps, see Rust/src/html/scroll_into_view.rs.
+    i32 x = 0;
+    i32 y = 0;
+    RustFFI::rust_html_determine_the_scroll_into_view_position(&geometry, alignment(block), alignment(inline_), &x, &y);
+    return { CSSPixels::from_raw(x), CSSPixels::from_raw(y) };
 }
 
 // https://drafts.csswg.org/cssom-view-1/#scroll-a-target-into-view
@@ -5515,231 +5392,20 @@ bool Element::has_auto_directionality() const
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-directionality
+// NB: libweb_rust computes the directionality, see Rust/src/html/directionality.rs.
 Element::Directionality Element::directionality() const
 {
-    if (auto directionality = directionality_unless_from_parent(); directionality.has_value())
-        return *directionality;
-
-    // Otherwise:
-    // Return the parent directionality of element.
-    return parent_directionality();
+    return static_cast<Directionality>(RustFFI::rust_html_directionality(this));
 }
 
 // NB: Every case of the directionality of an element but the last, which reads the parent's. A caller that has the
 //     parent's at hand spares the walk up.
 Optional<Element::Directionality> Element::directionality_unless_from_parent() const
 {
-    // The directionality of an element (any element, not just an HTML element) is either 'ltr' or 'rtl'.
-    // To compute the directionality given an element element, switch on element's dir attribute state:
-    auto maybe_dir = this->dir();
-    if (maybe_dir.has_value()) {
-        auto dir = maybe_dir.release_value();
-        switch (dir) {
-        // -> ltr
-        case Dir::Ltr:
-            // Return 'ltr'.
-            return Directionality::Ltr;
-        // -> rtl
-        case Dir::Rtl:
-            // Return 'rtl'.
-            return Directionality::Rtl;
-        // -> auto
-        case Dir::Auto:
-            // 1. Let result be the auto directionality of element.
-            auto result = auto_directionality();
-
-            // 2. If result is null, then return 'ltr'.
-            if (!result.has_value())
-                return Directionality::Ltr;
-
-            // 3. Return result.
-            return result.release_value();
-        }
-    }
-    // -> undefined
-    VERIFY(!maybe_dir.has_value());
-
-    // If element is a bdi element:
-    if (has_auto_directionality()) {
-        // 1. Let result be the auto directionality of element.
-        auto result = auto_directionality();
-
-        // 2. If result is null, then return 'ltr'.
-        if (!result.has_value())
-            return Directionality::Ltr;
-
-        // 3. Return result.
-        return result.release_value();
-    }
-
-    // If element is an input element whose type attribute is in the Telephone state:
-    if (is<HTML::HTMLInputElement>(this) && static_cast<HTML::HTMLInputElement const&>(*this).type_state() == HTML::HTMLInputElement::TypeAttributeState::Telephone) {
-        // Return 'ltr'.
-        return Directionality::Ltr;
-    }
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality-form-associated-elements
-bool Element::is_auto_directionality_form_associated_element() const
-{
-    // The auto-directionality form-associated elements are:
-    // input elements whose type attribute is in the Hidden, Text, Search, Telephone, URL, Email, Password, Submit Button, Reset Button, or Button state,
-    // and textarea elements.
-    return is<HTML::HTMLTextAreaElement>(this)
-        || (is<HTML::HTMLInputElement>(this) && first_is_one_of(static_cast<HTML::HTMLInputElement const&>(*this).type_state(), HTML::HTMLInputElement::TypeAttributeState::Hidden, HTML::HTMLInputElement::TypeAttributeState::Text, HTML::HTMLInputElement::TypeAttributeState::Search, HTML::HTMLInputElement::TypeAttributeState::Telephone, HTML::HTMLInputElement::TypeAttributeState::URL, HTML::HTMLInputElement::TypeAttributeState::Email, HTML::HTMLInputElement::TypeAttributeState::Password, HTML::HTMLInputElement::TypeAttributeState::SubmitButton, HTML::HTMLInputElement::TypeAttributeState::ResetButton, HTML::HTMLInputElement::TypeAttributeState::Button));
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality
-Optional<Element::Directionality> Element::auto_directionality() const
-{
-    // 1. If element is an auto-directionality form-associated element:
-    if (is_auto_directionality_form_associated_element()) {
-        auto const& form_associated_element = as<HTML::FormAssociatedElement>(*this);
-        auto const& value = form_associated_element.form_value();
-
-        // 1. If element's value contains a character of bidirectional character type AL or R,
-        //    and there is no character of bidirectional character type L anywhere before it in the element's value, then return 'rtl'.
-        for (auto code_point : value) {
-            auto bidi_class = Unicode::bidirectional_class(code_point);
-            if (bidi_class == Unicode::BidiClass::LeftToRight)
-                break;
-            if (bidi_class == Unicode::BidiClass::RightToLeftArabic || bidi_class == Unicode::BidiClass::RightToLeft)
-                return Directionality::Rtl;
-        }
-
-        // 2. If element's value is not the empty string, then return 'ltr'.
-        if (value.is_empty())
-            return Directionality::Ltr;
-
-        // 3. Return null.
+    auto directionality = RustFFI::rust_html_directionality_unless_from_parent(this);
+    if (directionality == RustFFI::DIRECTIONALITY_NULL)
         return {};
-    }
-
-    // 2. If element is a slot element whose root is a shadow root and element's assigned nodes are not empty:
-    if (is<HTML::HTMLSlotElement>(this)) {
-        auto const& slot = static_cast<HTML::HTMLSlotElement const&>(*this);
-        HTML::assign_slottables_if_needed(slot);
-        // NB: Finding the directionality of a child can bring the assigned nodes of slots up to date, so this holds them.
-        Vector<GC::Root<Node>> assigned_nodes;
-        for (auto const& node : HTML::assigned_nodes_internal(slot))
-            assigned_nodes.append(*node);
-        if (slot.root().is_shadow_root() && !assigned_nodes.is_empty()) {
-            // 1 . For each node child of element's assigned nodes:
-            for (auto const& child : assigned_nodes) {
-                // 1. Let childDirection be null.
-                Optional<Directionality> child_direction;
-
-                // 2. If child is a Text node, then set childDirection to the text node directionality of child.
-                if (child->is_text())
-                    child_direction = static_cast<Text const&>(*child).directionality();
-
-                // 3. Otherwise:
-                else {
-                    // 1. Assert: child is an Element node.
-                    VERIFY(child->is_element());
-
-                    // 2. Set childDirection to the contained text auto directionality of child with canExcludeRoot set to true.
-                    child_direction = static_cast<Element const&>(*child).contained_text_auto_directionality(true);
-                }
-
-                // 4. If childDirection is not null, then return childDirection.
-                if (child_direction.has_value())
-                    return child_direction;
-            }
-
-            // 2. Return null.
-            return {};
-        }
-    }
-
-    // 3. Return the contained text auto directionality of element with canExcludeRoot set to false.
-    return contained_text_auto_directionality(false);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#contained-text-auto-directionality
-Optional<Element::Directionality> Element::contained_text_auto_directionality(bool can_exclude_root) const
-{
-    // To compute the contained text auto directionality of an element element with a boolean canExcludeRoot:
-
-    // 1. For each node descendant of element's descendants, in tree order:
-    Optional<Directionality> result;
-    for_each_in_subtree([&](auto& descendant) {
-        // 1. If any of
-        //    - descendant
-        //    - any ancestor element of descendant that is a descendant of element
-        //    - if canExcludeRoot is true, element
-        //    is one of
-        //    - FIXME: a bdi element
-        //    - a script element
-        //    - a style element
-        //    - a textarea element
-        //    - an element whose dir attribute is not in the undefined state
-        //    then continue.
-        // NOTE: "any ancestor element of descendant that is a descendant of element" will be iterated already.
-        auto is_one_of_the_filtered_elements = [](DOM::Node const& descendant) -> bool {
-            return is<HTML::HTMLScriptElement>(descendant)
-                || is<HTML::HTMLStyleElement>(descendant)
-                || is<HTML::HTMLTextAreaElement>(descendant)
-                || (is<Element>(descendant) && static_cast<Element const&>(descendant).dir().has_value());
-        };
-        if (is_one_of_the_filtered_elements(descendant)
-            || (can_exclude_root && is_one_of_the_filtered_elements(*this))) {
-            return TraversalDecision::SkipChildrenAndContinue;
-        }
-
-        // 2. If descendant is a slot element whose root is a shadow root, then return the directionality of that shadow root's host.
-        if (is<HTML::HTMLSlotElement>(descendant)) {
-            auto const& root = static_cast<HTML::HTMLSlotElement const&>(descendant).root();
-            if (root.is_shadow_root()) {
-                auto const& host = static_cast<ShadowRoot const&>(root).host();
-                VERIFY(host);
-                result = host->directionality();
-                return TraversalDecision::Break;
-            }
-        }
-
-        // 3. If descendant is not a Text node, then continue.
-        if (!descendant.is_text())
-            return TraversalDecision::Continue;
-
-        // 4. Let result be the text node directionality of descendant.
-        result = static_cast<Text const&>(descendant).directionality();
-
-        // 5. If result is not null, then return result.
-        if (result.has_value())
-            return TraversalDecision::Break;
-
-        return TraversalDecision::Continue;
-    });
-
-    if (result.has_value())
-        return result;
-
-    // 2. Return null.
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#parent-directionality
-Element::Directionality Element::parent_directionality() const
-{
-    // 1. Let parentNode be element's parent node.
-    auto const* parent_node = this->parent_node();
-
-    // 2. If parentNode is a shadow root, then return the directionality of parentNode's host.
-    if (is<ShadowRoot>(parent_node)) {
-        auto const& host = static_cast<ShadowRoot const&>(*parent_node).host();
-        VERIFY(host);
-        return host->directionality();
-    }
-
-    // 3. If parentNode is an element, then return the directionality of parentNode.
-    if (is<Element>(parent_node))
-        return static_cast<Element const&>(*parent_node).directionality();
-
-    // 4. Return 'ltr'.
-    return Directionality::Ltr;
+    return static_cast<Directionality>(directionality);
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext

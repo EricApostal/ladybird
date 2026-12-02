@@ -291,8 +291,6 @@ set(SOURCES
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
-    HTML/AudioTrack.cpp
-    HTML/AudioTrackList.cpp
     HTML/AutocompleteElement.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
@@ -369,7 +367,6 @@ set(SOURCES
     HTML/HTMLOrSVGScriptElement.cpp
     HTML/HTMLScriptElement.cpp
     HTML/HTMLSelectElement.cpp
-    HTML/HTMLSourceElement.cpp
     HTML/HTMLStyleElement.cpp
     HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
@@ -426,7 +423,6 @@ set(SOURCES
     HTML/PotentialCORSRequest.cpp
     HTML/PreloadEntry.cpp
     HTML/PromiseRejectionEvent.cpp
-    HTML/RadioButtonGroupRegistry.cpp
     HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
@@ -461,7 +457,6 @@ set(SOURCES
     HTML/AnimatedDecodedImageData.cpp
     HTML/SharedWorker.cpp
     HTML/SharedWorkerGlobalScope.cpp
-    HTML/SourceSet.cpp
     HTML/SourceSnapshotParams.cpp
     HTML/TargetSnapshotParams.cpp
     HTML/Storage.cpp
@@ -475,10 +470,7 @@ set(SOURCES
     HTML/TextDirective.cpp
     HTML/TextDirectiveGenerator.cpp
     HTML/TextTrack.cpp
-    HTML/TextTrackCue.cpp
-    HTML/TextTrackCueList.cpp
     HTML/TextTrackList.cpp
-    HTML/TextTrackObserver.cpp
     HTML/Timer.cpp
     HTML/TimeRanges.cpp
     HTML/ToggleEvent.cpp
@@ -489,8 +481,6 @@ set(SOURCES
     HTML/UniversalGlobalScope.cpp
     HTML/ValidityState.cpp
     HTML/VideoPlaybackQuality.cpp
-    HTML/VideoTrack.cpp
-    HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/WebViewHints.cpp
     HTML/Window.cpp
@@ -505,7 +495,6 @@ set(SOURCES
     HTML/WorkerNavigator.cpp
     HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
-    HTML/XMLSerializer.cpp
     IndexedDB/IDBFactory.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/Persistence.cpp
@@ -821,7 +810,6 @@ set(SOURCES
     WebRTC/KeyFrameRequestEvent.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
-    WebVTT/Parser.cpp
     WebVTT/VTTCue.cpp
     XHR/FormData.cpp
     XHR/XMLHttpRequest.cpp
@@ -959,6 +947,7 @@ sync_rust_crate_ffi_headers(
         HTML/HTMLQuoteElement.h
         HTML/HTMLSelectedContentElement.h
         HTML/HTMLSlotElement.h
+        HTML/HTMLSourceElement.h
         HTML/HTMLSpanElement.h
         HTML/HTMLSummaryElement.h
         HTML/HTMLTableCaptionElement.h

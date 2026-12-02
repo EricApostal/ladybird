@@ -7,6 +7,8 @@
 #include "AccessibilityInterface.h"
 #include "WebContentView.h"
 
+#include <AK/AllOf.h>
+#include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
 
@@ -251,6 +253,12 @@ QAccessibleInterface* AccessibilityInterface::childAt(int x, int y) const
 void* AccessibilityInterface::interface_cast(QAccessible::InterfaceType type)
 {
     switch (type) {
+    case QAccessible::ValueInterface: {
+        auto const* data = node_data();
+        if (data && data->role == "slider"sv && data->details->value_numeric.has_value())
+            return static_cast<QAccessibleValueInterface*>(this);
+        break;
+    }
     case QAccessible::ActionInterface: {
         // Every node advertises setFocus (see actionNames), so every node must expose the Action interface — not just
         // the press-able roles — or Qt can't reach the advertised action.
@@ -301,6 +309,12 @@ void* AccessibilityInterface::interface_cast(QAccessible::InterfaceType type)
         // marker-only text object it can't expand.
         if (hypertext_has_real_text())
             return static_cast<QAccessibleTextInterface*>(this);
+        break;
+    }
+    case QAccessible::TableInterface: {
+        auto const* data = node_data();
+        if (data && is_table_container_role(data->role.bytes_as_string_view()))
+            return static_cast<QAccessibleTableInterface*>(this);
         break;
     }
     case QAccessible::TableCellInterface: {
@@ -685,6 +699,48 @@ QAccessible::State AccessibilityInterface::state() const
     return accessible_state;
 }
 
+// QAccessibleValueInterface
+
+QVariant AccessibilityInterface::currentValue() const
+{
+    auto const* data = node_data();
+    if (data && data->details->value_numeric.has_value())
+        return *data->details->value_numeric;
+    return {};
+}
+
+QVariant AccessibilityInterface::minimumValue() const
+{
+    auto const* data = node_data();
+    if (data && data->details->value_minimum.has_value())
+        return *data->details->value_minimum;
+    return {};
+}
+
+QVariant AccessibilityInterface::maximumValue() const
+{
+    auto const* data = node_data();
+    if (data && data->details->value_maximum.has_value())
+        return *data->details->value_maximum;
+    return {};
+}
+
+QVariant AccessibilityInterface::minimumStepSize() const
+{
+    auto const* data = node_data();
+    if (data)
+        return data->details->value_step.value_or(0.0);
+    return {};
+}
+
+void AccessibilityInterface::setCurrentValue(QVariant const& value)
+{
+    bool ok = false;
+    auto number = value.toDouble(&ok);
+    if (ok && qIsFinite(number))
+        m_view->perform_accessibility_action(m_node_id, "set_value"_string, number);
+}
+
 // QAccessibleActionInterface
 
 QStringList AccessibilityInterface::actionNames() const
@@ -735,22 +791,10 @@ QString AccessibilityInterface::attributes(int offset, int* startOffset, int* en
     return QStringLiteral("direction:ltr");
 }
 
-int AccessibilityInterface::cursorPosition() const { return 0; }
-
-// Qt indexes text in UTF-16 code units, while character_offsets holds one entry per code point. The two agree across
-// the whole BMP, and diverge at the first surrogate pair. So a caller's offset has to be translated before it indexes
-// that array. Without this, every character after a non-BMP one reports its neighbor's rectangle, or none at all.
-static int code_point_offset_for_utf16_offset(String const& text, int utf16_offset)
+int AccessibilityInterface::cursorPosition() const
 {
-    int code_points = 0;
-    int utf16_units = 0;
-    for (auto code_point : text.code_points()) {
-        if (utf16_units >= utf16_offset)
-            break;
-        utf16_units += code_point > 0xFFFF ? 2 : 1;
-        ++code_points;
-    }
-    return code_points;
+    auto const* data = node_data();
+    return data ? data->caret_offset : -1;
 }
 
 // For a text leaf, return the rect of the character at 'offset' using per-character layout offsets. Per-character data
@@ -766,7 +810,6 @@ static QRect leaf_character_rect_local(WebView::AccessibilityTreeManager const& 
     if (geometry.character_count() == 0 || offset < 0)
         return local_full;
 
-    offset = code_point_offset_for_utf16_offset(leaf_data->name, offset);
     // Return empty rect for out-of-range offsets. Qt's AT-SPI2 bridge implementation of GetRangeExtents iterates
     // characterRect over [startOffset..endOffset] *inclusive* — while callers pass endOffset as *exclusive*; returning
     // an empty rect for the extra past-end offset keeps the union confined to the requested range.
@@ -849,10 +892,7 @@ QRect AccessibilityInterface::characterRect(int offset) const
             continue;
         auto child_role = child_data->role.bytes_as_string_view();
         if (child_role == "text leaf"sv) {
-            auto leaf_string = QString::fromUtf8(
-                reinterpret_cast<char const*>(child_data->name.bytes().data()),
-                child_data->name.bytes().size());
-            int leaf_len = leaf_string.size();
+            int leaf_len = child_data->name.code_points().length();
             if (offset < cumulative + leaf_len)
                 return to_global(leaf_character_rect_local(*m_manager, child_data, offset - cumulative));
             cumulative += leaf_len;
@@ -970,10 +1010,31 @@ QString AccessibilityInterface::flatten_descendant_text(i64 node_id) const
     return result;
 }
 
+static Utf16View utf16_view(QStringView text)
+{
+    if (text.isEmpty())
+        return {};
+    return { text.utf16(), static_cast<size_t>(text.size()) };
+}
+
+static QString text_in_character_range(QString const& text, int start, int end)
+{
+    auto view = utf16_view(text);
+    auto length = static_cast<int>(view.length_in_code_points());
+    if (end == -1)
+        end = length;
+    end = min(end, length);
+    if (start < 0 || start >= end)
+        return {};
+    if (start == 0 && end == length)
+        return text;
+    auto substring = view.unicode_substring_view(start, end - start);
+    return QString::fromUtf16(substring.utf16_span().data(), substring.length_in_code_units());
+}
+
 QString AccessibilityInterface::text(int startOffset, int endOffset) const
 {
-    auto full_text = build_hypertext();
-    return full_text.mid(startOffset, endOffset - startOffset);
+    return text_in_character_range(build_hypertext(), startOffset, endOffset);
 }
 
 void AccessibilityInterface::removeSelection(int) { }
@@ -982,7 +1043,7 @@ void AccessibilityInterface::setSelection(int, int, int) { }
 
 int AccessibilityInterface::characterCount() const
 {
-    return build_hypertext().size();
+    return utf16_view(build_hypertext()).length_in_code_points();
 }
 
 void AccessibilityInterface::scrollToSubstring(int, int)
@@ -995,8 +1056,7 @@ void AccessibilityInterface::scrollToSubstring(int, int)
         m_view->perform_accessibility_action(m_node_id, "scroll_into_view"_string);
 }
 
-// The vertical extent of one UTF-16 code unit of build_hypertext()'s text: the line it renders on, in the same space
-// (CSS px) as every bounds here.
+// Visual-line bounds in CSS pixels.
 struct OffsetLineExtent {
     i32 y { 0 };
     i32 height { 0 };
@@ -1028,12 +1088,7 @@ static Optional<OffsetLineExtent> first_text_leaf_extent(WebView::AccessibilityT
     return {};
 }
 
-// Gathers the extent of every code unit of a node's hypertext, in one pass over the same flattened child sequence
-// build_hypertext() walks: a text-leaf child contributes an entry per code unit (two for a surrogate pair, both at the
-// code point's line — character_offsets has one entry per code point), every other child one entry for the U+FFFC it
-// occupies. Resolving offsets one at a time would walk the children, decode every earlier leaf and rescan the leaf's
-// code points for each offset — O(n²) in the container's text, enough to stall the UI thread on a long <pre> while Orca
-// asks for line after line during Say All or flat review.
+// Each text leaf contributes one extent per code point, and each embedded object contributes one for its U+FFFC.
 static void gather_offset_line_extents(WebView::AccessibilityTreeManager const* manager, i64 node_id, Vector<OffsetLineExtent>& out)
 {
     auto const* data = manager->node(node_id);
@@ -1043,9 +1098,9 @@ static void gather_offset_line_extents(WebView::AccessibilityTreeManager const* 
     if (data->role.bytes_as_string_view() == "text leaf"sv) {
         auto const& geometry = *data->text_geometry;
         auto top = manager->bounds_in_viewport(*data).y();
-        size_t code_point_index = 0;
         size_t line_index = 0;
-        for (auto code_point : data->name.code_points()) {
+        auto length = data->name.code_points().length();
+        for (size_t code_point_index = 0; code_point_index < length; ++code_point_index) {
             // line_break_character_offsets is ascending, so the line a code point is on only ever advances.
             while (line_index + 1 < geometry.line_break_character_offsets().size()
                 && static_cast<size_t>(geometry.line_break_character_offsets()[line_index + 1]) <= code_point_index)
@@ -1057,9 +1112,6 @@ static void gather_offset_line_extents(WebView::AccessibilityTreeManager const* 
                 ? geometry.line_heights()[line_index]
                 : data->bounds.height();
             out.append({ y, height, false });
-            if (code_point > 0xFFFF)
-                out.append({ y, height, false });
-            ++code_point_index;
         }
         return;
     }
@@ -1116,7 +1168,6 @@ static void settle_textless_objects(Vector<OffsetLineExtent>& extents)
     }
 }
 
-// The y (in the same space as every bounds here) of the line each UTF-16 code unit of build_hypertext()'s text sits on.
 static void append_offset_ys(WebView::AccessibilityTreeManager const* manager, i64 node_id, Vector<i32>& out)
 {
     Vector<OffsetLineExtent> extents;
@@ -1176,34 +1227,6 @@ static QList<int> compute_visual_line_starts(AccessibilityInterface const& iface
     return starts;
 }
 
-static QString text_at_visual_line_containing(QList<int> const& line_starts, QString const& full_text, int offset,
-    int* start_offset, int* end_offset)
-{
-    int count = full_text.size();
-    if (offset < 0 || offset > count) {
-        *start_offset = *end_offset = -1;
-        return {};
-    }
-    int clamped = qBound(0, offset, count);
-    int line_index = -1;
-    for (int i = 0; i + 1 < line_starts.size(); ++i) {
-        if (line_starts[i] <= clamped && clamped < line_starts[i + 1]) {
-            line_index = i;
-            break;
-        }
-    }
-    if (line_index < 0) {
-        line_index = line_starts.size() - 2;
-        if (line_index < 0) {
-            *start_offset = *end_offset = 0;
-            return {};
-        }
-    }
-    *start_offset = line_starts[line_index];
-    *end_offset = line_starts[line_index + 1];
-    return full_text.mid(*start_offset, *end_offset - *start_offset);
-}
-
 // We want visual-line boundary iteration for *text-block* containers (paragraphs, sections), whose inline content can
 // wrap across multiple visual lines — so Orca's flat review clusters zones by line, and line-by-line navigation walks
 // the wrapped lines. But we do *not* want it for *leaf-like* containers (listitem, link, heading, button, image,
@@ -1217,49 +1240,85 @@ static bool should_use_visual_line_boundary(AccessibilityInterface const& iface)
     auto const* data = iface.node_data();
     if (!data)
         return false;
-    return !is_leaf_like_container_role(data->role.bytes_as_string_view());
+    return !is_text_control(*data) && !is_leaf_like_container_role(data->role.bytes_as_string_view());
 }
 
-QString AccessibilityInterface::textAtOffset(int offset, QAccessible::TextBoundaryType boundaryType,
-    int* startOffset, int* endOffset) const
+QString AccessibilityInterface::text_relative_to_offset(int offset, QAccessible::TextBoundaryType boundary, int* start, int* end, TextPosition position) const
 {
-    if (boundaryType != QAccessible::LineBoundary || !should_use_visual_line_boundary(*this))
-        return QAccessibleTextInterface::textAtOffset(offset, boundaryType, startOffset, endOffset);
-    auto full_text = build_hypertext();
-    auto line_starts = compute_visual_line_starts(*this, full_text.size());
-    return text_at_visual_line_containing(line_starts, full_text, offset, startOffset, endOffset);
-}
-
-QString AccessibilityInterface::textBeforeOffset(int offset, QAccessible::TextBoundaryType boundaryType,
-    int* startOffset, int* endOffset) const
-{
-    if (boundaryType != QAccessible::LineBoundary || !should_use_visual_line_boundary(*this))
-        return QAccessibleTextInterface::textBeforeOffset(offset, boundaryType, startOffset, endOffset);
-    auto full_text = build_hypertext();
-    auto line_starts = compute_visual_line_starts(*this, full_text.size());
-    int this_start = -1, this_end = -1;
-    text_at_visual_line_containing(line_starts, full_text, offset, &this_start, &this_end);
-    if (this_start <= 0) {
-        *startOffset = *endOffset = -1;
+    auto text = build_hypertext();
+    auto view = utf16_view(text);
+    auto length = static_cast<int>(view.length_in_code_points());
+    if (offset == -1)
+        offset = length;
+    *start = *end = -1;
+    if (offset < 0 || offset > length)
         return {};
+
+    if (boundary == QAccessible::CharBoundary) {
+        if (position == TextPosition::Before)
+            --offset;
+        else if (position == TextPosition::After) {
+            if (offset >= length)
+                return {};
+            ++offset;
+        }
+        if (offset < 0 || offset >= length)
+            return {};
+        *start = offset;
+        *end = offset + 1;
+        return text_in_character_range(text, *start, *end);
     }
-    return text_at_visual_line_containing(line_starts, full_text, this_start - 1, startOffset, endOffset);
+
+    if (boundary == QAccessible::LineBoundary && should_use_visual_line_boundary(*this)) {
+        auto lines = compute_visual_line_starts(*this, length);
+        int line = 0;
+        while (line + 2 < lines.size() && lines[line + 1] <= offset)
+            ++line;
+        if (position == TextPosition::Before)
+            --line;
+        else if (position == TextPosition::After)
+            ++line;
+        if (line < 0 || line + 1 >= lines.size())
+            return {};
+        *start = lines[line];
+        *end = lines[line + 1];
+        return text_in_character_range(text, *start, *end);
+    }
+
+    // Qt finds boundaries in a QString, while AT-SPI addresses the same text in Unicode code points.
+    int unit_offset = view.code_unit_offset_of(offset);
+    QString result;
+    switch (position) {
+    case TextPosition::Before:
+        result = QAccessibleTextInterface::textBeforeOffset(unit_offset, boundary, start, end);
+        break;
+    case TextPosition::At:
+        result = QAccessibleTextInterface::textAtOffset(unit_offset, boundary, start, end);
+        break;
+    case TextPosition::After:
+        result = QAccessibleTextInterface::textAfterOffset(unit_offset, boundary, start, end);
+        break;
+    }
+    if (*start >= 0)
+        *start = view.code_point_offset_of(*start);
+    if (*end >= 0)
+        *end = view.code_point_offset_of(*end);
+    return result;
 }
 
-QString AccessibilityInterface::textAfterOffset(int offset, QAccessible::TextBoundaryType boundaryType,
-    int* startOffset, int* endOffset) const
+QString AccessibilityInterface::textAtOffset(int offset, QAccessible::TextBoundaryType boundaryType, int* startOffset, int* endOffset) const
 {
-    if (boundaryType != QAccessible::LineBoundary || !should_use_visual_line_boundary(*this))
-        return QAccessibleTextInterface::textAfterOffset(offset, boundaryType, startOffset, endOffset);
-    auto full_text = build_hypertext();
-    auto line_starts = compute_visual_line_starts(*this, full_text.size());
-    int this_start = -1, this_end = -1;
-    text_at_visual_line_containing(line_starts, full_text, offset, &this_start, &this_end);
-    if (this_end >= full_text.size()) {
-        *startOffset = *endOffset = -1;
-        return {};
-    }
-    return text_at_visual_line_containing(line_starts, full_text, this_end, startOffset, endOffset);
+    return text_relative_to_offset(offset, boundaryType, startOffset, endOffset, TextPosition::At);
+}
+
+QString AccessibilityInterface::textBeforeOffset(int offset, QAccessible::TextBoundaryType boundaryType, int* startOffset, int* endOffset) const
+{
+    return text_relative_to_offset(offset, boundaryType, startOffset, endOffset, TextPosition::Before);
+}
+
+QString AccessibilityInterface::textAfterOffset(int offset, QAccessible::TextBoundaryType boundaryType, int* startOffset, int* endOffset) const
+{
+    return text_relative_to_offset(offset, boundaryType, startOffset, endOffset, TextPosition::After);
 }
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
@@ -1388,6 +1447,42 @@ struct TableCellPlacement {
     int column_span { 1 };
 };
 
+static QList<i64> unignored_children(WebView::AccessibilityTreeManager const& manager, i64 node_id)
+{
+    QList<i64> children;
+    gather_unignored_children(&manager, node_id, children);
+    return children;
+}
+
+static Vector<Vector<WebView::AccessibilityNodeData const*>> table_row_groups(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const& table)
+{
+    // NB: Consecutive rows that are children of the table form a row group of their own.
+    Vector<Vector<WebView::AccessibilityNodeData const*>> row_groups;
+    bool previous_child_was_row = false;
+    for (auto child_id : unignored_children(manager, table.id)) {
+        auto const* child = manager.node(child_id);
+        if (!child)
+            continue;
+        auto role = child->role.bytes_as_string_view();
+        if (role == "row"sv) {
+            if (!previous_child_was_row)
+                row_groups.append({});
+            row_groups.last().append(child);
+            previous_child_was_row = true;
+        } else if (role == "rowgroup"sv) {
+            Vector<WebView::AccessibilityNodeData const*> rows;
+            for (auto row_id : unignored_children(manager, child->id)) {
+                if (auto const* row = manager.node(row_id); row && row->role.bytes_as_string_view() == "row"sv)
+                    rows.append(row);
+            }
+            row_groups.append(move(rows));
+            previous_child_was_row = false;
+        }
+    }
+
+    return row_groups;
+}
+
 // The cells of a table and the slots they cover, with the rows counted in tree order: the table's rows and the rows of
 // its row groups, looking through ignored generic containers as the rest of the bridge does.
 //
@@ -1407,40 +1502,12 @@ static Vector<TableCellPlacement> table_cell_placements(WebView::AccessibilityTr
     // NB: Row indices come from there too, and a row span is added to them.
     static constexpr int max_row_index = 1'000'000;
 
-    auto unignored_children = [&](i64 node_id) {
-        QList<i64> children;
-        gather_unignored_children(&manager, node_id, children);
-        return children;
-    };
-
-    // NB: Consecutive rows that are children of the table form a row group of their own.
-    Vector<Vector<WebView::AccessibilityNodeData const*>> row_groups;
-    bool previous_child_was_row = false;
-    bool every_row_has_table_index = true;
-    for (auto child_id : unignored_children(table.id)) {
-        auto const* child = manager.node(child_id);
-        if (!child)
-            continue;
-        auto role = child->role.bytes_as_string_view();
-        if (role == "row"sv) {
-            if (!previous_child_was_row)
-                row_groups.append({});
-            row_groups.last().append(child);
-            every_row_has_table_index &= child->details->table_row_index >= 0 && child->details->table_row_index <= max_row_index;
-            previous_child_was_row = true;
-        } else if (role == "rowgroup"sv) {
-            Vector<WebView::AccessibilityNodeData const*> rows;
-            for (auto row_id : unignored_children(child->id)) {
-                if (auto const* row = manager.node(row_id); row && row->role.bytes_as_string_view() == "row"sv) {
-                    rows.append(row);
-                    every_row_has_table_index &= row->details->table_row_index >= 0 && row->details->table_row_index <= max_row_index;
-                }
-            }
-            row_groups.append(move(rows));
-            previous_child_was_row = false;
-        }
-    }
-
+    auto row_groups = table_row_groups(manager, table);
+    auto every_row_has_table_index = all_of(row_groups, [](auto const& rows) {
+        return all_of(rows, [](auto* row) {
+            return row->details->table_row_index >= 0 && row->details->table_row_index <= max_row_index;
+        });
+    });
     Vector<TableCellPlacement> placements;
     int first_row_of_group = 0;
     for (auto const& rows : row_groups) {
@@ -1457,7 +1524,7 @@ static Vector<TableCellPlacement> table_cell_placements(WebView::AccessibilityTr
         for (int row_in_group = 0; row_in_group < row_count; ++row_in_group) {
             auto row_position = row_positions[row_in_group];
             int column = 0;
-            for (auto cell_id : unignored_children(rows[row_in_group]->id)) {
+            for (auto cell_id : unignored_children(manager, rows[row_in_group]->id)) {
                 auto const* cell = manager.node(cell_id);
                 if (!cell)
                     continue;
@@ -1492,6 +1559,79 @@ static Vector<TableCellPlacement> table_cell_placements(WebView::AccessibilityTr
         first_row_of_group += row_count;
     }
     return placements;
+}
+
+QAccessibleInterface* AccessibilityInterface::caption() const
+{
+    auto const* data = node_data();
+    if (!data || data->details->table_caption_id < 0)
+        return nullptr;
+    return m_view->accessibility_interface_for_node(data->details->table_caption_id);
+}
+
+int AccessibilityInterface::rowCount() const
+{
+    auto const* data = node_data();
+    if (!data)
+        return 0;
+    int count = 0;
+    for (auto const& rows : table_row_groups(*m_manager, *data))
+        count += rows.size();
+    return count;
+}
+
+int AccessibilityInterface::columnCount() const
+{
+    auto const* data = node_data();
+    if (!data)
+        return 0;
+    if (data->details->table_column_count >= 0)
+        return data->details->table_column_count;
+    int columns = 0;
+    for (auto const& cell : table_cell_placements(*m_manager, *data))
+        columns = max(columns, cell.column + cell.column_span);
+    return columns;
+}
+
+QAccessibleInterface* AccessibilityInterface::cellAt(int row, int column) const
+{
+    auto const* data = node_data();
+    if (!data || row < 0 || column < 0)
+        return nullptr;
+    for (auto const& cell : table_cell_placements(*m_manager, *data)) {
+        if (row >= cell.row && row - cell.row < cell.row_span && column >= cell.column && column - cell.column < cell.column_span)
+            return m_view->accessibility_interface_for_node(cell.id);
+    }
+    return nullptr;
+}
+
+static QString table_header_description(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const* table, StringView role, int index)
+{
+    if (!table || index < 0)
+        return {};
+    QStringList names;
+    for (auto const& cell : table_cell_placements(manager, *table)) {
+        if (cell.role != role)
+            continue;
+        auto start = role == "rowheader"sv ? cell.row : cell.column;
+        auto span = role == "rowheader"sv ? cell.row_span : cell.column_span;
+        if (index >= start && index - start < span) {
+            auto const& name = manager.node(cell.id)->name;
+            if (!name.is_empty())
+                names.append(QString::fromUtf8(reinterpret_cast<char const*>(name.bytes().data()), name.bytes().size()));
+        }
+    }
+    return names.join(' ');
+}
+
+QString AccessibilityInterface::rowDescription(int row) const
+{
+    return table_header_description(*m_manager, node_data(), "rowheader"sv, row);
+}
+
+QString AccessibilityInterface::columnDescription(int column) const
+{
+    return table_header_description(*m_manager, node_data(), "columnheader"sv, column);
 }
 
 static Optional<TableCellPlacement> table_cell_placement(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const& cell_data)

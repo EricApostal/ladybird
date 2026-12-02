@@ -21,7 +21,7 @@ interface HTMLInputElement : HTMLElement {
     [CEReactions, Reflect] attribute boolean disabled;
     [ImplementedIn=Rust] readonly attribute HTMLFormElement? form;
     attribute FileList? files;
-    [CEReactions] attribute USVString formAction;
+    [CEReactions, ImplementedIn=Rust] attribute USVString formAction;
     [CEReactions, Reflect=formenctype, Enumerated=FormEnctypeAttribute] attribute DOMString formEnctype;
     [CEReactions, Reflect=formmethod, Enumerated=FormMethodAttribute] attribute DOMString formMethod;
     [CEReactions, Reflect=formnovalidate] attribute boolean formNoValidate;
@@ -46,7 +46,7 @@ interface HTMLInputElement : HTMLElement {
     [CEReactions, Reflect] attribute boolean switch;
     [CEReactions] attribute DOMString type;
     [CEReactions, Reflect=value] attribute DOMString defaultValue;
-    [CEReactions, LegacyNullToEmptyString, ImplementedAs=value_binding] attribute DOMString value;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString value;
     [ImplementedIn=Rust] attribute object? valueAsDate;
     [ImplementedIn=Rust] attribute unrestricted double valueAsNumber;
     [CEReactions] attribute unsigned long width;
@@ -63,13 +63,13 @@ interface HTMLInputElement : HTMLElement {
 
     readonly attribute NodeList? labels;
 
-    undefined select();
-    [ImplementedAs=selection_start_binding] attribute unsigned long? selectionStart;
-    [ImplementedAs=selection_end_binding] attribute unsigned long? selectionEnd;
-    [ImplementedAs=selection_direction_binding] attribute DOMString? selectionDirection;
-    [ImplementedAs=set_range_text] undefined setRangeText(DOMString replacement);
-    [ImplementedAs=set_range_text] undefined setRangeText(DOMString replacement, unsigned long start, unsigned long end, optional SelectionMode selectionMode = "preserve");
-    undefined setSelectionRange(unsigned long start, unsigned long end, optional DOMString direction);
+    [ImplementedIn=Rust] undefined select();
+    [ImplementedIn=Rust] attribute unsigned long? selectionStart;
+    [ImplementedIn=Rust] attribute unsigned long? selectionEnd;
+    [ImplementedIn=Rust] attribute DOMString? selectionDirection;
+    [ImplementedIn=Rust, ImplementedAs=set_range_text] undefined setRangeText(DOMString replacement);
+    [ImplementedIn=Rust, ImplementedAs=set_range_text_in_range] undefined setRangeText(DOMString replacement, unsigned long start, unsigned long end, optional SelectionMode selectionMode = "preserve");
+    [ImplementedIn=Rust] undefined setSelectionRange(unsigned long start, unsigned long end, optional DOMString direction);
 
     undefined showPicker();
 

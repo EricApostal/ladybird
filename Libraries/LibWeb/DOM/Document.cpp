@@ -13,7 +13,6 @@
 #include <AK/AnyOf.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
-#include <AK/GenericLexer.h>
 #include <AK/InsertionSort.h>
 #include <AK/JsonObjectSerializer.h>
 #include <AK/NeverDestroyed.h>
@@ -201,7 +200,6 @@
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/PopStateEvent.h>
-#include <LibWeb/HTML/RadioButtonGroupRegistry.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/SanitizerConfiguration.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -480,13 +478,17 @@ static CSS::ComputedValuesFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
 WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params)
 {
-    // 1. Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams.
+    // 1. Let unsafeNavigationStartTime be the unsafe shared current time.
+    // AD-HOC: Taken before navigable's active document unloads, as the document is created after that.
+    auto unsafe_navigation_start_time = navigation_params.unsafe_navigation_start_time.value_or(HighResolutionTime::unsafe_shared_current_time());
+
+    // 3. Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams.
     // AD-HOC: The navigation obtained it when its response arrived. The document is created once navigable's active
     //         document is unloaded, which destroys that document, and the document's link to its browsing context
     //         with it.
     GC::Ref browsing_context = *navigation_params.browsing_context;
 
-    // 2. Let permissionsPolicy be the result of creating a permissions policy from a response given navigationParams's
+    // 4. Let permissionsPolicy be the result of creating a permissions policy from a response given navigationParams's
     //    navigable's container, navigationParams's origin, and navigationParams's response.
     // NB: The UI process creates it for navigation params it handled, from the documents and headers it holds. Only a
     //     document that this process creates alone, such as from a javascript: URL or for inline content, creates it
@@ -495,26 +497,33 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     if (!permissions_policy.has_value())
         permissions_policy = navigation_params.navigable->create_a_permissions_policy_from_a_response(navigation_params.origin, navigation_params.response->header_list());
 
-    // 3. Let creationURL be navigationParams's response's URL.
+    // 5. Let creationURL be navigationParams's response's URL.
     auto creation_url = navigation_params.response->url();
 
-    // 4. If navigationParams's request is non-null, then set creationURL to navigationParams's request's current URL.
+    // 6. If navigationParams's request is non-null, then set creationURL to navigationParams's request's current URL.
     if (navigation_params.request) {
         creation_url = navigation_params.request->current_url();
     }
 
-    // 5. Let window be null.
+    // 7. Let fetchTimingInfo be null.
+    RefPtr<Fetch::Infrastructure::FetchTimingInfo> fetch_timing_info;
+
+    // 8. If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the
+    //    full timing info from navigationParams's fetch controller.
+    fetch_timing_info = navigation_params.fetch_timing_info;
+
+    // 9. Let window be null.
     GC::Ptr<HTML::Window> window;
 
-    // 6. If browsingContext's active document's is initial about:blank is true,
-    //    and browsingContext's active document's origin is same origin-domain with navigationParams's origin,
-    //    then set window to browsingContext's active window.
+    // 10. If browsingContext's active document's is initial about:blank is true,
+    //     and browsingContext's active document's origin is same origin-domain with navigationParams's origin,
+    //     then set window to browsingContext's active window.
     VERIFY(browsing_context->active_document());
     if (browsing_context->active_document()->is_initial_about_blank()
         && browsing_context->active_document()->origin().is_same_origin_domain(navigation_params.origin)) {
         window = browsing_context->active_window();
     }
-    // 7. Otherwise:
+    // 11. Otherwise:
     else {
         // NB: The UI process performs steps 1 through 4 and passes the selected agent cluster's properties.
 
@@ -568,47 +577,39 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // NB: The UI process selects the window's agent even when an initial about:blank Window is reused.
     as<HTML::WindowEnvironmentSettingsObject>(HTML::relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(navigation_params.agent_cluster_is_origin_keyed || navigation_params.origin.is_opaque() || navigation_params.agent_cluster_cross_origin_isolation_mode != HTML::CrossOriginIsolationMode::None);
 
-    // AD-HOC: The fetch controller is only available in the process that ran the navigation fetch. Navigation params
-    //         rebuilt from a descriptor carry the fetch's timing info directly.
-    RefPtr<Fetch::Infrastructure::FetchTimingInfo> navigation_fetch_timing_info = navigation_params.fetch_timing_info;
-    if (navigation_params.fetch_controller)
-        navigation_fetch_timing_info = navigation_params.fetch_controller->full_timing_info();
-
-    // 8. Let loadTimingInfo be a new document load timing info with its navigation start time set to navigationParams's response's timing info's start time.
+    // 12. Let loadTimingInfo be a new document load timing info.
     DOM::DocumentLoadTimingInfo load_timing_info;
-    auto timing_info = Fetch::Infrastructure::FetchTimingInfo::create();
-    if (navigation_fetch_timing_info) {
-        timing_info = *navigation_fetch_timing_info;
-        load_timing_info.navigation_start_time = timing_info->start_time();
-    } else {
-        // AD-HOC: Non-fetch navigations do not have timing info, so use the time at which the response was created.
-        auto response_creation_time = navigation_params.response->monotonic_response_time().nanoseconds() / 1e6;
-        load_timing_info.navigation_start_time = HighResolutionTime::coarsen_time(response_creation_time, HTML::relevant_settings_object(*window).cross_origin_isolated_capability());
-        timing_info->set_start_time(load_timing_info.navigation_start_time);
-        timing_info->set_post_redirect_start_time(load_timing_info.navigation_start_time);
-        timing_info->set_final_network_request_start_time(load_timing_info.navigation_start_time);
-        timing_info->set_final_network_response_start_time(load_timing_info.navigation_start_time);
-        timing_info->set_end_time(load_timing_info.navigation_start_time);
+
+    // NB: Steps 15 and 16 run before document is created, as document copies loadTimingInfo.
+    // 15. If fetchTimingInfo is not null, then set loadTimingInfo's navigation start time to fetchTimingInfo's start
+    //     time.
+    if (fetch_timing_info) {
+        load_timing_info.navigation_start_time = fetch_timing_info->start_time();
+    }
+    // 16. Otherwise, set loadTimingInfo's navigation start time to the result of coarsening unsafeNavigationStartTime
+    //     given window's relevant settings object's cross-origin isolated capability.
+    else {
+        load_timing_info.navigation_start_time = HighResolutionTime::coarsen_time(unsafe_navigation_start_time, HTML::relevant_settings_object(*window).cross_origin_isolated_capability());
     }
 
-    // 9. Let document be a new Document, with
-    //    type: type
-    //    content type: contentType
-    //    origin: navigationParams's origin
-    //    browsing context: browsingContext
-    //    policy container: navigationParams's policy container
-    //    permissions policy: permissionsPolicy
-    //    active sandboxing flag set: navigationParams's final sandboxing flag set
-    //    FIXME: opener policy: navigationParams's opener policy
-    //    load timing info: loadTimingInfo
-    //    was created via cross-origin redirects: true if navigationParams's response's redirect taint is not
-    //    "same-origin"; otherwise false
-    //    during-loading navigation ID for WebDriver BiDi: navigationParams's id
-    //    URL: creationURL
-    //    current document readiness: "loading"
-    //    about base URL: navigationParams's about base URL
-    //    allow declarative shadow roots: true
-    //    custom element registry: A new CustomElementRegistry object.
+    // 13. Let document be a new Document, with
+    //     type: type
+    //     content type: contentType
+    //     origin: navigationParams's origin
+    //     browsing context: browsingContext
+    //     policy container: navigationParams's policy container
+    //     permissions policy: permissionsPolicy
+    //     active sandboxing flag set: navigationParams's final sandboxing flag set
+    //     FIXME: opener policy: navigationParams's opener policy
+    //     load timing info: loadTimingInfo
+    //     was created via cross-origin redirects: true if navigationParams's response's redirect taint is not
+    //     "same-origin"; otherwise false
+    //     during-loading navigation ID for WebDriver BiDi: navigationParams's id
+    //     URL: creationURL
+    //     current document readiness: "loading"
+    //     about base URL: navigationParams's about base URL
+    //     allow declarative shadow roots: true
+    //     custom element registry: A new CustomElementRegistry object.
     auto document = HTML::HTMLDocument::create(browsing_context->page(), *window);
     document->set_window(*window);
     document->set_document_type(type);
@@ -652,7 +653,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
             document->m_http_content_language = maybe_content_language.release_value();
     }
 
-    // 10. Set window's associated Document to document.
+    // 14. Set window's associated Document to document.
     window->set_associated_document(*document);
 
     // https://w3c.github.io/webappsec-upgrade-insecure-requests/#nesting
@@ -663,18 +664,18 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
         document->policy_container()->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
     }
 
-    // 11. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
+    // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
     document->set_internal_ancestor_origin_objects_list(document->internal_ancestor_origin_objects_list_creation_steps(navigation_params.iframe_element_referrer_policy));
 
-    // 12. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given
+    // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given
     //     document.
     document->set_ancestor_origins_list(document->ancestor_origins_list_creation_steps());
 
-    // 13. Run CSP initialization for a Document given document.
+    // 19. Run CSP initialization for a Document given document.
     document->run_csp_initialization();
 
-    // 14. If navigationParams's request is non-null, then:
+    // 20. If navigationParams's request is non-null, then:
     if (navigation_params.request) {
         // 1. Set document's referrer to the empty string.
         document->m_referrer = {};
@@ -701,67 +702,68 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
         document->m_navigation_cache_mode = navigation_params.navigable->container_state().document_cache_mode_while_loading;
     }
 
-    // NOTE: Step 16 is treated as the else branch of step 15. Otherwise, redirectCount is undefined when the fetch
-    //       controller is null, and two navigation timing entries are created when it is non-null. Since both branches
-    //       consume redirectCount, perform steps 15.2 and 15.3 before selecting the branch.
+    // 21. If fetchTimingInfo is not null:
+    if (fetch_timing_info) {
+        // 1. Let redirectCount be 0.
+        u16 redirect_count = 0;
 
-    // 15.2. Let redirectCount be 0.
-    u16 redirect_count = 0;
-    if (navigation_params.request) {
-        auto const& request = *navigation_params.request;
+        if (navigation_params.request) {
+            auto const& request = *navigation_params.request;
 
-        // 15.3. If navigationParams's response's redirect taint is "same-origin", or all of the following are true:
-        auto may_expose_redirect_count = navigation_params.response->redirect_taint() == Fetch::Infrastructure::RedirectTaint::SameOrigin;
-        if (!may_expose_redirect_count) {
-            // - navigationParams's request's client is null, or navigationParams's request's referrer is not "no-referrer", and
-            auto request_has_eligible_referrer = !request.referrer().has<Fetch::Infrastructure::Request::Referrer>()
-                || request.referrer().get<Fetch::Infrastructure::Request::Referrer>() != Fetch::Infrastructure::Request::Referrer::NoReferrer;
+            // 2. If navigationParams's response's redirect taint is "same-origin", or all of the following are true:
+            auto may_expose_redirect_count = navigation_params.response->redirect_taint() == Fetch::Infrastructure::RedirectTaint::SameOrigin;
+            if (!may_expose_redirect_count) {
+                // - navigationParams's request's client is null, or navigationParams's request's referrer is not "no-referrer", and
+                auto request_has_eligible_referrer = !request.referrer().has<Fetch::Infrastructure::Request::Referrer>()
+                    || request.referrer().get<Fetch::Infrastructure::Request::Referrer>() != Fetch::Infrastructure::Request::Referrer::NoReferrer;
 
-            // - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
-            may_expose_redirect_count = (!request.client().has_value() || request_has_eligible_referrer)
-                && Fetch::Fetching::navigation_tao_check(navigation_params.response->record(), navigation_params.origin);
+                // - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
+                may_expose_redirect_count = (!request.client().has_value() || request_has_eligible_referrer)
+                    && Fetch::Fetching::navigation_tao_check(navigation_params.response->record(), navigation_params.origin);
+            }
+
+            // then set redirectCount to navigationParams's request's redirect count.
+            if (may_expose_redirect_count)
+                redirect_count = request.redirect_count();
         }
 
-        // then set redirectCount to navigationParams's request's redirect count.
-        if (may_expose_redirect_count)
-            redirect_count = request.redirect_count();
-    }
-
-    // 15. If navigationParams's fetch controller is not null:
-    if (navigation_params.fetch_controller) {
-        // 1. Let fullTimingInfo be the result of extracting the full timing info from navigationParams's fetch controller.
-        auto full_timing_info = navigation_params.fetch_controller->extract_full_timing_info();
-
-        // 4. Create the navigation timing entry for document, given fullTimingInfo, redirectCount, navigationTimingType,
-        //    navigationParams's response's service worker timing info, and navigationParams's response's body info.
+        // 3. Create the navigation timing entry for document, given fetchTimingInfo, redirectCount, navigationParams's
+        //    navigation timing type, navigationParams's response's service worker timing info, navigationParams's
+        //    response's cache state, 0, and navigationParams's response's body info.
         NavigationTiming::create_the_navigation_timing_entry(
             *document,
-            full_timing_info,
+            fetch_timing_info.release_nonnull(),
             redirect_count,
             navigation_params.navigation_timing_type,
             navigation_params.response->cache_state(),
             navigation_params.response->body_info(),
             navigation_params.response->status());
     }
-
-    // 16. Create the navigation timing entry for document, with navigationParams's response's timing info,
-    //     redirectCount, navigationParams's navigation timing type, and navigationParams's response's service worker timing info.
+    // 22. Otherwise:
     else {
+        // 1. Let fallbackTimingInfo be a new fetch timing info whose start time is loadTimingInfo's navigation start
+        //    time.
+        auto fallback_timing_info = Fetch::Infrastructure::FetchTimingInfo::create();
+        fallback_timing_info->set_start_time(load_timing_info.navigation_start_time);
+
+        // 2. Create the navigation timing entry for document, given fallbackTimingInfo, 0, navigationParams's navigation
+        //    timing type, navigationParams's response's service worker timing info, navigationParams's response's cache
+        //    state, 0, and navigationParams's response's body info.
         NavigationTiming::create_the_navigation_timing_entry(
             *document,
-            timing_info,
-            redirect_count,
+            fallback_timing_info,
+            0,
             navigation_params.navigation_timing_type,
             navigation_params.response->cache_state(),
             navigation_params.response->body_info(),
             navigation_params.response->status());
     }
 
-    // AD-HOC: Retain the navigation's fetch controller, or an adopted body's transport, so aborting the document
-    //         cancels its main resource, which is not in its fetch group.
+    // AD-HOC: Retain the transport of the adopted response body, so aborting the document cancels its main resource,
+    //         which is not in its fetch group.
     document->m_ongoing_navigation_fetch = navigation_params.body_delivery();
 
-    // 17. If navigationParams's response has a `Refresh` header, then:
+    // 23. If navigationParams's response has a `Refresh` header, then:
     if (auto maybe_refresh = navigation_params.response->header_list()->get("Refresh"sv); maybe_refresh.has_value()) {
         // 1. Let value be the isomorphic decoding of the value of the header.
         auto value = TextCodec::isomorphic_decode_to_utf16(maybe_refresh.value());
@@ -770,18 +772,18 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
         document->shared_declarative_refresh_steps(value, nullptr);
     }
 
-    // FIXME: 18. If navigationParams's commit early hints is not null, then call navigationParams's commit early hints
+    // FIXME: 24. If navigationParams's commit early hints is not null, then call navigationParams's commit early hints
     //        with document.
 
-    // 19. Process link headers given document, navigationParams's response, and "pre-media".
+    // 25. Process link headers given document, navigationParams's response, and "pre-media".
     HTML::HTMLLinkElement::process_link_headers(*document, navigation_params.response->header_list(), *creation_url, HTML::HTMLLinkElement::LinkHeaderPhase::PreMedia);
 
-    // FIXME: 20. If navigationParams's navigable is a top-level traversable, then process the `Speculation-Rules`
+    // FIXME: 26. If navigationParams's navigable is a top-level traversable, then process the `Speculation-Rules`
     //        header given document and navigationParams's response .
 
-    // FIXME: 21. Potentially free deferred fetch quota for document.
+    // FIXME: 27. Potentially free deferred fetch quota for document.
 
-    // 22. Return document.
+    // 28. Return document.
     return document;
 }
 
@@ -1137,7 +1139,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_pending_parsing_blocking_script);
     visitor.visit(m_history);
     visitor.visit(m_html_parser_end_state);
-    visitor.visit(m_ongoing_navigation_fetch);
     visitor.visit(m_navigation_timing_entry);
     visitor.visit(m_style_computer);
     visitor.visit(m_font_computer);
@@ -1190,8 +1191,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_list_of_available_images);
     for (auto& it : m_map_of_preloaded_resources)
         visitor.visit(it.value);
-
-    visitor.visit(m_radio_button_group_registry);
 
     visitor.visit(m_potentially_named_elements);
     m_anchor_name_map.visit_edges(visitor);
@@ -1865,6 +1864,10 @@ URL::Origin const& Document::origin() const
 void Document::set_origin(URL::Origin const& origin)
 {
     m_origin = origin;
+    if (m_style_computer) {
+        m_style_scope.invalidate_user_style_sheet();
+        CSS::record_non_author_stylesheets(*this);
+    }
 }
 
 bool Document::is_child_allowed(Node const& node) const
@@ -5198,7 +5201,7 @@ void Document::schedule_svg_referenced_motion_path_update(SVG::SVGAnimateMotionE
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#completely-finish-loading
 void Document::completely_finish_loading()
 {
-    m_ongoing_navigation_fetch = Empty {};
+    m_ongoing_navigation_fetch = nullptr;
 
     // 2. Set document's completely loaded time to the current time.
     // AD-HOC: Set this unconditionally, even if the document has no navigable yet.
@@ -6425,8 +6428,10 @@ void Document::destroy()
     tear_down_layout_tree();
 
     // 5. Remove any tasks whose document is document from any task queue (without running those tasks).
+    // AD-HOC: Except for a task that's kept while unrunnable, since its element can still be adopted into a document
+    //         that can run it.
     HTML::main_thread_event_loop().task_queue().remove_tasks_matching([this](auto& task) {
-        return task.document() == this;
+        return task.document() == this && !task.is_kept_while_unrunnable();
     });
 
     // AD-HOC: Destroying the document abandons "the end", whose remaining steps run in tasks that step 5 just
@@ -6622,7 +6627,7 @@ void Document::abort()
     //    or any queued tasks or any network data getting discarded,
     //    then make document unsalvageable given document and "fetch".
     bool canceled_fetch = HTML::stop_body_delivery(m_ongoing_navigation_fetch);
-    m_ongoing_navigation_fetch = Empty {};
+    m_ongoing_navigation_fetch = nullptr;
 
     // NB: An aborted document may never become completely loaded. Its load is over, so the requests it makes from now
     //     on must not use the cache mode of its navigation anymore.
@@ -8004,114 +8009,25 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
     if (m_has_been_destroyed)
         return;
 
-    // 2. Let position point at the first code point of input.
-    Utf16GenericLexer lexer(input);
-
-    // 3. Skip ASCII whitespace within input given position.
-    lexer.ignore_while(Infra::is_ascii_whitespace);
-
-    // 4. Let time be 0.
+    // NB: Steps 2 to 11.1, up to the parsing of urlString, run in Rust/src/html/microsyntaxes.rs.
     u32 time = 0;
-
-    // 5. Collect a sequence of code points that are ASCII digits from input given position, and let timeString be the result.
-    auto time_string = lexer.consume_while(is_ascii_digit);
-
-    // 6. If timeString is the empty string, then:
-    if (time_string.is_empty()) {
-        // 1. If the code point in input pointed to by position is not U+002E (.), then return.
-        if (lexer.peek() != '.')
-            return;
-    }
-
-    // 7. Otherwise, set time to the result of parsing timeString using the rules for parsing non-negative integers.
-    auto maybe_time = Web::HTML::parse_non_negative_integer(time_string);
-
-    // FIXME: Since we only collected ASCII digits, this can only fail because of overflow. What do we do when that happens? For now, default to 0.
-    if (maybe_time.has_value() && maybe_time.value() < NumericLimits<int>::max() && !Checked<int>::multiplication_would_overflow(static_cast<int>(maybe_time.value()), 1000)) {
-        time = maybe_time.value();
-    }
-
-    // 8. Collect a sequence of code points that are ASCII digits and U+002E FULL STOP characters (.) from input given
-    //    position. Ignore any collected characters.
-    lexer.ignore_while([](auto c) {
-        return is_ascii_digit(c) || c == '.';
-    });
+    bool has_url_string = false;
+    size_t url_string_start = 0;
+    size_t url_string_length = 0;
+    bool should_refresh = input.has_latin1_storage()
+        ? RustFFI::rust_html_parse_declarative_refresh(input.latin1_span().data(), nullptr, input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length)
+        : RustFFI::rust_html_parse_declarative_refresh(nullptr, reinterpret_cast<u16 const*>(input.utf16_span().data()), input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length);
+    if (!should_refresh)
+        return;
 
     // 9. Let urlRecord be document's URL.
     auto url_record = url();
 
-    // 10. If position is not past the end of input, then:
-    if (!lexer.is_eof()) {
-        // 1. If the code point in input pointed to by position is not U+003B (;), U+002C (,), or ASCII whitespace, then return.
-        if (lexer.peek() != ';' && lexer.peek() != ',' && !Infra::is_ascii_whitespace(lexer.peek()))
-            return;
-
-        // 2. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-        // 3. If the code point in input pointed to by position is U+003B (;) or U+002C (,), then advance position to the next code point.
-        if (lexer.peek() == ';' || lexer.peek() == ',')
-            lexer.ignore(1);
-
-        // 4. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-    }
-
     // 11. If position is not past the end of input, then:
-    if (!lexer.is_eof()) {
-        // 1. Let urlString be the substring of input from the code point at position to the end of the string.
-        auto url_string = lexer.remaining();
-
-        // 2. If the code point in input pointed to by position is U+0055 (U) or U+0075 (u), then advance position to the next code point. Otherwise, jump to the step labeled skip quotes.
-        if (lexer.peek() == 'U' || lexer.peek() == 'u')
-            lexer.ignore(1);
-        else
-            goto skip_quotes;
-
-        // 3. If the code point in input pointed to by position is U+0052 (R) or U+0072 (r), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == 'R' || lexer.peek() == 'r')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 4. If the code point in input pointed to by position is U+004C (L) or U+006C (l), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == 'L' || lexer.peek() == 'l')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 5. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-        // 6. If the code point in input pointed to by position is U+003D (=), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == '=')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 7. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-    skip_quotes: {
-        // 8. Skip quotes: If the code point in input pointed to by position is U+0027 (') or U+0022 ("), then let
-        //    quote be that code point, and advance position to the next code point. Otherwise, let quote be the empty
-        //    string.
-        Optional<u16> quote;
-        if (lexer.peek() == '\'' || lexer.peek() == '"')
-            quote = lexer.consume();
-
-        // 9. Set urlString to the substring of input from the code point at position to the end of the string.
-        // 10. If quote is not the empty string, and there is a code point in urlString equal to quote, then truncate
-        //     urlString at that code point, so that it and all subsequent code points are removed.
-        url_string = lexer.consume_while([&quote](auto c) {
-            return !quote.has_value() || c != quote.value();
-        });
-    }
-
-    parse:
+    if (has_url_string) {
         // 11. Parse: Set urlRecord to the result of encoding-parsing a URL given urlString, relative to document.
         // 12. If urlRecord is failure, then return.
-        auto maybe_url_record = encoding_parse_url(url_string);
+        auto maybe_url_record = encoding_parse_url(input.substring_view(url_string_start, url_string_length));
         if (!maybe_url_record.has_value())
             return;
 
@@ -9597,13 +9513,6 @@ void Document::element_with_name_was_removed(Badge<DOM::Element>, GC::Ref<DOM::E
             return;
         (void)m_potentially_named_elements.remove_first_matching([element](auto& e) { return e == element; });
     }
-}
-
-HTML::RadioButtonGroupRegistry& Document::ensure_radio_button_group_registry()
-{
-    if (!m_radio_button_group_registry)
-        m_radio_button_group_registry = heap().allocate<HTML::RadioButtonGroupRegistry>();
-    return *m_radio_button_group_registry;
 }
 
 void Document::set_design_mode_enabled_state(bool design_mode_enabled)

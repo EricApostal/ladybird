@@ -18,13 +18,16 @@
 #include <LibJS/Heap/Cell.h>
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibWeb/Forward.h>
+#include <LibFetch/Fetch/Engine/ExtensionMatching.h>
 #include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWebCommon/Page/PageId.h>
-#include <WebContent/ExtensionMatching.h>
 
 namespace WebContent {
 
 class ConnectionFromClient;
+
+using Web::Fetch::Engine::glob_matches;
+using Web::Fetch::Engine::MatchPattern;
 
 enum class ExtensionRunAt : u8 {
     DocumentStart,
@@ -56,18 +59,12 @@ struct ExtensionContentScript {
     bool matches_url(URL::URL const&) const;
 };
 
-// Files an extension lets web pages load: `web_accessible_resources`.
-struct ExtensionWebAccessibleRule {
-    Vector<ByteString> resources;
-    Vector<MatchPattern> matches;
-};
-
 struct ExtensionEntry {
     String uuid;
     // JSON text for what the extension's scripts read as `__bird_init`.
     String init;
     Vector<ExtensionContentScript> content_scripts;
-    Vector<ExtensionWebAccessibleRule> web_accessible;
+    Vector<Web::Fetch::Engine::ExtensionWebAccessibleRule> web_accessible;
     Vector<MatchPattern> host_permissions;
 };
 

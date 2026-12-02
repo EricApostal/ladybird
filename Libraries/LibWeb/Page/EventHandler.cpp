@@ -316,6 +316,21 @@ static Optional<EventResult> dispatch_event_to_nested_navigable(EventHandler& pa
     return {};
 }
 
+template<typename Callback>
+Optional<EventResult> EventHandler::dispatch_mouse_event_to_captured_child(Layout::BegunRead const& read, CSSPixelPoint position, Callback&& dispatch)
+{
+    auto* container = as_if<HTML::NavigableContainer>(m_mouse_pointer.nested_target.ptr().ptr());
+    if (!container)
+        return {};
+    auto* child = as_if<HTML::LocalNavigable>(container->content_navigable().ptr());
+    if (!child || !child->event_handler().has_pointer_capture_in_subtree(UIEvents::mouse_pointer_id))
+        return {};
+    auto* layout_node = container->layout_node(read);
+    if (!layout_node)
+        return {};
+    return dispatch_event_to_nested_navigable(*this, *layout_node, container, position, nullptr, forward<Callback>(dispatch));
+}
+
 // The same-process nested navigable whose content `layout_node`, a hit of `node`, shows, if it is one.
 static GC::Ptr<HTML::LocalNavigable> local_nested_navigable_at(Layout::Node const& layout_node, GC::Ptr<DOM::Node> node)
 {
@@ -409,15 +424,39 @@ static bool press_opens_context_menu(u32 button, [[maybe_unused]] u32 modifiers)
 
 // NB: Pressing a range input with the primary button starts dragging its thumb, unless the press opens the context
 //     menu.
-static void start_slider_drag_for_press(DOM::Node& pressed_node, CSSPixelPoint viewport_position, u32 button, u32 modifiers)
+void EventHandler::PointerState::start_slider_drag_for_press(DOM::Node& pressed_node, CSSPixelPoint viewport_position, u32 button, u32 modifiers)
 {
     if (button != UIEvents::MouseButton::Primary || press_opens_context_menu(button, modifiers))
         return;
+    slider_drag.clear();
     for (auto* ancestor = &pressed_node; ancestor; ancestor = ancestor->parent_or_shadow_host()) {
         if (auto* input = as_if<HTML::HTMLInputElement>(*ancestor)) {
-            input->start_slider_drag(viewport_position);
+            if (input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Range && input->is_mutable()) {
+                slider_drag = SliderDrag { *input, input->value() };
+                if (properties.pointer_type == PointerType::Mouse && !pending_capture_target)
+                    pending_capture_target = input;
+                input->set_slider_value_from_position(viewport_position);
+            }
             return;
         }
+    }
+}
+
+void EventHandler::PointerState::handle_slider_mouse_event(Utf16FlyString const& name, CSSPixelPoint viewport_position, u32 button)
+{
+    if (!slider_drag.has_value())
+        return;
+    auto input = slider_drag->input.ptr();
+    if (!input || !input->is_connected() || !input->document().is_fully_active() || !input->is_mutable() || input->type_state() != HTML::HTMLInputElement::TypeAttributeState::Range) {
+        slider_drag.clear();
+        return;
+    }
+    if (name == UIEvents::EventNames::mousemove) {
+        if (!input->has_uncommitted_changes())
+            slider_drag->value_before_edit = input->value();
+        input->set_slider_value_from_position(viewport_position);
+    } else if (name == UIEvents::EventNames::mouseup && (properties.pointer_type == PointerType::Mouse || button == UIEvents::MouseButton::Primary)) {
+        input->finish_slider_drag(slider_drag.release_value().value_before_edit);
     }
 }
 
@@ -484,6 +523,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
 
     if (button == UIEvents::MouseButton::Primary) {
         clear_mousedown_tracking();
+        m_mouse_pointer.nested_target = press_goes_to_nested_navigable ? node : nullptr;
         m_navigable->page().set_mouse_event_tracking_navigable({}, *m_navigable);
     }
 
@@ -602,7 +642,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
 
     if (!pressed_on_chrome) {
         auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
-        start_slider_drag_for_press(pressed_node, coordinates.viewport_position, button, modifiers);
+        m_mouse_pointer.start_slider_drag_for_press(pressed_node, coordinates.viewport_position, button, modifiers);
         if (m_navigable->active_document() != document)
             return EventResult::Accepted;
     }
@@ -639,6 +679,12 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
 
     if (!has_committed_root_box())
         return EventResult::Dropped;
+
+    if (auto result = dispatch_mouse_event_to_captured_child(read, visual_viewport_position, [&](EventHandler& child, CSSPixelPoint position) {
+            return child.handle_mousemove(position, screen_position, buttons, modifiers, remote_target);
+        });
+        result.has_value())
+        return *result;
 
     ArmedScopeGuard update_caret_hit_test_debug_overlay = [&] {
         if (!m_navigable->should_show_caret_hit_test_debug_overlay())
@@ -908,6 +954,12 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
 
     if (!has_committed_root_box())
         return EventResult::Dropped;
+
+    if (auto result = dispatch_mouse_event_to_captured_child(read, visual_viewport_position, [&](EventHandler& child, CSSPixelPoint position) {
+            return child.handle_mouseup(position, screen_position, button, buttons, modifiers, remote_target);
+        });
+        result.has_value())
+        return *result;
 
     Optional<Target> target;
     RefPtr<Painting::ChromeWidget> chrome_widget;
@@ -3498,9 +3550,7 @@ EventResult EventHandler::focus_sequentially(HTML::SequentialFocusDirection dire
     auto selection_mechanism = starting_point.visit(
         [](GC::Ref<HTML::LocalNavigable>) { return HTML::SelectionMechanism::Sequential; },
         [](GC::Ref<DOM::Node> node) {
-            auto order = HTML::sequential_focus_navigation_order(node->document());
-            auto is_in_order = order.find_first_index_if([&](auto const& element) { return element.ptr() == node.ptr(); }).has_value();
-            return is_in_order ? HTML::SelectionMechanism::Sequential : HTML::SelectionMechanism::DOM;
+            return HTML::is_in_sequential_focus_navigation_order(node) ? HTML::SelectionMechanism::Sequential : HTML::SelectionMechanism::DOM;
         });
 
     // 5. Let candidate be the result of running the sequential navigation search algorithm with starting point,
@@ -5705,6 +5755,9 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
         document->window()->dispatch_event(mouse_event);
         if (m_navigable->active_document() != document)
             return EventResult::Handled;
+        pointer.handle_slider_mouse_event(UIEvents::EventNames::mouseup, coordinates.viewport_position, UIEvents::MouseButton::Primary);
+        if (m_navigable->active_document() != document)
+            return EventResult::Handled;
     }
 
     if (is_touch) {
@@ -5745,7 +5798,10 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                 screen_position, mouse_coordinates.page_offset, mouse_coordinates.viewport_position, mouse_coordinates.offset, {},
                 to_underlying(input.button), buttons, pointer.modifiers, detail)
                                    .release_value_but_fixme_should_propagate_errors();
-            return mouse_target && mouse_target->dispatch_event(mouse_event);
+            auto allowed = mouse_target && mouse_target->dispatch_event(mouse_event);
+            if (mouse_target && m_navigable->active_document() == document)
+                pointer.handle_slider_mouse_event(mouse_name, mouse_coordinates.viewport_position, input.button);
+            return allowed;
         };
         // https://w3c.github.io/touch-events/#mouse-events
         // INTEROP: Defer a touch's compatibility mouse events until touchend, as Blink and Gecko do, so that canceling
@@ -5773,7 +5829,7 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                 if (m_navigable->active_document() != document)
                     return EventResult::Handled;
                 if (allowed) {
-                    start_slider_drag_for_press(*mouse_target, mouse_coordinates.viewport_position, UIEvents::MouseButton::Primary, pointer.modifiers);
+                    pointer.start_slider_drag_for_press(*mouse_target, mouse_coordinates.viewport_position, UIEvents::MouseButton::Primary, pointer.modifiers);
                     if (m_navigable->active_document() != document)
                         return EventResult::Handled;
                     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
@@ -5799,7 +5855,7 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             if (m_navigable->active_document() != document)
                 return EventResult::Handled;
             if (allowed && mouse_name == UIEvents::EventNames::mousedown) {
-                start_slider_drag_for_press(*mouse_target, mouse_coordinates.viewport_position, input.button, pointer.modifiers);
+                pointer.start_slider_drag_for_press(*mouse_target, mouse_coordinates.viewport_position, input.button, pointer.modifiers);
                 if (m_navigable->active_document() != document)
                     return EventResult::Handled;
                 document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
@@ -5856,6 +5912,8 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
 
 void EventHandler::reset_mouse_input_tracking(Badge<Page>)
 {
+    m_mouse_pointer.slider_drag.clear();
+    m_mouse_pointer.nested_target = nullptr;
     clear_mousedown_tracking();
     stop_updating_selection();
     m_wheel_event_target_latch.clear();
@@ -6185,6 +6243,7 @@ EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_
             VERIFY_NOT_REACHED();
         }();
         auto run_default_activation_behavior = mouse_event_target->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), mouse_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
+        m_mouse_pointer.handle_slider_mouse_event(mouse_event_name, coordinates.viewport_position, button);
         result = run_default_activation_behavior ? PointerEventDispatchResult::RunDefaultActions : PointerEventDispatchResult::CancelledByPage;
     }
 

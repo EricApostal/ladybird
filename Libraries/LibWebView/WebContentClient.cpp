@@ -992,6 +992,13 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentClient::did_reque
     return cookie;
 }
 
+Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentClient::did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
+{
+    if (auto* page = this->page(page_id))
+        return page->did_request_media_device_salt(move(environment_id));
+    return ByteString {};
+}
+
 Messages::WebContentClient::DidRequestStorageUsageResponse WebContentClient::did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id)
 {
     if (auto* page = this->page(page_id))
@@ -1095,10 +1102,10 @@ Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentCli
     return Optional<u64> {};
 }
 
-Messages::WebContentClient::DidStartDownloadResponse WebContentClient::did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
+Messages::WebContentClient::DidStartDownloadResponse WebContentClient::did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
 {
     if (auto* page = this->page(page_id))
-        return page->did_start_download(navigable_id, move(navigation_id), move(url), move(suggested_filename), total_size, same_site_context, request_server_client_id, request_server_request_id, move(initial_data), move(network_response));
+        return page->did_start_download(navigable_id, move(navigation_id), move(url), move(suggested_filename), total_size, request_server_client_id, request_server_request_id, move(initial_data), move(network_response));
 
     return Optional<u64> {};
 }
@@ -1168,28 +1175,12 @@ void WebContentClient::did_update_cookie(HTTP::Cookie::Cookie cookie)
 
 Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentClient::did_lose_request_server_connection(Optional<Utf16String> top_level_site)
 {
-    bool navigation_authorized = false;
-    if (top_level_site.has_value() && !m_request_server_site_bindings.client_id_for(top_level_site).has_value()) {
-        ViewImplementation::for_each_view([&](ViewImplementation& view) {
-            if (!view.has_traversable())
-                return IterationDecision::Continue;
-            auto& traversable = view.traversable();
-            auto navigation = traversable.uncommitted_navigation();
-            if (navigation && navigation->state.has<CanonicalNavigation::CreatingNavigationParams>()
-                && navigation->worker() && &navigation->worker()->client() == this
-                && URL::Site::serialize_for_partitioning(navigation->url.origin()) == *top_level_site)
-                navigation_authorized = true;
-            if (traversable.client_populates_a_history_entry_for_site(*this, *top_level_site))
-                navigation_authorized = true;
-            return navigation_authorized ? IterationDecision::Break : IterationDecision::Continue;
-        });
-    }
-    if (!m_request_server_site_bindings.client_id_for(top_level_site).has_value() && !navigation_authorized) {
-        did_misbehave("did_lose_request_server_connection"sv, "site has neither an existing client nor an authorized navigation"sv);
+    if (!m_request_server_site_bindings.client_id_for(top_level_site).has_value()) {
+        did_misbehave("did_lose_request_server_connection"sv, "site has no existing client"sv);
         return OptionalNone {};
     }
 
-    auto connection = m_request_server_site_bindings.replace_client(top_level_site, navigation_authorized);
+    auto connection = m_request_server_site_bindings.replace_client(top_level_site);
     if (connection.is_error()) {
         warnln("Unable to connect a replacement RequestServer client: {}", connection.error());
         return OptionalNone {};

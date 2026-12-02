@@ -921,6 +921,20 @@ void ConnectionFromUI::view_decline_discard(u64 view_id)
         view->did_decline_discard();
 }
 
+Messages::HubServer::ViewUnloadByUserCheckResponse ConnectionFromUI::view_unload_by_user_check(u64 view_id)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return Optional<Vector<u64>> {};
+    return view->other_tabs_to_unload_by_user(MonotonicTime::now());
+}
+
+void ConnectionFromUI::view_unload_by_user(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->unload_by_user();
+}
+
 void ConnectionFromUI::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
 {
     WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
@@ -1394,10 +1408,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
 {
     if (auto* view = find_view(view_id)) {
-        view->perform_accessibility_action(node_id, action);
+        view->perform_accessibility_action(node_id, action, value);
         view->push_state_to_ui();
     }
 }

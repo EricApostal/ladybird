@@ -26,11 +26,15 @@ use libgfx_rust::{Color, FloatPoint, FloatSize, IntRect, IntSize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(3000);
-// About the tiles of two rows of a wide viewport, which a scroll lets go of and needs anew with each row it passes.
-const MAXIMUM_SPARE_SURFACE_COUNT: usize = 16;
+// AD-HOC: Android keeps these for longer, and more tiles, as making GPU memory anew costs frames tens of milliseconds
+//         there.
+const SPARE_GPU_MEMORY_RETENTION: Duration =
+    Duration::from_milliseconds(if cfg!(target_os = "android") { 3000 } else { 1000 });
+const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = SPARE_GPU_MEMORY_RETENTION;
+const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = SPARE_GPU_MEMORY_RETENTION;
+const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = SPARE_GPU_MEMORY_RETENTION;
+// Keep a small pool of spare tile surfaces for smooth scrolling without holding tens of MiB of idle GPU textures.
+const MAXIMUM_SPARE_SURFACE_COUNT: usize = if cfg!(target_os = "android") { 16 } else { 4 };
 
 pub(super) struct TileShownInFrame {
     pub(super) coord: TileCoord,

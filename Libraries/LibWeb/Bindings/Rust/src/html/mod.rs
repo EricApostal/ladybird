@@ -7,14 +7,18 @@
 //! The 2D canvas contexts, with the attributes and operations of each of their mixins in the module of its IDL file,
 //! the objects that they draw with, the images that they and WebGL read and write the pixels of, and the operations of
 //! a path that Path2D and the contexts share. The state that the contexts share is in crate::canvas_2d. The message
-//! ports and channels of web messaging, the broadcast channels, server-sent events, Web Storage and the cues of text
-//! tracks are here as well.
+//! ports and channels of web messaging, the broadcast channels, server-sent events, Web Storage and the text, audio
+//! and video tracks of media elements are here as well.
 
 pub(crate) mod canvas_path;
 pub(crate) mod color_stops;
 pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
+#[cfg(not(test))]
+pub(crate) mod audio_track;
+#[cfg(not(test))]
+pub(crate) mod audio_track_list;
 #[cfg(not(test))]
 pub(crate) mod bar_prop;
 #[cfg(not(test))]
@@ -160,6 +164,8 @@ pub(crate) mod image_data;
 #[cfg(not(test))]
 pub(crate) mod media_error;
 #[cfg(not(test))]
+pub(crate) mod media_track;
+#[cfg(not(test))]
 pub(crate) mod message_channel;
 #[cfg(not(test))]
 pub(crate) mod message_event;
@@ -214,9 +220,19 @@ pub(crate) mod structured_serialize;
 #[cfg(not(test))]
 pub(crate) mod submit_event;
 #[cfg(not(test))]
+pub(crate) mod text_control;
+#[cfg(not(test))]
 pub(crate) mod text_metrics;
 #[cfg(not(test))]
+pub(crate) mod text_track;
+#[cfg(not(test))]
 pub(crate) mod text_track_cue;
+#[cfg(not(test))]
+pub(crate) mod text_track_cue_list;
+#[cfg(not(test))]
+pub(crate) mod text_track_list;
+#[cfg(not(test))]
+pub(crate) mod time_ranges;
 #[cfg(not(test))]
 pub(crate) mod toggle_event;
 #[cfg(not(test))]
@@ -226,6 +242,10 @@ pub(crate) mod validity_state;
 #[cfg(not(test))]
 pub(crate) mod video_playback_quality;
 #[cfg(not(test))]
+pub(crate) mod video_track;
+#[cfg(not(test))]
+pub(crate) mod video_track_list;
+#[cfg(not(test))]
 pub(crate) mod visibility_state;
 #[cfg(not(test))]
 pub(crate) mod visibility_state_entry;
@@ -233,3 +253,5 @@ pub(crate) mod visibility_state_entry;
 pub(crate) mod window;
 #[cfg(not(test))]
 pub(crate) mod window_or_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod xml_serializer;

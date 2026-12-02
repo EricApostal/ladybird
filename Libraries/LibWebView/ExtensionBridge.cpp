@@ -45,19 +45,52 @@ void ExtensionBridge::set_state(String const& json)
     json.bytes().copy_to(Bytes { buffer.value().data<u8>(), buffer.value().size() });
     m_state_buffer = buffer.release_value();
 
-    // The processes read the whole state; this process only needs to know where the extensions' files are.
+    // The processes read the whole state; this process needs what it takes to fetch for extensions itself.
     m_installed_root = {};
-    m_extension_uuids.clear();
+    m_extensions.clear();
+    m_intercept_requests = false;
+    m_intercept_responses = false;
     if (auto parsed = JsonValue::from_string(json); !parsed.is_error() && parsed.value().is_object()) {
         auto const& root = parsed.value().as_object();
         if (auto installed_root = root.get_string("installedRoot"sv); installed_root.has_value())
             m_installed_root = installed_root->to_byte_string();
+        m_intercept_requests = root.get_bool("interceptRequests"sv).value_or(false);
+        m_intercept_responses = root.get_bool("interceptResponses"sv).value_or(false);
+
+        auto for_each_string = [](JsonObject const& object, StringView name, auto callback) {
+            if (auto values = object.get_array(name); values.has_value()) {
+                values.value().for_each([&](JsonValue const& value) {
+                    if (value.is_string())
+                        callback(value.as_string());
+                });
+            }
+        };
+
         if (auto extensions = root.get_array("extensions"sv); extensions.has_value()) {
             extensions.value().for_each([&](JsonValue const& value) {
                 if (!value.is_object())
                     return;
-                if (auto uuid = value.as_object().get_string("uuid"sv); uuid.has_value())
-                    m_extension_uuids.set(*uuid);
+                auto uuid = value.as_object().get_string("uuid"sv);
+                if (!uuid.has_value())
+                    return;
+
+                Vector<Web::Fetch::Engine::ExtensionWebAccessibleRule> web_accessible;
+                if (auto rules = value.as_object().get_array("webAccessible"sv); rules.has_value()) {
+                    rules.value().for_each([&](JsonValue const& rule_value) {
+                        if (!rule_value.is_object())
+                            return;
+                        Web::Fetch::Engine::ExtensionWebAccessibleRule rule;
+                        for_each_string(rule_value.as_object(), "resources"sv, [&](String const& resource) {
+                            rule.resources.append(resource.to_byte_string());
+                        });
+                        for_each_string(rule_value.as_object(), "matches"sv, [&](String const& source) {
+                            if (auto pattern = Web::Fetch::Engine::MatchPattern::parse(source); pattern.has_value())
+                                rule.matches.append(pattern.release_value());
+                        });
+                        web_accessible.append(move(rule));
+                    });
+                }
+                m_extensions.set(*uuid, move(web_accessible));
             });
         }
     }
@@ -72,6 +105,14 @@ bool ExtensionBridge::respond_to_intercept(u64 request_id, String const& verdict
 {
     auto serial = static_cast<u32>(request_id >> 32);
     auto local_request_id = request_id & 0xFFFFFFFFu;
+
+    if (serial == 0) {
+        auto on_verdict = m_own_intercepts.take(local_request_id);
+        if (!on_verdict.has_value())
+            return false;
+        (*on_verdict)(verdict_json);
+        return true;
+    }
 
     auto client = m_clients.find(serial);
     if (client == m_clients.end())
@@ -99,6 +140,27 @@ void ExtensionBridge::intercept_requested(WebContentClient& client, Web::PageId 
         view_id = page->view().view_id();
 
     on_intercept(global_id(serial, local_request_id), view_id, move(details));
+}
+
+void ExtensionBridge::intercept_for_this_process(Optional<u64> view_id, String details, Function<void(String const&)> on_verdict)
+{
+    if (!on_intercept) {
+        on_verdict("{}"_string);
+        return;
+    }
+
+    auto request_id = m_next_own_intercept_id++;
+    m_own_intercepts.set(request_id, move(on_verdict));
+    on_intercept(global_id(0, request_id), view_id, move(details));
+}
+
+bool ExtensionBridge::allows_extension_resource(URL::URL const& url, URL::Origin const* requesting_origin) const
+{
+    auto uuid = String::from_utf8(url.serialized_host());
+    if (uuid.is_error())
+        return false;
+    auto web_accessible = m_extensions.get(uuid.value());
+    return web_accessible.has_value() && Web::Fetch::Engine::allows_extension_resource_request(url, requesting_origin, *web_accessible);
 }
 
 bool ExtensionBridge::send_to_context(u64 context_id, String const& payload)
@@ -191,7 +253,7 @@ ErrorOr<ExtensionBridge::Resource> ExtensionBridge::read_resource(URL::URL const
         return Error::from_errno(EINVAL);
 
     auto uuid = TRY(String::from_utf8(url.serialized_host()));
-    if (!m_extension_uuids.contains(uuid))
+    if (!m_extensions.contains(uuid))
         return Error::from_errno(ENOENT);
 
     // The path as the extension wrote it, without a query or fragment. A name that climbs out of the extension's

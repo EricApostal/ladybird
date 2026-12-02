@@ -90,7 +90,6 @@ public:
     virtual void intercept_request(InterceptedRequest, Function<void(InterceptVerdict)>) = 0;
 
     // The `webRequest` resource type of a request: what it is a request for.
-    static String resource_type_for(Fetch::Infrastructure::Request const&);
 
     // The installed hooks, or null when the embedder installed none.
     static ExtensionHooks* the();

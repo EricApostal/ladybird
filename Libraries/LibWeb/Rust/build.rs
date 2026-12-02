@@ -83,7 +83,17 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
          }\n\n\
          pub(crate) const MEDIA_FEATURES: &[MediaFeatureMetadata] = &[\n",
     );
-    for (name, feature) in features {
+    let mut ids = String::from(
+        "\n/// The ID of each media feature, the index of its metadata in MEDIA_FEATURES.\n\
+         #[allow(dead_code, reason = \"a media feature may have no value in Rust yet\")]\n\
+         pub(crate) mod media_feature_id {\n",
+    );
+    for (id, (name, feature)) in features.iter().enumerate() {
+        writeln!(
+            ids,
+            "    pub(crate) const {}: usize = {id};",
+            name.trim_start_matches('-').replace('-', "_").to_ascii_uppercase()
+        )?;
         let allows_range = match feature["type"].as_str() {
             Some("discrete") => false,
             Some("range") => true,
@@ -158,6 +168,8 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
         )?;
     }
     output.push_str("];\n");
+    output.push_str(&ids);
+    output.push_str("}\n");
     std::fs::write(out_dir.join("media_features_generated.rs"), output)?;
     Ok(())
 }
@@ -3194,6 +3206,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "SlotCore".to_string(),
         "OptionCore".to_string(),
         "SelectCore".to_string(),
+        "TextAreaCore".to_string(),
+        "TextControlCore".to_string(),
+        "MediaCore".to_string(),
+        "RadioButtonGroupMembership".to_string(),
         "ShadowRootCore".to_string(),
         "ToggleAttributeForce".to_string(),
         "LocatedNamespace".to_string(),
@@ -3271,6 +3287,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .export
         .exclude
         .push("ladybird_html_element_categories".to_string());
+    // NB: C++ declares the table of what applies to the type attribute states of an input element itself, as it does
+    //     the table above.
+    dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
         "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
     );
@@ -3279,6 +3298,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         &[
             manifest_dir.join("src/dom/element_core.rs"),
             manifest_dir.join("src/dom/element_objects.rs"),
+            manifest_dir.join("src/dom/element_interface.rs"),
+            manifest_dir.join("src/dom/html_serialization.rs"),
             manifest_dir.join("src/dom/element_kind_facts.rs"),
             manifest_dir.join("src/dom/element_steps.rs"),
             manifest_dir.join("src/dom/attr.rs"),
@@ -3308,6 +3329,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/prefix.rs"),
             manifest_dir.join("src/dom/range.rs"),
             manifest_dir.join("src/dom/range_contents.rs"),
+            manifest_dir.join("src/dom/xml_serialization.rs"),
             manifest_dir.join("src/dom/rare_extras.rs"),
             manifest_dir.join("src/dom/remove.rs"),
             manifest_dir.join("src/dom/replace.rs"),
@@ -3322,28 +3344,47 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
+            manifest_dir.join("src/html/accessible_name.rs"),
+            manifest_dir.join("src/html/aria_role.rs"),
+            manifest_dir.join("src/html/directionality.rs"),
+            manifest_dir.join("src/html/scroll_into_view.rs"),
+            manifest_dir.join("src/html/tokenized_features.rs"),
             manifest_dir.join("src/html/attr_associated.rs"),
             manifest_dir.join("src/html/button.rs"),
             manifest_dir.join("src/html/close_watcher.rs"),
             manifest_dir.join("src/html/constraint_validation.rs"),
             manifest_dir.join("src/html/html_element.rs"),
+            manifest_dir.join("src/html/autocomplete.rs"),
+            manifest_dir.join("src/html/inner_text.rs"),
+            manifest_dir.join("src/html/microsyntaxes.rs"),
+            manifest_dir.join("src/html/text_directive.rs"),
             manifest_dir.join("src/html/data_list.rs"),
             manifest_dir.join("src/html/dialog.rs"),
+            manifest_dir.join("src/html/focus.rs"),
             manifest_dir.join("src/html/form_controls.rs"),
             manifest_dir.join("src/html/form.rs"),
             manifest_dir.join("src/html/form_owner.rs"),
             manifest_dir.join("src/html/frameset.rs"),
             manifest_dir.join("src/html/gauges.rs"),
             manifest_dir.join("src/html/input.rs"),
+            manifest_dir.join("src/html/input_state.rs"),
             manifest_dir.join("src/html/hyperlink.rs"),
             manifest_dir.join("src/html/label.rs"),
+            manifest_dir.join("src/html/media.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
+            manifest_dir.join("src/html/image.rs"),
+            manifest_dir.join("src/html/link.rs"),
+            manifest_dir.join("src/html/offset_parent.rs"),
+            manifest_dir.join("src/html/radio_button_group.rs"),
             manifest_dir.join("src/html/select.rs"),
             manifest_dir.join("src/html/selected_content.rs"),
+            manifest_dir.join("src/html/source_set.rs"),
             manifest_dir.join("src/html/summary.rs"),
             manifest_dir.join("src/html/template.rs"),
+            manifest_dir.join("src/html/text_area.rs"),
+            manifest_dir.join("src/html/text_control.rs"),
             manifest_dir.join("src/html/title.rs"),
         ],
         &out_dir,
@@ -3539,6 +3580,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/style_rule.rs"),
             manifest_dir.join("src/css/scope_selectors.rs"),
             manifest_dir.join("src/css/media_list.rs"),
+            manifest_dir.join("src/css/media_features.rs"),
             manifest_dir.join("src/css/inline_style_blocks.rs"),
             manifest_dir.join("src/css/counter_representation.rs"),
             manifest_dir.join("src/css/counter_style.rs"),
@@ -3866,10 +3908,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         Path::new("ComputedValuesRustFFI.h"),
     );
 
-    // Encoding-detection header - namespace Web::HTML::Parser, rust_detect_encoding only.
+    // Encoding-detection header - namespace Web::HTML::Parser.
     let mut html_config = base_config.clone();
     html_config.namespaces = Some(vec!["Web".to_string(), "HTML".to_string(), "Parser".to_string()]);
-    html_config.export.include = vec!["rust_detect_encoding".to_string()];
+    html_config.export.include = [
+        "rust_detect_encoding",
+        "rust_html_extract_character_encoding_from_meta_element",
+        "rust_html_get_an_xml_encoding",
+        "rust_html_prescan_for_utf16_xml_declaration",
+        "rust_html_run_prescan_byte_stream_algorithm",
+        "rust_html_run_bom_sniff",
+    ]
+    .map(String::from)
+    .to_vec();
 
     generate_ffi_header(
         html_config,
