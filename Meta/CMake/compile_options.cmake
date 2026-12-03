@@ -159,9 +159,6 @@ elseif (MSVC)
     add_cxx_compile_options(/W4)
     add_cxx_compile_options(-Wno-reserved-identifier)
     add_cxx_compile_options(-Wno-microsoft-unqualified-friend) # MSVC doesn't support unqualified friends
-    # Newer clang-cl warns of globals that are only written here, what reads them being left out on Windows. This has to
-    # come after /W4, which turns the warning back on.
-    add_cxx_compile_options(-Wno-unused-but-set-global)
     add_cxx_compile_definitions(_CRT_SECURE_NO_WARNINGS) # _s replacements not desired (or implemented on any other platform other than VxWorks)
     add_cxx_compile_definitions(_CRT_NONSTDC_NO_WARNINGS) # POSIX names are just fine, thanks
 
