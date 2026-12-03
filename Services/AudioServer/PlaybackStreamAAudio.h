@@ -31,6 +31,8 @@ public:
     // FIXME: Say when the output is lost, which AAudio's error callback hears of.
     virtual void set_on_output_lost(Function<void()>) override { }
 
+    virtual StringView name() const override { return "AAudio"sv; }
+
 private:
     explicit PlaybackStreamAAudio(NonnullRefPtr<AudioState>);
     ~PlaybackStreamAAudio();

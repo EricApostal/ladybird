@@ -69,6 +69,7 @@
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebDriverBiDiNetworkEvents.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
 
@@ -277,7 +278,6 @@ private:
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(Web::PageId page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size) override;
-    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
@@ -292,6 +292,11 @@ private:
     virtual void request_video_presentation_channel() override;
     virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
     virtual void gamepad_stop_effects(Web::Gamepad::GamepadHandle handle) override;
+    virtual void did_observe_webdriver_bidi_network_activity(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::Fetch::Engine::Event::FetchNetworkActivity, double end_time) override;
+    virtual void did_stop_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request_id, Optional<Web::Fetch::Engine::Event::ObservedRequest>, bool request_is_done, String error_text, double end_time) override;
+    virtual void did_forget_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken) override;
+    virtual void did_forget_webdriver_bidi_network_request(u64 request) override;
+    virtual void did_answer_webdriver_bidi_network_interception(u64 answer_id, bool was_taken) override;
     virtual void extension_context_created(Web::PageId page_id, u64 context_id, String extension_uuid, String url, bool is_top_level) override;
     virtual void did_report_picture_in_picture_availability(Web::PageId page_id, bool available, bool active) override;
     virtual void extension_context_destroyed(Web::PageId page_id, u64 context_id) override;
@@ -332,6 +337,24 @@ private:
     // because messages the connection sent while it had the page can arrive after the page is gone.
     HashMap<Web::PageId, NonnullRefPtr<WebContentPage>> m_pages;
     HashMap<Web::CompositorContextId, Optional<Web::PageId>> m_compositor_contexts;
+
+    // The fetches of this process whose network activity WebDriver BiDi observes, by their controller's serial.
+    struct WebDriverBiDiObservedFetch {
+        NonnullRefPtr<BiDiObservedFetch> fetch;
+        Web::HTML::CrossProcessId navigable_id;
+    };
+    bool reports_webdriver_bidi_network_navigable(Web::Fetch::Infrastructure::FetchControllerToken, Web::HTML::CrossProcessId) const;
+    bool hosts_or_populates_navigable(Web::HTML::CrossProcessId) const;
+    void forget_webdriver_bidi_observed_fetches();
+    void resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken, Web::Fetch::Engine::ContinuationId, Web::Fetch::Engine::NetworkDecision, Function<void(bool was_taken)> on_answered);
+    void share_webdriver_bidi_network_request(Optional<u64> request, BiDiObservedFetch const&);
+    WebDriverBiDiObservedFetch& ensure_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::HTML::CrossProcessId navigable_id);
+    HashMap<u64, WebDriverBiDiObservedFetch> m_webdriver_bidi_observed_fetches;
+    // The WebDriver BiDi state of the requests this process names, which their fetches share while the request lives.
+    HashMap<u64, NonnullRefPtr<BiDiNetworkRequest>> m_webdriver_bidi_network_requests;
+    // The answers to network interceptions this process has yet to acknowledge.
+    HashMap<u64, Function<void(bool was_taken)>> m_unacknowledged_webdriver_bidi_network_interception_answers;
+    u64 m_next_webdriver_bidi_network_interception_answer_id { 1 };
     Optional<i32> m_compositor_connection_id;
     Optional<Web::PageId> m_unassigned_initial_page_id;
     Web::HTML::CrossProcessId m_root_navigable_id;
@@ -351,7 +374,6 @@ private:
     bool audio_capture_permitted() const { return page_permitting_audio_capture(); }
     WebContentPage* page_permitting_audio_capture() const;
     bool page_permits_audio_capture(WebContentPage const&) const;
-    bool page_may_capture_audio(WebContentPage const&) const;
     void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
     void send_audio_capture_decision(u64 request_id, bool allowed);
     void update_audio_capture_indicators();

@@ -545,9 +545,9 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
 
         // 3. If the user activated the control while explicitly selecting a coordinate, then set the element's selected
         //    coordinate to that coordinate.
-        if (auto* mouse_event = as_if<UIEvents::MouseEvent>(event); mouse_event && event.is_trusted()) {
-            CSSPixels x { mouse_event->offset_x() };
-            CSSPixels y { mouse_event->offset_y() };
+        if (auto mouse_event = UIEvents::mouse_event_attributes(event); mouse_event.has_value() && event.is_trusted()) {
+            CSSPixels x { mouse_event->offset_x };
+            CSSPixels y { mouse_event->offset_y };
 
             m_selected_coordinate = { x.to_int(), y.to_int() };
         }
@@ -687,9 +687,19 @@ Utf16String HTMLInputElement::value() const
     return Utf16String::adopt_raw(DOM::RustFFI::rust_html_input_value(this));
 }
 
+static RefPtr<CSS::StyleValue const> parse_a_css_color_value(Utf16View input);
+
 bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
 {
     switch (step) {
+    case DOM::RustFFI::InputStep::ValueParsesAsAURL:
+        return DOMURL::parse(m_text_control_core.value.utf16_view()).has_value();
+    case DOM::RustFFI::InputStep::HasDateTimeFields:
+        return !m_date_time_fields.is_empty();
+    case DOM::RustFFI::InputStep::DateTimeFieldsDescribeBadInput:
+        return date_time_fields_describe_bad_input();
+    case DOM::RustFFI::InputStep::RelevantValueParsesAsACSSColor:
+        return parse_a_css_color_value(relevant_value());
     case DOM::RustFFI::InputStep::CheckednessChanged:
         // The accessibility tree reports this state, with nothing else about the element changing.
         if (document().page().accessibility_interested())
@@ -1604,14 +1614,12 @@ void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString co
     // Although HTML specifies queuing this event, Blink, WebKit, and Gecko dispatch it
     // synchronously. Controlled form controls rely on observing each edit before rendering
     // can restore an older value.
-    UIEvents::InputEventInit input_event_init;
-    input_event_init.bubbles = true;
-    input_event_init.composed = true;
+    UIEvents::InputEventOptions input_event_init;
     input_event_init.input_type = input_type;
     input_event_init.data = data;
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
     input_event_init.is_composing = document().is_input_method_composing();
-    auto input_event = UIEvents::InputEvent::create_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
     dispatch_event(*input_event);
     // and any time the user commits the change, the user agent must queue an element task on the user interaction task source given the input
     // element to set its user validity to true and fire an event named change at the input element, with the bubbles attribute initialized to true.
@@ -2288,11 +2296,6 @@ Optional<double> HTMLInputElement::allowed_value_step() const
     return optional_number(DOM::RustFFI::rust_html_input_allowed_value_step(this));
 }
 
-bool HTMLInputElement::is_valid_value_string(Utf16String const& value) const
-{
-    return DOM::RustFFI::rust_html_input_is_valid_value_string(to_underlying(type_state()), Utf16String(value).into_raw());
-}
-
 // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
 Utf16String HTMLInputElement::value_sanitization_algorithm(Utf16View value) const
 {
@@ -2507,10 +2510,10 @@ bool HTMLInputElement::before_stepping_by_user_interaction(Utf16String const& va
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
     auto type_state_before_event = type_state();
-    UIEvents::InputEventInit before_input_event_init;
+    UIEvents::InputEventOptions before_input_event_init;
     before_input_event_init.input_type = UIEvents::InputTypes::insertText;
     before_input_event_init.data = value_as_string;
-    auto before_input_event = UIEvents::InputEvent::create_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto before_input_event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
     if (!dispatch_event(before_input_event) || !document().is_fully_active())
         return false;
     return type_state() == type_state_before_event && is_mutable();
@@ -2599,61 +2602,6 @@ bool HTMLInputElement::suffering_from_being_missing() const
     }
 }
 
-// https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address
-static regex::ECMAScriptRegex& valid_email_address_regex()
-{
-    static NeverDestroyed<regex::ECMAScriptRegex> regex { MUST(regex::ECMAScriptRegex::compile(
-        "^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"_utf16,
-        regex::ECMAScriptCompileFlags {})) };
-    return *regex;
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
-bool HTMLInputElement::suffering_from_a_type_mismatch() const
-{
-    auto input = value();
-    switch (type_state()) {
-    // https://html.spec.whatwg.org/multipage/input.html#url-state-(type%3Durl)%3Asuffering-from-a-type-mismatch
-    case TypeAttributeState::URL:
-        // While the value of the element is neither the empty string nor a valid absolute URL, the element is suffering from a type mismatch.
-        // AD-HOC: https://github.com/whatwg/html/issues/11083 and https://github.com/web-platform-tests/wpt/pull/51011
-        //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
-        //         engines actually do. So we instead just implement what matches the behavior in existing engines.
-        return !input.is_empty() && !DOMURL::parse(input.utf16_view()).has_value();
-
-    // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
-    case TypeAttributeState::Email: {
-        // When the multiple attribute is not specified on the element: While the value of the element is neither the
-        // empty string nor a single valid email address, the element is suffering from a type mismatch.
-        if (!has_attribute(HTML::AttributeNames::multiple))
-            return !input.is_empty() && valid_email_address_regex().exec(input.utf16_view(), 0) != regex::MatchResult::Match;
-
-        // When the multiple attribute is specified on the element: While the value of the element is not a valid email
-        // address list, the element is suffering from a type mismatch.
-        // https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address-list
-        // A valid email address list is a set of comma-separated tokens, where each token is itself a valid email
-        // address. To obtain the list of tokens from a valid email address list, an implementation must split the
-        // string on commas.
-        bool valid = true;
-
-        input.for_each_split_view(',', SplitBehavior::Nothing, [&](auto const& address) {
-            if (valid_email_address_regex().exec(address, 0) == regex::MatchResult::Match)
-                return IterationDecision::Continue;
-
-            valid = false;
-            return IterationDecision::Break;
-        });
-
-        return !valid;
-    }
-
-    default:
-        break;
-    }
-
-    return false;
-}
-
 // https://html.spec.whatwg.org/multipage/input.html#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
 bool HTMLInputElement::suffering_from_a_pattern_mismatch() const
 {
@@ -2693,70 +2641,6 @@ bool HTMLInputElement::suffering_from_a_pattern_mismatch() const
     }
 
     return regexp_object->exec(value.utf16_view(), 0) != regex::MatchResult::Match;
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
-bool HTMLInputElement::suffering_from_bad_input() const
-{
-    auto relevant_value = this->relevant_value();
-
-    switch (type_state()) {
-    case TypeAttributeState::Email:
-        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input
-        // While the user interface is representing input that the user agent cannot convert to punycode, the control is suffering from bad input.
-        // FIXME: Implement this once email addresses are converted to punycode.
-
-        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input-2
-        // While the user interface describes a situation where an individual value contains a U+002C COMMA (,) or is representing input that the user agent
-        // cannot convert to punycode, the control is suffering from bad input.
-        // FIXME: Implement this once email addresses are converted to punycode.
-        break;
-    case TypeAttributeState::Date:
-        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type%3Ddate)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid date string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Month:
-        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type%3Dmonth)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid month string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Week:
-        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type%3Dweek)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid week string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Time:
-        // https://html.spec.whatwg.org/multipage/#time-state-(type=time):suffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::LocalDateAndTime:
-        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type%3Ddatetime-local)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid normalized local date and time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Number:
-        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type%3Dnumber)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid floating-point number, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !is_valid_floating_point_number(relevant_value);
-    case TypeAttributeState::Range:
-        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type%3Drange)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid floating-point number, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !is_valid_floating_point_number(relevant_value);
-    case TypeAttributeState::Color:
-        // https://html.spec.whatwg.org/multipage/input.html#color-state-(type%3Dcolor)%3Asuffering-from-bad-input
-        // While the element's value is not the empty string and parsing it returns failure, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !parse_a_css_color_value(relevant_value);
-    default:
-        break;
-    }
-    return false;
 }
 
 void HTMLInputElement::did_pick_date(Optional<Utf16String> picked_value)

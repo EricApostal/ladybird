@@ -39,8 +39,9 @@ use super::range::RangeCell;
 use super::rooted_nodes::RootedNodes;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
-use super::traversal::NodeFilterCall;
+use super::strings::BorrowedString;
 use crate::html::close_watcher::CloseWatcherManagerField;
+use crate::html::media_data::MediaBufferedAhead;
 use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
 
@@ -351,8 +352,6 @@ pub struct DomHooks {
     pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`range_collapsed`].
     pub range_collapsed: unsafe extern "C" fn(range: NonNull<RangeCell>),
-    /// See [`call_node_filter`].
-    pub call_node_filter: unsafe extern "C" fn(filter: *const c_void, node: RawNodeRef) -> NodeFilterCall,
     /// See [`collection_filter_matches`].
     pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
     /// See [`collection_named_item`].
@@ -398,6 +397,8 @@ pub struct DomHooks {
     ),
     /// Writes the declarations of the element's inline style to its style attribute. Runs no script.
     pub synchronize_style_attribute: unsafe extern "C" fn(element: RawNodeRef),
+    /// Makes the element's NamedNodeMap, where it has none. Allocates, but runs no script.
+    pub ensure_attribute_map: unsafe extern "C" fn(element: RawNodeRef),
     /// Gets the Trusted Types-compliant attribute value for the attribute named `name` of the element, given the string
     /// whose raw word is `value`, into `verified_value`, as a reference that passes to the caller. Answers false where
     /// it threw, whose exception `exception` then holds. Can run script.
@@ -470,6 +471,8 @@ pub struct ElementStepHooks {
     pub run_reset_algorithm: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`create_html_element`].
     pub create_html_element: unsafe extern "C" fn(document: RawNodeRef, name: CreatedElementName) -> RawNodeRef,
+    /// See [`svg_title_element_set_text`].
+    pub svg_title_element_set_text: unsafe extern "C" fn(element: RawNodeRef, value: usize),
     /// See [`obtain_theme_color`].
     pub obtain_theme_color: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`obtain_supported_color_schemes`].
@@ -649,6 +652,13 @@ pub struct ElementStepHooks {
     pub media_position: unsafe extern "C" fn(element: RawNodeRef, position: MediaPosition) -> f64,
     /// See [`queue_media_element_task`].
     pub queue_media_element_task: unsafe extern "C" fn(element: RawNodeRef, task: MediaTask, argument: u64),
+    /// See [`media_buffered_ahead`].
+    pub media_buffered_ahead: unsafe extern "C" fn(element: RawNodeRef) -> MediaBufferedAhead,
+    /// See [`set_media_error`].
+    pub set_media_error: unsafe extern "C" fn(element: RawNodeRef, code: u8, message: usize),
+    /// See [`script_step`].
+    pub script_step:
+        unsafe extern "C" fn(element: RawNodeRef, step: ScriptStep, node: RawNullableNodeRef, string: usize) -> bool,
     /// See [`image_step`].
     pub image_step:
         unsafe extern "C" fn(node: RawNodeRef, step: ImageStep, string: usize, other: RawNullableNodeRef) -> f64,
@@ -1025,6 +1035,15 @@ pub enum InputStep {
     ForgetUndoHistory,
     /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
     UpdateTextInputDecorations,
+    /// Whether the value of the target parses as a URL.
+    ValueParsesAsAURL,
+    /// Whether the target shows the fields of a date and time control.
+    HasDateTimeFields,
+    /// Whether the fields of the date and time control of the target describe input that the user agent cannot convert
+    /// to a valid value string.
+    DateTimeFieldsDescribeBadInput,
+    /// Whether parsing the relevant value of the target as a CSS color value succeeds.
+    RelevantValueParsesAsACSSColor,
 }
 
 /// Runs `step` for `input`, with `flag` as `step` says.
@@ -1793,9 +1812,6 @@ pub enum MediaStep {
     InvalidateStyleAfterReadyStateChange,
     /// Keeps fetching the media resource of the element once it has its first frame.
     StopSuspendingTheDownloadAfterFirstFrame,
-    /// Goes on with fetching the media resource of the element, where the resource fetch algorithm waits for an
-    /// implementation-defined event.
-    ContinueFetchingTheResourceAfterAnImplementationDefinedEvent,
     /// Whether the element has an assigned media provider object.
     /// https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
     HasAssignedMediaProviderObject,
@@ -1855,6 +1871,54 @@ pub enum MediaStep {
     ClearError,
     /// Fires an event named change at the TextTrackList of the element. Runs script.
     FireChangeAtTextTracks,
+    /// Fires the event of the MediaTask that the argument names, one that fires an event, at the element. Runs script.
+    FireEvent,
+    /// Whether the element fetches a remote media resource that is not complete yet, and that it may suspend the
+    /// download of: one that it did not play, seek or change the tracks of since it fetched the first frame.
+    RemoteFetchMaySuspend,
+    /// Whether the fetch of the remote media resource of the element that the argument names is its current one.
+    IsCurrentFetchGeneration,
+    /// Whether the node document of the element has completely loaded: its readiness is "complete".
+    NodeDocumentIsCompletelyLoaded,
+    /// Fetches the entire remote media resource of the element in a new fetch.
+    FetchTheEntireRemoteResource,
+    /// Whether the element fetches a remote media resource.
+    HasRemoteFetch,
+    /// Whether 350ms passed since the element last queued a task to fire an event named progress, or it did not yet.
+    ProgressEventIsDue,
+    /// Whether the download of the remote media resource of the element, where it has one, is suspended.
+    DownloadIsSuspended,
+    /// Notes that the element now queues a task to fire an event named progress.
+    RecordProgressEventTime,
+    /// Closes the stream of the remote media resource of the element.
+    CloseRemoteStream,
+    /// Whether the playback manager of the element, which it must have, is beginning a seek.
+    PlaybackManagerIsBeginningSeek,
+    /// Sets the timeline offset of the element to the time and date that its playback manager reports for the zero
+    /// time on the media timeline.
+    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
+    UpdateTimelineOffsetFromMediaData,
+    /// Sets the duration of the element whenever its playback manager reports a new duration.
+    FollowDurationChangesOfPlaybackManager,
+    /// For a video element, sets its videoWidth and videoHeight attributes from its selected video track, where it has
+    /// one.
+    SetVideoDimensionsFromSelectedVideoTrack,
+    /// Enables the first audio track of the element, where none of its audio tracks is enabled. Runs script.
+    EnableAnAudioTrackIfNoneIsEnabled,
+    /// Selects the first video track of the element, where none of its video tracks is selected. Runs script.
+    SelectAVideoTrackIfNoneIsSelected,
+    /// Starts the playback manager of the element, which it must have.
+    StartPlaybackManager,
+    /// Whether the node document of the element is fully active, and its observers have not yet been told otherwise.
+    NodeDocumentIsFullyActiveForItsObservers,
+    /// Whether the element delays the load event of its node document.
+    /// https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
+    IsDelayingTheLoadEvent,
+    /// Whether a MediaSource is attached to the element.
+    HasAttachedMediaSource,
+    /// Whether the element has a playback manager whose playback state may still change from the media data it was
+    /// given.
+    PlaybackStateIsUnsettled,
 }
 
 /// Runs `step` for `element`, a media element, with `argument` where it takes one, and answers what the step asks, or
@@ -1875,6 +1939,10 @@ pub enum MediaPosition {
     CurrentPlaybackPosition,
     /// https://html.spec.whatwg.org/multipage/media.html#earliest-possible-position
     EarliestPossiblePosition,
+    /// The earliest possible position that the playback manager of the element, which it must have, reports.
+    PlaybackManagerEarliestPossiblePosition,
+    /// The duration that the playback manager of the element, which it must have, reports.
+    PlaybackManagerDuration,
 }
 
 /// The position `position` of `element`, a media element, in seconds.
@@ -1905,6 +1973,9 @@ pub enum MediaTask {
     FireSeeking,
     FireVolumechange,
     FireWaiting,
+    FireError,
+    FireProgress,
+    FireSuspend,
     /// Fires an event named timeupdate at the element.
     TimeUpdate,
     /// Takes the pending play promises of the element as the task is queued, and resolves them.
@@ -1939,6 +2010,17 @@ pub enum MediaTask {
     /// Resumes the resource selection algorithm, which the argument names, where it still waits, which
     /// rust_html_media_element_task_ran() runs.
     ResumeWaitingSourceSelection,
+    /// Sets the networkState of the element to NETWORK_LOADING as new media data arrived, unless an error was set or
+    /// the download was suspended since, which rust_html_media_element_task_ran() runs.
+    SetNetworkStateToLoadingForMediaData,
+    /// Fires an event named suspend at the element where its resource fetch algorithm still waits for an
+    /// implementation-defined event in the fetch that the argument names, which rust_html_media_element_task_ran()
+    /// runs.
+    FireSuspendWhileWaitingForAnImplementationDefinedEvent,
+    /// Stops delaying the load event where the resource fetch algorithm of the element still waits for an
+    /// implementation-defined event in the fetch that the argument names, which rust_html_media_element_task_ran()
+    /// runs.
+    StopDelayingTheLoadEventWhileWaitingForAnImplementationDefinedEvent,
 }
 
 /// Queues a media element task given `element`, a media element, to run the steps of `task`, with `argument` for steps
@@ -1955,6 +2037,128 @@ pub(crate) fn queue_media_element_task(
 ) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.queue_media_element_task)(element, task, argument) }
+}
+
+/// What the playback manager of `element`, a media element that has one, has buffered at and after the current
+/// playback position.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn media_buffered_ahead(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaBufferedAhead {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.media_buffered_ahead)(element) }
+}
+
+/// Sets the error attribute of `element`, a media element, to the result of creating a MediaError with `code` and
+/// `message`, a borrowed string.
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_media_error(main_thread: &mut MainThread<'_>, element: NodeRef, code: u8, message: usize) {
+    // SAFETY: The callback is called on the main thread with a live element, and the caller keeps the string alive.
+    unsafe { (hooks(main_thread).element_steps.set_media_error)(element, code, message) }
+}
+
+/// A step that C++ takes for a script element, whose parser document, preparation-time document, script text and result
+/// C++ keeps, see [`script_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptStep {
+    /// Whether the element is in the shadow tree of a use element, or of an element in such a tree.
+    IsInAUseElementShadowTree,
+    /// Sets the parser document of the element to the node, or to null.
+    /// https://html.spec.whatwg.org/multipage/scripting.html#parser-document
+    SetParserDocument,
+    /// Prepares the script text of the element, and answers whether that threw no exception. Runs script.
+    /// https://www.w3.org/TR/trusted-types/#prepare-script-text
+    PrepareScriptText,
+    /// Whether the script text of the element is the empty string.
+    ScriptTextIsEmpty,
+    /// Whether the element has a src content attribute, or for an SVG script element, an href attribute.
+    HasSourceAttribute,
+    /// Whether the string is a JavaScript MIME type essence match.
+    /// https://mimesniff.spec.whatwg.org/#javascript-mime-type-essence-match
+    IsJavaScriptMimeTypeEssenceMatch,
+    /// Whether the string, with leading and trailing ASCII whitespace stripped, is a JavaScript MIME type essence
+    /// match.
+    IsJavaScriptMimeTypeEssenceMatchOnceStripped,
+    /// Sets the preparation-time document of the element to the node.
+    /// https://html.spec.whatwg.org/multipage/scripting.html#preparation-time-document
+    SetPreparationTimeDocument,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+    IsScriptingDisabled,
+    /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
+    /// for the element, "script" and its script text.
+    InlineBehaviorIsBlockedByContentSecurityPolicy,
+    /// Queues an element task on the DOM manipulation task source given the element to fire an event named error at
+    /// it.
+    QueueErrorEventTask,
+    /// Whether the value of the src attribute of the element is the empty string.
+    SourceAttributeIsEmpty,
+    /// Runs steps 5 to 11 of preparing the element, which has a src attribute: encoding-parses its URL, and where that
+    /// does not fail, delays the load event and fetches the script. Answers false where the URL is failure.
+    FetchExternalScript,
+    /// Creates a classic script from the script text of the element, and marks the element as ready given it.
+    CreateInlineClassicScript,
+    /// Fetches an inline module script graph from the script text of the element.
+    FetchInlineModuleScriptGraph,
+    /// Creates an import map parse result from the script text of the element, and marks the element as ready given
+    /// it.
+    CreateImportMapParseResult,
+    /// Appends the element to the set of scripts that will execute as soon as possible of its preparation-time
+    /// document.
+    AppendToScriptsThatWillExecuteAsSoonAsPossible,
+    /// Appends the element to the list of scripts that will execute in order as soon as possible of its
+    /// preparation-time document.
+    AppendToScriptsThatWillExecuteInOrderAsSoonAsPossible,
+    /// Appends the element to the list of scripts that will execute when its parser document has finished parsing.
+    AppendToScriptsThatWillExecuteWhenParsingHasFinished,
+    /// Sets the pending parsing-blocking script of the parser document of the element to the element.
+    SetPendingParsingBlockingScript,
+    /// https://html.spec.whatwg.org/multipage/dom.html#block-rendering
+    BlockRendering,
+    /// Whether the result of the element is "uninitialized".
+    ResultIsUninitialized,
+    /// Whether the parser document of the element has a style sheet that is blocking scripts.
+    ParserDocumentHasAStyleSheetThatIsBlockingScripts,
+    /// Whether the preparation-time document of the element is the node.
+    PreparationTimeDocumentIs,
+    /// https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
+    UnblockRendering,
+    /// Whether the result of the element is null.
+    ResultIsNull,
+    /// Fires an event named error at the element. Runs script.
+    FireErrorEvent,
+    /// Fires an event named load at the element. Runs script.
+    FireLoadEvent,
+    /// Increments the ignore-destructive-writes counter of the node, a document.
+    IncrementIgnoreDestructiveWritesCounter,
+    /// Decrements the ignore-destructive-writes counter of the node, a document.
+    DecrementIgnoreDestructiveWritesCounter,
+    /// Runs the classic script that is the result of the element, with the currentScript attribute of the node, its
+    /// document, set as the "classic" case of executing the element says. Runs script.
+    RunClassicScript,
+    /// Runs the module script that is the result of the element. Runs script.
+    RunModuleScript,
+    /// Registers an import map given the relevant global object of the element and its result.
+    RegisterImportMap,
+}
+
+/// Runs `step` for `element`, a script element, with `node` and `string`, a borrowed string, as `step` says, and
+/// answers what the step asks, or false.
+///
+/// Can allocate. Runs no script but where the step says so.
+#[inline]
+pub(crate) fn script_step(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    step: ScriptStep,
+    node: Option<NodeRef>,
+    string: usize,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with live nodes and a live string.
+    unsafe { (hooks(main_thread).element_steps.script_step)(element, step, node.into(), string) }
 }
 
 /// Runs `step` for `element`, which `source`, a source element, affects, and returns whether the step holds, for a step
@@ -2835,9 +3039,10 @@ pub(crate) fn event_handler_content_attribute_changed(
     }
 }
 
-/// The local names of the HTML elements that Rust creates through [`create_html_element`]: those that the methods of
-/// tables, table sections and rows create, the option elements that an HTMLOptionsCollection appends, and the br
-/// elements of a rendered text fragment.
+/// The names of the elements that Rust creates through [`create_html_element`]: those that the methods of tables, table
+/// sections and rows create, the option elements that an HTMLOptionsCollection appends, the br elements of a rendered
+/// text fragment, and the title elements, in the HTML namespace or the SVG one, that the title setter of a document
+/// creates.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreatedElementName {
@@ -2849,6 +3054,9 @@ pub enum CreatedElementName {
     Td,
     Option,
     Br,
+    Title,
+    /// A title element in the SVG namespace.
+    SvgTitle,
 }
 
 /// The result of creating an element given the node document `document`, the local name `name` and the HTML namespace,
@@ -2865,6 +3073,16 @@ pub(crate) fn create_html_element(
 ) -> NodeRef {
     // SAFETY: The callback is called on the main thread with a live document.
     unsafe { (hooks(main_thread).element_steps.create_html_element)(document, name) }
+}
+
+/// String replaces all with the string `value` within `element`, an SVG title element, which C++ does, telling the page
+/// of the title once rather than as each step changes the element's children.
+///
+/// Allocates. Runs no script.
+#[inline]
+pub(crate) fn svg_title_element_set_text(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString) {
+    // SAFETY: The callback is called on the main thread with a live SVG title element and a live string.
+    unsafe { (hooks(main_thread).element_steps.svg_title_element_set_text)(element, value.raw()) }
 }
 
 /// Tells the page of the theme color of `document`, which the meta elements named theme-color give.
@@ -3171,8 +3389,8 @@ pub(crate) fn run_removing_steps(
 
 /// Step 3 of adopting `node`, which has no parent, into `document`, which is not `old_document`, its node document
 /// before the adoption: runs the steps for each of its shadow-including inclusive descendants, and moves what the
-/// systems whose state C++ keeps keep for the subtree, such as adopted style sheets, and the document registries
-/// of NodeIterators and live ranges, from `old_document` to `document`.
+/// systems whose state C++ keeps keep for the subtree, such as adopted style sheets, and the document registry of
+/// live ranges, from `old_document` to `document`.
 /// https://dom.spec.whatwg.org/#concept-node-adopt
 ///
 /// Can run script, allocate and change the tree.
@@ -3299,21 +3517,6 @@ pub(crate) fn range_boundary_points_set(main_thread: &mut MainThread<'_>, range:
 pub(crate) fn range_collapsed(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
     // SAFETY: The callback is called on the main thread with a live range.
     unsafe { (hooks(main_thread).range_collapsed)(range) }
-}
-
-/// Calls `filter`, a DOM::TraversalFilter, with `node`: the user object operation "acceptNode" of a traverser's
-/// filter, step 6 of filtering. Answers the result, or that it threw, in which case C++ keeps the exception.
-/// https://dom.spec.whatwg.org/#concept-node-filter
-///
-/// Can run script, allocate and change the tree.
-#[inline]
-pub(crate) fn call_node_filter(
-    main_thread: &mut MainThread<'_>,
-    filter: NonNull<c_void>,
-    node: NodeRef,
-) -> NodeFilterCall {
-    // SAFETY: The callback is called on the main thread with a live filter and node.
-    unsafe { (hooks(main_thread).call_node_filter)(filter.as_ptr(), node) }
 }
 
 /// Whether the filter that C++ keeps for `collection` matches `node`.
@@ -3573,6 +3776,13 @@ pub(crate) fn attribute_changed(
 pub(crate) fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).synchronize_style_attribute)(element) }
+}
+
+/// Makes `element`'s NamedNodeMap, which holds the Attr nodes of its attributes, where it has none.
+#[inline]
+pub(crate) fn ensure_attribute_map(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).ensure_attribute_map)(element) }
 }
 
 /// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation

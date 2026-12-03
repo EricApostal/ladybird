@@ -116,10 +116,6 @@
     "libyuv",
     "llvm-libc",
     {
-      "name": "mman",
-      "platform": "windows"
-    },
-    {
       "name": "mimalloc",
       "features": [
         "secure"
@@ -450,10 +446,6 @@
     {
       "name": "mimalloc",
       "version": "2.2.7#1"
-    },
-    {
-      "name": "mman",
-      "version": "git-f5ff813#5"
     },
     {
       "name": "nghttp2",

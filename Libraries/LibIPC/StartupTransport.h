@@ -14,6 +14,8 @@
 
 #if defined(AK_OS_IOS)
 #    include <LibCore/MachPort.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <LibCore/Handle.h>
 #endif
 
 namespace IPC {
@@ -29,7 +31,7 @@ void set_startup_transport_ports(Core::MachPort receive_right, Core::MachPort se
 #endif
 
 #if defined(AK_OS_WINDOWS)
-ErrorOr<int> take_over_startup_descriptor();
+ErrorOr<Core::Handle> take_over_startup_descriptor();
 
 // Takes over the line to the Browser's handle broker, if this process was spawned with one and has not taken it over
 // yet. A process that enters a sandbox does this first, because from then on the broker is how it gets its pipes, and

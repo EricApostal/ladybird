@@ -30,10 +30,12 @@ from typing import TextIO
 from typing import Tuple
 
 from Generators.libweb_bindings.context import GenerationContext
+from Generators.libweb_bindings.cpp_types import is_string_type
 from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.json_conversions import write_rust_dictionary_json_conversions
 from Generators.libweb_bindings.operations import idl_type_is_json_type
 from Generators.libweb_bindings.operations import operation_is_default_to_json
+from Generators.libweb_bindings.rust_event_handlers import write_rust_event_handler_attributes
 from Generators.libweb_bindings.rust_members import RustAttribute
 from Generators.libweb_bindings.rust_members import RustConstructor
 from Generators.libweb_bindings.rust_members import RustIndexedPropertyGetter
@@ -67,11 +69,13 @@ from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import cpp_ancestor
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
 from Generators.libweb_bindings.rust_types import dom_node_handles
+from Generators.libweb_bindings.rust_types import global_scope_event_target_flag
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_dom_node_handle_union
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_promise_type
+from Generators.libweb_bindings.rust_types import is_sequence_of_cells
 from Generators.libweb_bindings.rust_types import node_class_name
 from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import rust_implemented_members
@@ -85,6 +89,7 @@ from Generators.libweb_bindings.wrappers import wrapper_host_class_name
 from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import Attribute
+from Utils.webidl_parser import IDLParameterizedType
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import Module
 from Utils.webidl_parser import OperationParameter
@@ -875,12 +880,15 @@ def implementation_method_signatures(
             )
         if attribute.setter_method is not None:
             attribute_type = rust_type(attribute.attribute.type, context, what)
+            if is_sequence_of_cells(attribute.attribute.type, context):
+                assert isinstance(attribute.attribute.type, IDLParameterizedType)
+                attribute_type = f"MarkedVec<'_, {rust_type(attribute.attribute.type.parameters[0], context, what)}>"
             signatures.append(
                 f"fn {attribute.setter_method}(&self, cx: &mut CallContext, value: {attribute_type}) -> "
                 "WebIdlResult<()>"
             )
+    written_methods = set()
     for operation_set in members.operation_sets:
-        written_methods = set()
         for overload in operation_set.overloads:
             if overload.is_default_to_json or overload.method in written_methods:
                 continue
@@ -1015,12 +1023,17 @@ def write_rust_collection_declaration(
     what = f"the value type of the declaration of {interface.name}"
     if members.setlike is not None:
         conversion = rust_to_idl_value(members.setlike.value_type, {}, "value", "value", context, what)
+        # NB: The value of a string type is the JS string of the converted string, and that of an interface type is the
+        #     object itself.
+        if is_string_type(members.setlike.value_type.name):
+            converted_value = f"Ok(Value::from_string(libjs_rust::api::PrimitiveString::create(vm, {conversion}?)))"
+        else:
+            converted_value = f"{conversion}?;\n            Ok(value)"
         out.write(
             f"""
     impl crate::bindings::setlike::SetlikeDeclaration for Implementation {{
-        fn check_value(vm: &Vm, value: Value) -> ThrowCompletionOr<()> {{
-            {conversion}?;
-            Ok(())
+        fn convert_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Value> {{
+            {converted_value}
         }}
     }}
 """
@@ -1239,8 +1252,9 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         sequence_from_js, sequence_to_js, to_array_buffer_view, to_boolean, to_buffer_source, to_byte_string, to_cpp_interface,
         to_cpp_interface_in_union, to_dom_string,
         to_dom_string_treating_null_as_empty, to_double, to_float, to_long, to_long_enforcing_range, to_long_long,
-        to_long_long_clamping, to_long_long_enforcing_range, to_object, to_promise, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_long_clamping, to_long_long_enforcing_range, to_object, to_octet, to_promise, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
+        to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
         window_proxy_from_object, window_proxy_to_js,
@@ -1251,7 +1265,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         define_indexed_properties_iterator,
         define_interface_object_properties, define_operation, define_to_string_tag, define_unimplemented_property,
         define_value_iterator_properties, entry_point_arguments, implementation_if, implementation_of,
-        SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
+        navigator_compatibility_mode_is, NavigatorCompatibilityMode, SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
         realm_is_window, set_dictionary_member, set_interface_prototype_object_prototype, this_cpp_object, this_object,
         to_interface,
     };
@@ -1265,7 +1279,11 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         values,
     };
     use crate::bindings::callback::{CallbackFunction, CallbackInterface, CallbackInterfaceObject, PromiseCallbackFunction};
-    use crate::bindings::dom_event_target::{DomEventTarget, this_event_target};
+    use crate::bindings::dom_event_target::{DomEventTarget, this_event_target, this_global_scope, this_window};
+    use libweb_rust::dom::event_target::{
+        EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE,
+        EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
+    };
     use crate::bindings::dom_node::{DomNode, this_node, to_dom_node};
     use crate::bindings::dom_range::{DomRange, this_range, to_dom_range};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
@@ -1374,6 +1392,10 @@ def write_rust_attributes(
             write_rust_attribute_setter(out, context, interface, attribute)
         elif attribute.put_forwards is not None:
             write_rust_put_forwards_setter(out, attribute, implementation_is_rust_interface)
+        elif attribute.is_replaceable:
+            write_rust_replaceable_setter(out, attribute, implementation_is_rust_interface)
+        elif attribute.is_legacy_lenient_setter:
+            write_rust_legacy_lenient_setter(out, attribute, implementation_is_rust_interface)
 
 
 def write_rust_interface(
@@ -1527,8 +1549,7 @@ def write_rust_interface(
             )
             defined_property_names.append(name)
             continue
-        has_setter = not attribute.attribute.readonly or attribute.put_forwards is not None
-        setter = f"raw_native!({attribute.setter_function})" if has_setter else "None"
+        setter = f"raw_native!({attribute.setter_function})" if attribute.has_setter else "None"
         definition = f'define_attribute(vm, realm, prototype, "{name}", {getter}, {setter});'
         out.write(
             member_exposure_definition(
@@ -2521,7 +2542,13 @@ def write_rust_attribute_setter(
     name = attribute.attribute.name
     what = f"{interface.name}.{name}"
     conversion = rust_to_idl_value(
-        attribute.attribute.type, attribute.attribute.extended_attributes, "value", name, context, what
+        attribute.attribute.type,
+        attribute.attribute.extended_attributes,
+        "value",
+        name,
+        context,
+        what,
+        keeps_cells_alive=is_sequence_of_cells(attribute.attribute.type, context),
     )
     if context.enumeration(attribute.attribute.type) is not None:
         # NB: The setter of an attribute of an enumeration type ignores a value that is not one of the enumeration's,
@@ -2584,6 +2611,55 @@ def write_rust_put_forwards_setter(
             value,
             ShouldThrowExceptions::No,
         )?;
+        Ok(Value::UNDEFINED)
+    }}
+"""
+    )
+
+
+def write_rust_replaceable_setter(
+    out: TextIO, attribute: RustAttribute, implementation_is_rust_interface: bool
+) -> None:
+    """The native function of the setter of a read only [Replaceable] attribute, which creates an own data property of
+    the this value with the attribute's identifier: https://webidl.spec.whatwg.org/#dfn-attribute-setter"""
+    name = attribute.attribute.name
+    this_check = (
+        f'this_object(vm, Implementation::wrapper_class(), Implementation::NAME, "{name}", SecurityCheckType::Setter)?;'
+    )
+    if not implementation_is_rust_interface:
+        this_check = f'this_implementation(vm, "{name}", SecurityCheckType::Setter)?;'
+    out.write(
+        f"""
+    fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
+        let value = vm.argument(0);
+        {this_check}
+        let this_value = vm.this_value();
+        let object = match this_value.is_nullish() {{
+            true => vm.current_realm().expect("a native function runs in a realm").global_object(),
+            false => this_value.as_object(),
+        }};
+        object.create_data_property_or_throw(vm, &PropertyKey::from_utf8("{name}"), value)?;
+        Ok(Value::UNDEFINED)
+    }}
+"""
+    )
+
+
+def write_rust_legacy_lenient_setter(
+    out: TextIO, attribute: RustAttribute, implementation_is_rust_interface: bool
+) -> None:
+    """The native function of the setter of a read only [LegacyLenientSetter] attribute, which does nothing once it
+    checks the this value: https://webidl.spec.whatwg.org/#dfn-attribute-setter"""
+    name = attribute.attribute.name
+    this_check = (
+        f'this_object(vm, Implementation::wrapper_class(), Implementation::NAME, "{name}", SecurityCheckType::Setter)?;'
+    )
+    if not implementation_is_rust_interface:
+        this_check = f'this_implementation(vm, "{name}", SecurityCheckType::Setter)?;'
+    out.write(
+        f"""
+    fn {attribute.setter_function}(vm: &Vm) -> ThrowCompletionOr<Value> {{
+        {this_check}
         Ok(Value::UNDEFINED)
     }}
 """
@@ -2768,8 +2844,9 @@ pub(crate) mod definitions {
         sequence_to_js, throw_no_union_types_matched, to_array_buffer_view, to_boolean, to_buffer_source,
         to_byte_string, to_cpp_interface, to_cpp_interface_in_union,
         to_dom_string, to_dom_string_treating_null_as_empty, to_double, to_enumeration_value, to_float, to_long,
-        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_shared_array_buffer, to_short, to_typed_array,
+        to_long_enforcing_range, to_long_long, to_long_long_enforcing_range, to_object, to_octet, to_shared_array_buffer, to_short, to_typed_array,
         to_unrestricted_double, to_unrestricted_float, to_unsigned_long, to_unsigned_long_clamping, to_unsigned_short,
+        to_unsigned_short_clamping,
         to_unsigned_long_enforcing_range,
         to_unsigned_long_long, to_unsigned_long_long_enforcing_range, to_usv_string, to_window_proxy,
         window_proxy_from_object, window_proxy_to_js,
@@ -2835,6 +2912,7 @@ def write_rust_bindings(
     write_rust_serializable_dispatch(out, intrinsics, values)
     write_rust_wrap_for_cpp(out, context, usage)
     write_rust_reflected_attributes(out, context)
+    write_rust_event_handler_attributes(out, context)
 
 
 def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -2846,6 +2924,7 @@ def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext,
         node_class_name(interface, context) is not None
         or range_interface_name(interface, context) is not None
         or interface.name == "EventTarget"
+        or global_scope_event_target_flag(interface) is not None
     ):
         with dom_node_handles():
             write_rust_members_of_cpp_interface_with_handles(out, context, interface)
@@ -2863,11 +2942,12 @@ def write_rust_members_of_cpp_interface_with_handles(
     node_class = node_class_name(interface, context)
     range_interface = range_interface_name(interface, context)
     is_event_target = interface.name == "EventTarget"
+    global_scope_flag = global_scope_event_target_flag(interface)
     if node_class is not None:
         this_type = "DomNode"
     elif range_interface is not None:
         this_type = "DomRange"
-    elif is_event_target:
+    elif is_event_target or global_scope_flag is not None:
         this_type = "DomEventTarget"
     else:
         this_type = "CppInterface"
@@ -2886,6 +2966,30 @@ def write_rust_members_of_cpp_interface_with_handles(
         let (target, realm) = this_event_target(vm, identifier, check_type)?;
         Ok((target, CallContext::new(vm, realm)))
     }
+"""
+    elif interface.name == "Window":
+        this_implementation = """    /// The Window that an attribute or an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomEventTarget, CallContext<'vm>)> {
+        let (window, realm) = this_window(vm, identifier, check_type)?;
+        Ok((window, CallContext::new(vm, realm)))
+    }
+"""
+    elif global_scope_flag is not None:
+        this_implementation = f"""    /// The global scope that an attribute or an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        _identifier: &str,
+        _check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomEventTarget, CallContext<'vm>)> {{
+        let (global_scope, realm) = this_global_scope(vm, {global_scope_flag}, "{interface.namespaced_name}")?;
+        Ok((global_scope, CallContext::new(vm, realm)))
+    }}
 """
     elif range_interface is not None:
         this_implementation = f"""    /// The range that an attribute or an operation runs on, and the context it runs in.
@@ -2956,8 +3060,7 @@ def write_rust_members_of_cpp_interface_with_handles(
         elif attribute.is_cached:
             definition = f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
         else:
-            has_setter = not attribute.attribute.readonly or attribute.put_forwards is not None
-            setter = f"raw_native!({attribute.setter_function})" if has_setter else "None"
+            setter = f"raw_native!({attribute.setter_function})" if attribute.has_setter else "None"
             definition = f'define_attribute(vm, realm, prototype, "{name}", {getter}, {setter});'
         out.write(
             f"""
@@ -3134,6 +3237,11 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
         if "ImplementedIn" in member.extended_attributes:
             fail(member.name, "the Rust bindings implement no static member of an interface implemented in C++ yet")
     has_default_to_json = any(operation_is_default_to_json(operation) for operation in interface.regular_operations)
+    mixin_member_names = {
+        member.name
+        for mixin in context.mixins.values()
+        for member in mixin.regular_attributes + mixin.regular_operations
+    }
     rust_operation_names = set()
     for member in interface.regular_attributes + interface.regular_operations:
         implemented_in = member.extended_attributes.get("ImplementedIn")
@@ -3145,9 +3253,14 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
         if implemented_in != "Rust":
             fail(member.name, "the only value is Rust")
         if is_implemented_in_rust(interface):
+            # NB: A member of a mixin is [ImplementedIn=Rust] for the C++ interfaces that include the mixin.
+            if member.name in mixin_member_names:
+                continue
             fail(member.name, "the interface is implemented in Rust as a whole")
-        if interface.is_namespace or "Global" in interface.extended_attributes:
-            fail(member.name, "the interface is a namespace or a global interface")
+        if interface.is_namespace:
+            fail(member.name, "the interface is a namespace")
+        if "Global" in interface.extended_attributes and global_scope_event_target_flag(interface) is None:
+            fail(member.name, "the Rust bindings implement no member of this global interface yet")
         if "LegacyUnforgeable" in member.extended_attributes:
             fail(member.name, "it is [LegacyUnforgeable]")
         if isinstance(member, Attribute) and has_default_to_json:

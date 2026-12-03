@@ -7,6 +7,7 @@
 //! The steps of HTML elements that Rust runs, see dom/element_steps.rs.
 
 pub(crate) mod accessible_name;
+pub(crate) mod all_collection;
 pub(crate) mod aria_role;
 pub(crate) mod attr_associated;
 pub(crate) mod attribute_change_steps;
@@ -39,10 +40,13 @@ pub(crate) mod input_state;
 pub(crate) mod label;
 pub(crate) mod legend;
 pub(crate) mod link;
+pub(crate) mod location;
 pub(crate) mod map;
 pub(crate) mod media;
+pub(crate) mod media_data;
 pub(crate) mod meta;
 pub(crate) mod microsyntaxes;
+pub(crate) mod named_properties;
 pub(crate) mod offset_parent;
 pub(crate) mod option;
 pub(crate) mod options_collection;
@@ -50,6 +54,7 @@ pub(crate) mod output;
 pub(crate) mod popover;
 pub(crate) mod presentational_hints;
 pub(crate) mod radio_button_group;
+pub(crate) mod script;
 pub(crate) mod scroll_into_view;
 pub(crate) mod select;
 pub(crate) mod selected_content;

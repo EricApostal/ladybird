@@ -40,15 +40,28 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "AttributeCallbackName",
     "CachedAccessor",
     "CEReactions",
+    # NB: The setter converts the value of an attribute of an integer type with [Clamp] or [EnforceRange] as it does a
+    #     parameter with it.
+    "Clamp",
     "DirectGetter",
+    "EnforceRange",
     "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: A member of a mixin is [ImplementedIn=Rust] for the C++ interfaces that include the mixin, which says nothing
+    #     more for an interface implemented in Rust.
+    "ImplementedIn",
     "LegacyNullToEmptyString",
+    # NB: The member is exposed only in that navigator compatibility mode.
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
     "PutForwards",
+    # NB: The setter of a read only [LegacyLenientSetter] attribute does nothing once it checks the this value.
+    "LegacyLenientSetter",
+    # NB: The setter of a read only [Replaceable] attribute defines an own data property on the this value.
+    "Replaceable",
     "ReturnsJSValue",
     "SameObject",
     "SecureContext",
@@ -63,6 +76,9 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: See SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES.
+    "ImplementedIn",
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
     "SameObject",
@@ -83,11 +99,20 @@ MEMBER_EXPOSURE_CONDITIONS = {
 
 
 def member_exposure_condition(extended_attributes: dict) -> Optional[str]:
-    """The condition on the realm under which a member is exposed, if it names the globals that expose it."""
+    """The condition on the realm under which a member is exposed, if it names the globals that expose it or the
+    navigator compatibility mode that exposes it."""
+    conditions = []
     exposure = extended_attributes.get("Exposed")
-    if exposure is None:
+    if exposure is not None:
+        condition = MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+        if condition is not None:
+            conditions.append(condition)
+    mode = extended_attributes.get("NavigatorCompatibilityMode")
+    if mode is not None:
+        conditions.append(f"navigator_compatibility_mode_is(NavigatorCompatibilityMode::{mode})")
+    if not conditions:
         return None
-    return MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+    return " && ".join(conditions)
 
 
 def experimental_member_name(interface: Interface, member_name: str, extended_attributes: dict) -> Optional[str]:
@@ -123,6 +148,29 @@ class RustAttribute:
         return self.attribute.extended_attributes.get("PutForwards")
 
     @property
+    def is_replaceable(self) -> bool:
+        """Whether the setter of the read only attribute replaces it with an own data property of the this value:
+        [Replaceable], https://webidl.spec.whatwg.org/#Replaceable"""
+        return self.attribute.readonly and "Replaceable" in self.attribute.extended_attributes
+
+    @property
+    def is_legacy_lenient_setter(self) -> bool:
+        """Whether the read only attribute has a setter that does nothing once it checks the this value:
+        [LegacyLenientSetter], https://webidl.spec.whatwg.org/#LegacyLenientSetter"""
+        return self.attribute.readonly and "LegacyLenientSetter" in self.attribute.extended_attributes
+
+    @property
+    def has_setter(self) -> bool:
+        """Whether the attribute has a setter, which a read only attribute has only where an extended attribute gives it
+        one."""
+        return (
+            not self.attribute.readonly
+            or self.put_forwards is not None
+            or self.is_replaceable
+            or self.is_legacy_lenient_setter
+        )
+
+    @property
     def is_cached(self) -> bool:
         """Whether the getter returns the same value for as long as the object lives, which the engine then caches on
         the object: [CachedAccessor]."""
@@ -138,10 +186,11 @@ class RustAttribute:
 
     @property
     def function_stem(self) -> str:
-        """What the generated native functions are named after. [AttributeCallbackName] tells apart the attributes that
-        name the same methods."""
+        """What the generated native functions are named after: the identifier of the attribute, which several
+        attributes that name the same method with [ImplementedAs] do not share. [AttributeCallbackName] tells apart the
+        attributes whose identifiers are the same Rust identifier."""
         callback_name = self.attribute.extended_attributes.get("AttributeCallbackName")
-        return callback_name or generated_function_stem(self.getter_method)
+        return callback_name or generated_function_stem(rust_identifier(self.attribute.name))
 
     @property
     def getter_function(self) -> str:
@@ -178,7 +227,12 @@ class RustOperation:
         """The generated function of the steps of the operation, when the operation is one of several overloads that
         the function of the prototype chooses between."""
         suffix = f"_{len(self.operation.parameters)}" if self.omitted_parameter is not None else ""
-        return f"{generated_function_stem(self.method)}{suffix}_steps"
+        stem = generated_function_stem(rust_identifier(self.operation.name))
+        method_stem = generated_function_stem(self.method)
+        # NB: The overloads of several operations can name the same methods with [ImplementedAs].
+        if not method_stem.startswith(stem):
+            method_stem = f"{stem}_as_{method_stem}"
+        return f"{method_stem}{suffix}_steps"
 
 
 @dataclass
@@ -187,11 +241,14 @@ class RustOperationSet:
 
     name: str
     overloads: List[RustOperation]
+    # NB: A static operation can share its identifier with a regular one, so its function is named apart.
+    is_static: bool = False
 
     @property
     def function(self) -> str:
-        """The generated native function that the prototype holds."""
-        return f"{generated_function_stem(rust_identifier(self.name))}_function"
+        """The generated native function that the prototype or the interface object holds."""
+        prefix = "static_" if self.is_static else ""
+        return f"{prefix}{generated_function_stem(rust_identifier(self.name))}_function"
 
     @property
     def length(self) -> int:
@@ -708,7 +765,7 @@ def rust_members(interface: Interface) -> RustMembers:
                     overload.omitted_parameter = long_parameters[index]
                     overload.omitted_parameter_index = index
                     overload.implementation_parameters = long_parameters
-            sets.append(RustOperationSet(name, overloads))
+            sets.append(RustOperationSet(name, overloads, is_static=static))
         if static and any("FIXME" in operation.extended_attributes for operation in operations_of_interface):
             fail("it has static operations marked [FIXME], which the Rust bindings do not record yet")
         if not static:
@@ -739,11 +796,18 @@ def rust_members(interface: Interface) -> RustMembers:
         attribute.setter_method for attribute in members.attributes if attribute.setter_method is not None
     )
     methods = sorted(attribute_methods)
-    methods.extend(
-        method
-        for operation_set in members.operation_sets + members.static_operation_sets
-        for method in {overload.method for overload in operation_set.overloads if not overload.is_default_to_json}
-    )
+    # NB: An operation that acts as another, like Window.scrollTo() and scroll(), names its methods with [ImplementedAs].
+    for sets in (members.operation_sets, members.static_operation_sets):
+        methods.extend(
+            sorted(
+                {
+                    overload.method
+                    for operation_set in sets
+                    for overload in operation_set.overloads
+                    if not overload.is_default_to_json
+                }
+            )
+        )
     if members.stringifier is not None and members.stringifier.defines_method:
         methods.append(members.stringifier.method)
     if members.indexed_property_getter is not None:

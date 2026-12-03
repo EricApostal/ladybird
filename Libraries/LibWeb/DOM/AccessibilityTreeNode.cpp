@@ -11,7 +11,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Font/Font.h>
-#include <LibWeb/ARIA/AriaData.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -72,6 +71,19 @@ static float glyph_advance(Gfx::Font const& font, u32 code_point)
 {
     auto string = Utf16String::from_code_point(code_point);
     return font.width(string.utf16_view());
+}
+
+static Optional<ARIA::AriaLive> parse_aria_live(Optional<Utf16String> const& value)
+{
+    if (!value.has_value())
+        return {};
+    if (value->utf16_view() == u"assertive"sv)
+        return ARIA::AriaLive::Assertive;
+    if (value->utf16_view() == u"off"sv)
+        return ARIA::AriaLive::Off;
+    if (value->utf16_view() == u"polite"sv)
+        return ARIA::AriaLive::Polite;
+    return {};
 }
 
 static String aria_live_name(ARIA::AriaLive live)
@@ -696,9 +708,9 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // element's own implicit role.
             auto role = element.role_or_default();
             if (role.has_value() && !ARIA::is_abstract_role(*role))
-                node_data.role = ARIA::role_name(*role).to_utf8();
+                node_data.role = ARIA::role_name(*role);
             else if (is_frame_element(element))
-                node_data.role = "iframe"_string;
+                node_data.role = "iframe"_utf16_fly_string;
 
             // While an assistive technology consumes the tree, it's rebuilt after every change to the page, so keep each
             // element's name and description from one build to the next until a change could alter them.
@@ -742,7 +754,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // Blink and Gecko instead pass an unknown value through as the platform's live attribute for the AT to judge
             // (AXObject::LiveRegionStatus(), nsAccUtils::SetLiveContainerAttributes()) — an attribute our bridges don't
             // expose. Here the value only decides whether a change is announced, and at which priority.
-            auto live = ARIA::AriaData::parse_aria_live(element.aria_live());
+            auto live = parse_aria_live(element.aria_live());
             if (!live.has_value() && role.has_value())
                 live = ARIA::implicit_aria_live_for_role(*role);
             if (live.has_value())
@@ -1040,7 +1052,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
         } else if (value()->is_text()) {
             auto const& text_node = static_cast<DOM::Text const&>(*value());
             node_data.id = static_cast<i64>(text_node.unique_id().value());
-            node_data.role = "text leaf"_string;
+            node_data.role = "text leaf"_utf16_fly_string;
             node_data.name = text_node.data().to_utf8();
 
             // A text leaf's box is the union of its rendered lines, set below once those are known. Until then — and for
@@ -1060,7 +1072,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                     Gfx::Font const* font = nullptr;
                     if (auto layout = parent->layout_node(read)) {
                         font = &layout->first_available_font();
-                        text_style.font_family = font->family().to_string();
+                        text_style.font_family = MUST(font->family().view().to_utf8());
                     }
                     text_style.font_size = MUST(String::formatted("{}", font_values->font_size.to_double()));
                     text_style.font_weight = MUST(String::formatted("{}", font_values->font_weight));

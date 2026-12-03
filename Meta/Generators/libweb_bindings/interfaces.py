@@ -23,6 +23,8 @@ from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.named_and_indexed_properties import interface_supports_named_properties
 from Generators.libweb_bindings.named_and_indexed_properties import legacy_platform_object_info_functions
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
+from Generators.libweb_bindings.rust_event_handlers import DEFINE_EVENT_HANDLER_ATTRIBUTE_DECLARATION
+from Generators.libweb_bindings.rust_event_handlers import is_event_handler_in_rust
 from Generators.libweb_bindings.rust_reflection import DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT
 from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
 from Generators.libweb_bindings.rust_types import rust_implemented_members
@@ -221,6 +223,11 @@ def write_implementation(
         namespaces.write_namespace_implementation(out, context, includes, interface)
         return
 
+    if interface.async_iterable is not None:
+        raise RuntimeError(
+            f"Async iterable declarations are only supported on Rust interfaces, not on '{interface.name}'"
+        )
+
     includes.add("LibJS/Runtime/ValueInlines.h")
     includes.add("LibWeb/Bindings/Intrinsics.h")
     includes.add("LibWebCommon/WebIDL/Types.h")
@@ -336,6 +343,8 @@ JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::constr
         out.write(
             f'extern "C" void {DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT}(void* vm, void* realm, void* prototype, size_t number);\n\n'
         )
+    if any(is_event_handler_in_rust(interface, attribute, context) for attribute in interface.regular_attributes):
+        out.write(DEFINE_EVENT_HANDLER_ATTRIBUTE_DECLARATION)
 
     rust_members = rust_implemented_members(interface)
     if rust_members is not None:
@@ -416,8 +425,6 @@ void {interface.prototype_class}::define_unforgeable_attributes(JS::Realm& realm
     named_and_indexed_properties.write_indexed_property_getter(out, context, includes, interface)
     iterables.write_pair_iterable_declaration_functions(out, context, includes, interface)
     iterables.write_iterator_prototype_implementation(out, includes, interface)
-    iterables.write_async_iterable_declaration_functions(out, context, includes, interface)
-    iterables.write_async_iterator_prototype_implementation(out, includes, interface)
     iterables.write_maplike_declaration_functions(out, context, includes, interface)
     iterables.write_setlike_declaration_functions(out, context, includes, interface)
     named_and_indexed_properties.write_named_property_getter(out, context, includes, interface)

@@ -140,7 +140,6 @@
 #include <LibWeb/HTML/ScrollOptions.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/XMLSerializer.h>
-#include <LibWeb/IntersectionObserver/IntersectionObserver.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
@@ -169,7 +168,6 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -228,12 +226,8 @@ void Element::RareData::visit_edges(Cell::Visitor& visitor)
         for (auto& pseudo_element : *pseudo_element_data)
             visitor.visit(pseudo_element.value);
     }
-    if (registered_intersection_observers) {
-        for (auto& observer : *registered_intersection_observers)
-            visitor.visit(observer);
-    }
-    if (registered_resize_observers)
-        visitor.visit(*registered_resize_observers);
+    visitor.visit(registered_intersection_observers);
+    visitor.visit(registered_resize_observers);
 }
 
 OwnPtr<Node::RareData> Element::create_rare_data() const
@@ -3305,41 +3299,10 @@ int Element::scroll_height()
 }
 
 // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+// NB: libweb_rust works out whether the element is actually disabled, see Rust/src/html/form_controls.rs.
 bool Element::is_actually_disabled() const
 {
-    // An element is said to be actually disabled if it is one of the following:
-    // - a button element that is disabled
-    // - an input element that is disabled
-    // - a select element that is disabled
-    // - a textarea element that is disabled
-    if (is<HTML::HTMLButtonElement>(this) || is<HTML::HTMLInputElement>(this) || is<HTML::HTMLSelectElement>(this) || is<HTML::HTMLTextAreaElement>(this)) {
-        auto const& form_associated_element = as<HTML::FormAssociatedElement>(*this);
-        return !form_associated_element.enabled();
-    }
-
-    auto nearest_ancestor_select_is_disabled = [this] {
-        if (auto select = HTML::get_nearest_ancestor_select(*this))
-            return select->has_attribute(HTML::AttributeNames::disabled);
-        return false;
-    };
-
-    // - an optgroup element that has a disabled attribute or whose nearest ancestor select is disabled
-    if (is<HTML::HTMLOptGroupElement>(this))
-        return has_attribute(HTML::AttributeNames::disabled) || nearest_ancestor_select_is_disabled();
-
-    // - an option element that is disabled or whose nearest ancestor select is disabled
-    if (auto* option = as_if<HTML::HTMLOptionElement>(this))
-        return HTML::option_is_disabled(*option) || nearest_ancestor_select_is_disabled();
-
-    // - a fieldset element that is a disabled fieldset
-    if (is<HTML::HTMLFieldSetElement>(this))
-        return RustFFI::rust_html_is_disabled_field_set(this);
-
-    // - a form-associated custom element that is disabled
-    if (auto const* html_element = as_if<HTML::HTMLElement>(this); html_element && html_element->is_form_associated_custom_element())
-        return !html_element->enabled();
-
-    return false;
+    return RustFFI::rust_html_is_actually_disabled(this);
 }
 
 // A button, input, select, or textarea element, or a form-associated custom element, that's disabled. Unlike a disabled
@@ -3569,46 +3532,6 @@ bool Element::is_element_ready_for_fullscreen() const
 
     auto const* html_element = as_if<HTML::HTMLElement>(this);
     return html_element ? (html_element->popover_visibility_state() == HTML::HTMLElement::PopoverVisibilityState::Hidden) : false;
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenchange);
-}
-
-void Element::set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenerror);
-}
-
-void Element::set_onfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenerror, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenchange);
-}
-
-void Element::set_onwebkitfullscreenchange(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenchange, event_handler);
-}
-
-GC::Ptr<WebIDL::CallbackType> Element::onwebkitfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenerror);
-}
-
-void Element::set_onwebkitfullscreenerror(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, event_handler);
 }
 
 // The DOMException that libweb_rust's answer `validity` to running insert adjacent with `where` says to throw, if any.
@@ -5294,46 +5217,37 @@ bool Element::id_reference_exists(Utf16View id_reference) const
     return !!document().get_element_by_id(id_reference);
 }
 
-void Element::register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver> observer)
-{
-    auto& registered_intersection_observers = ensure_element_rare_data().registered_intersection_observers;
-    if (!registered_intersection_observers)
-        registered_intersection_observers = make<Vector<GC::Ref<IntersectionObserver::IntersectionObserver>>>();
-    registered_intersection_observers->append(observer);
+extern "C" {
+// Defined in Bindings/Rust/src/intersection_observer/element_registrations.rs.
+bool web_rust_element_intersection_observer_registrations_is_empty(GC::ForeignCell*);
 }
 
 bool Element::is_intersection_observation_target() const
 {
     auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->registered_intersection_observers && !rare_data->registered_intersection_observers->is_empty();
+    return rare_data && rare_data->registered_intersection_observers && !web_rust_element_intersection_observer_registrations_is_empty(rare_data->registered_intersection_observers.ptr());
 }
 
-void Element::unregister_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver> observer)
+GC::Ptr<GC::ForeignCell> Element::intersection_observer_registrations() const
 {
-    auto* rare_data = element_rare_data();
-    if (!rare_data || !rare_data->registered_intersection_observers)
-        return;
-    rare_data->registered_intersection_observers->remove_first_matching([&observer](GC::Ref<IntersectionObserver::IntersectionObserver> const& entry) {
-        return entry == observer;
-    });
+    auto const* rare_data = element_rare_data();
+    return rare_data ? rare_data->registered_intersection_observers : nullptr;
 }
 
-void Element::register_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver> observer)
+void Element::set_intersection_observer_registrations(GC::Ref<GC::ForeignCell> registrations)
 {
-    auto& registered_resize_observers = ensure_element_rare_data().registered_resize_observers;
-    if (!registered_resize_observers)
-        registered_resize_observers = make<Vector<GC::Ref<ResizeObserver::ResizeObserver>>>();
-    registered_resize_observers->append(observer);
+    ensure_element_rare_data().registered_intersection_observers = registrations;
 }
 
-void Element::unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver> observer)
+GC::Ptr<GC::ForeignCell> Element::resize_observer_registrations() const
 {
-    auto* rare_data = element_rare_data();
-    if (!rare_data || !rare_data->registered_resize_observers)
-        return;
-    rare_data->registered_resize_observers->remove_first_matching([&observer](GC::Ref<ResizeObserver::ResizeObserver> const& entry) {
-        return entry == observer;
-    });
+    auto const* rare_data = element_rare_data();
+    return rare_data ? rare_data->registered_resize_observers : nullptr;
+}
+
+void Element::set_resize_observer_registrations(GC::Ref<GC::ForeignCell> registrations)
+{
+    ensure_element_rare_data().registered_resize_observers = registrations;
 }
 
 CSSPixelPoint Element::scroll_offset(Optional<CSS::PseudoElement> pseudo_element_type) const
@@ -6201,7 +6115,7 @@ bool Element::is_potentially_render_blocking()
 namespace Web::Bindings {
 
 struct PerElementReflectedArrayCache {
-    HashMap<FlyString, WrapperWorldWeakValueCache<JS::Array>> arrays_by_attribute;
+    HashMap<Utf16FlyString, WrapperWorldWeakValueCache<JS::Array>> arrays_by_attribute;
 };
 
 static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_element_array_caches()
@@ -6210,33 +6124,23 @@ static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_e
     return *caches;
 }
 
-static WrapperWorldWeakValueCache<JS::Array>& reflected_element_array_cache_for(DOM::Element& element, FlyString const& reflected_attribute)
+static WrapperWorldWeakValueCache<JS::Array>& reflected_element_array_cache_for(DOM::Element& element, Utf16FlyString const& reflected_attribute)
 {
     auto& per_element = reflected_element_array_caches().ensure(element);
     return per_element.arrays_by_attribute.ensure(reflected_attribute);
 }
 
-GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, FlyString const& reflected_attribute)
+GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
 {
     return reflected_element_array_cache_for(element, reflected_attribute).get(wrapper_world);
 }
 
-GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
-{
-    return cached_reflected_element_array(element, wrapper_world, FlyString { reflected_attribute.to_utf16_string().to_utf8() });
-}
-
-void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
+void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
 {
     reflected_element_array_cache_for(element, reflected_attribute).set(wrapper_world, array);
 }
 
-void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
-{
-    set_cached_reflected_element_array(element, wrapper_world, FlyString { reflected_attribute.to_utf16_string().to_utf8() }, array);
-}
-
-// Used by generated [SameObject] cache checks for reflected element arrays.
+// Used by the [SameObject]-like cache checks of the reflected FrozenArray<Element>? attributes.
 bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
 {
     if (!array || !elements.has_value())

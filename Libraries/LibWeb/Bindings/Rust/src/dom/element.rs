@@ -61,6 +61,11 @@ impl CppElement {
         Self(unsafe { CppCell::from_raw(element) })
     }
 
+    /// The pointer to the element, for C++.
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
     fn cell(&self) -> &NodeCell {
         // SAFETY: The cell is a live Element, which is a node.
         unsafe { &*self.0.as_ptr().cast::<NodeCell>() }
@@ -85,6 +90,18 @@ impl CppElement {
         unsafe { attributes::element_set_attribute_value(self.cell(), name, value) };
     }
 
+    /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+    pub(crate) fn set_attribute_value_ns(
+        &self,
+        name: &Utf16FlyString,
+        value: Utf16String,
+        prefix: &Utf16FlyString,
+        namespace: &Utf16FlyString,
+    ) {
+        // SAFETY: The element is live, and this runs on the main thread.
+        unsafe { attributes::element_set_attribute_value_ns(self.cell(), name, value, prefix, namespace) };
+    }
+
     /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
     pub(crate) fn remove_attribute(&self, name: &Utf16FlyString) {
         // SAFETY: The element is live, and this runs on the main thread.
@@ -98,6 +115,12 @@ impl CppElement {
         for (name, value) in unsafe { attributes::element_attributes(self.cell()) } {
             callback(&name, &value);
         }
+    }
+
+    /// The value of the attribute whose qualified name is `name`, https://dom.spec.whatwg.org/#dom-element-getattribute
+    pub(crate) fn get_attribute(&self, name: &Utf16FlyString) -> Option<Utf16String> {
+        // SAFETY: The element is live, and this runs on the main thread.
+        unsafe { attributes::element_get_attribute_by_fly_name(self.cell(), name) }
     }
 
     /// https://dom.spec.whatwg.org/#concept-element-attributes-get-value
@@ -521,4 +544,103 @@ pub(crate) fn remove_attribute_node(this: &DomNode, _: &mut CallContext, attr: D
 pub(crate) fn shadow_root(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
     // SAFETY: The node is a live element, and the bindings run on the main thread.
     Ok(unsafe { dom_bindings::open_shadow_root(this.cell()) }.map(node_of))
+}
+
+/// The metrics of an element that web_dom_element_metric() reads, which C++ finds from the layout.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum ElementMetric {
+    ScrollTop = 0,
+    ScrollLeft = 1,
+    ScrollWidth = 2,
+    ScrollHeight = 3,
+    ClientTop = 4,
+    ClientLeft = 5,
+    ClientWidth = 6,
+    ClientHeight = 7,
+    CurrentCSSZoom = 8,
+    OffsetTop = 9,
+    OffsetLeft = 10,
+    OffsetWidth = 11,
+    OffsetHeight = 12,
+}
+
+unsafe extern "C" {
+    fn web_dom_element_metric(element: *mut c_void, metric: ElementMetric) -> f64;
+    fn web_dom_element_set_scroll_position(element: *mut c_void, is_left: bool, value: f64);
+}
+
+/// The metric of the element, which is an HTML element for the metrics of HTMLElement.
+#[inline(always)]
+pub(crate) fn element_metric(this: &DomNode, metric: ElementMetric) -> f64 {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    unsafe { web_dom_element_metric(NonNull::from(this.cell()).cast().as_ptr(), metric) }
+}
+
+/// The metric of the element, a long.
+#[inline(always)]
+pub(crate) fn element_long_metric(this: &DomNode, metric: ElementMetric) -> WebIdlResult<i32> {
+    // NB: C++ answers an int, which a double holds exactly.
+    Ok(element_metric(this, metric) as i32)
+}
+
+fn set_scroll_position(this: &DomNode, is_left: bool, value: f64) -> WebIdlResult<()> {
+    // SAFETY: The node is a live element, and the bindings run on the main thread.
+    unsafe { web_dom_element_set_scroll_position(NonNull::from(this.cell()).cast().as_ptr(), is_left, value) };
+    Ok(())
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
+pub(crate) fn scroll_top(this: &DomNode, _: &mut CallContext) -> WebIdlResult<f64> {
+    Ok(element_metric(this, ElementMetric::ScrollTop))
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
+pub(crate) fn set_scroll_top(this: &DomNode, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
+    set_scroll_position(this, false, value)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
+pub(crate) fn scroll_left(this: &DomNode, _: &mut CallContext) -> WebIdlResult<f64> {
+    Ok(element_metric(this, ElementMetric::ScrollLeft))
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrollleft
+pub(crate) fn set_scroll_left(this: &DomNode, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
+    set_scroll_position(this, true, value)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
+pub(crate) fn scroll_width(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ScrollWidth)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-scrollheight
+pub(crate) fn scroll_height(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ScrollHeight)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-clienttop
+pub(crate) fn client_top(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ClientTop)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-clientleft
+pub(crate) fn client_left(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ClientLeft)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-clientwidth
+pub(crate) fn client_width(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ClientWidth)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-clientheight
+pub(crate) fn client_height(this: &DomNode, _: &mut CallContext) -> WebIdlResult<i32> {
+    element_long_metric(this, ElementMetric::ClientHeight)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
+pub(crate) fn current_css_zoom(this: &DomNode, _: &mut CallContext) -> WebIdlResult<f64> {
+    Ok(element_metric(this, ElementMetric::CurrentCSSZoom))
 }

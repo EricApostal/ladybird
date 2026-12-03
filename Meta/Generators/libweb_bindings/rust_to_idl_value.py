@@ -116,7 +116,9 @@ def rust_to_idl_value(
             )
         inner = rust_to_idl_value(inner_type, parameter_attributes, value, identifier, context, what)
         return f"if {value}.is_nullish() {{ Ok(None) }} else {{ {inner}.map(Some) }}"
-    if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "sequence":
+    # NB: A frozen array converts as a sequence does, https://webidl.spec.whatwg.org/#js-frozen-array, and the
+    #     implementation gets the values instead of the array.
+    if isinstance(idl_type, IDLParameterizedType) and idl_type.name in ("sequence", "FrozenArray"):
         if keeps_cells_alive and is_sequence_of_cells(idl_type, context):
             element = rust_to_idl_value(idl_type.parameters[0], {}, "value", identifier, context, what)
             return f"sequence_from_js(vm, {value}, MarkedVec::new(vm), |value| {element})"
@@ -283,6 +285,7 @@ class UnionMembers:
     enumeration_types: List[IDLType] = field(default_factory=list)
     # The interfaces, implemented in either language, in the order of the union.
     interface_types: List[IDLType] = field(default_factory=list)
+    callback_function_type: Optional[IDLType] = None
 
     @property
     def names_numeric_argument(self) -> bool:
@@ -330,6 +333,8 @@ def union_members_by_kind(union_type: IDLUnionType, context: GenerationContext, 
             or rust_interface(member_type, context) is not None
         ):
             members.interface_types.append(member_type)
+        elif context.callback_function(member_type) is not None and members.callback_function_type is None:
+            members.callback_function_type = member_type
         elif (
             isinstance(member_type, IDLParameterizedType)
             and member_type.name == "sequence"
@@ -361,7 +366,7 @@ def rust_numeric_literal(literal: Optional[str], idl_type_name: str) -> Optional
 
 def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: str) -> Optional[str]:
     """The Rust expression of a string of the IDL, if the default value is one, as a value of the string type."""
-    if idl_type_name not in STRING_TYPES or idl_type_name == "ByteString":
+    if idl_type_name not in STRING_TYPES:
         return None
     if default_value is None or not default_value.startswith('"'):
         return None
@@ -370,6 +375,8 @@ def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: 
         raise UnsupportedByRustBindings(f"{what} has the default value {default_value}")
     if idl_type_name == "USVString":
         return f'UsvString::from_ascii(b"{string}")'
+    if idl_type_name == "ByteString":
+        return f'ByteString::from_bytes(b"{string}".to_vec())'
     return f'Utf16String::from_ascii(b"{string}")'
 
 
@@ -646,6 +653,7 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
         )
     if (
         members.typed_array_types
+        or members.callback_function_type is not None
         or members.sequence_type is not None
         or members.record_type is not None
         or members.interface_types
@@ -816,6 +824,17 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
                 let typed_array = value.as_object().downcast::<TypedArrayBase>();
                 if typed_array.is_some_and(|typed_array| typed_array.kind() == TypedArrayKind::{name}) {{
                     return Ok(Self::{rust_union_variant(typed_array_type)}({conversion}?));
+                }}
+"""
+            )
+        if members.callback_function_type is not None:
+            conversion = rust_to_idl_value(members.callback_function_type, {}, "value", "value", context, what)
+            steps.append(
+                f"""                // 10. If IsCallable(V) is true, then:
+                //     1. If types includes a callback function type, then return the result of converting V to
+                //        that callback function type.
+                if value.as_object().is_function() {{
+                    return Ok(Self::{rust_union_variant(members.callback_function_type)}({conversion}?));
                 }}
 """
             )

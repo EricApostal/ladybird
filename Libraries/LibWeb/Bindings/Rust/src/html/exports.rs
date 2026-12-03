@@ -29,7 +29,6 @@ use super::message_port::MessagePort;
 use super::storage::{Storage, StorageType};
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message, window_post_message_steps};
-use super::window_or_worker_global_scope::structured_clone;
 use crate::bindings::CallContext;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -223,16 +222,6 @@ pub extern "C" fn web_rust_message_port_enable(vm: &Vm, port: &InterfaceCell) {
 
 /// The close() method steps of the port, https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-close
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_close(port: &InterfaceCell) {
-    port.object::<MessagePort>().close_steps();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_discard_pending_messages(port: &InterfaceCell) {
-    port.object::<MessagePort>().discard_pending_messages();
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_pending_outgoing_message_count(port: &InterfaceCell) -> usize {
     port.object::<MessagePort>().pending_outgoing_message_count()
 }
@@ -333,6 +322,7 @@ pub extern "C" fn web_rust_shut_down_agent(vm: &Vm) {
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
+    crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::web_assembly::Agent::shut_down();
     crate::indexed_db::internal::storage::shut_down_storage();
     crate::permissions_api::permission_store::forget_statuses_of_this_agent();
@@ -528,24 +518,6 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
         };
         queue_posted_message(vm, posted_message);
     }
-}
-
-/// # Safety
-///
-/// The VM and the realm must be live, and `transfer` must point to `count` live objects.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_structured_clone(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    value: Value,
-    transfer: *const *mut c_void,
-    count: usize,
-) -> RawNativeFunctionResult {
-    let cx = CallContext::new(vm, realm);
-    // SAFETY: The caller passes a live value and `count` live objects.
-    let transfer = unsafe { objects_from_abi(vm, transfer, count) };
-    let result = structured_clone(&cx, value, &transfer.values());
-    RawNativeFunctionResult::from_completion(result.map_err(|exception| exception.throw(&cx)))
 }
 
 /// Creates the ImageBitmapRenderingContext of the HTMLCanvasElement whose cell is `canvas` and whose

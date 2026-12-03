@@ -64,15 +64,21 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod close_event;
+#[cfg(not(test))]
 pub(crate) mod close_watcher;
 #[cfg(not(test))]
 pub(crate) mod command_event;
+#[cfg(not(test))]
+pub(crate) mod custom_state_set;
 #[cfg(not(test))]
 pub(crate) mod data_transfer;
 #[cfg(not(test))]
 pub(crate) mod data_transfer_item;
 #[cfg(not(test))]
 pub(crate) mod data_transfer_item_list;
+#[cfg(not(test))]
+pub(crate) mod dedicated_worker_global_scope;
 #[cfg(not(test))]
 pub(crate) mod dom_string_list;
 #[cfg(not(test))]
@@ -88,6 +94,8 @@ pub(crate) mod event_source;
 #[cfg(not(test))]
 pub(crate) mod exports;
 #[cfg(not(test))]
+pub(crate) mod external;
+#[cfg(not(test))]
 pub(crate) mod form_associated_element;
 #[cfg(not(test))]
 pub(crate) mod form_data_event;
@@ -97,6 +105,8 @@ pub(crate) mod form_submission;
 pub(crate) mod global_event_handlers;
 #[cfg(not(test))]
 pub(crate) mod hash_change_event;
+#[cfg(not(test))]
+pub(crate) mod history;
 #[cfg(not(test))]
 pub(crate) mod html_anchor_element;
 #[cfg(not(test))]
@@ -178,11 +188,27 @@ pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
+pub(crate) mod navigate_event;
+#[cfg(not(test))]
+pub(crate) mod navigation;
+#[cfg(not(test))]
+pub(crate) mod navigation_activation;
+#[cfg(not(test))]
 pub(crate) mod navigation_current_entry_change_event;
+#[cfg(not(test))]
+pub(crate) mod navigation_destination;
+#[cfg(not(test))]
+pub(crate) mod navigation_history_entry;
+#[cfg(not(test))]
+pub(crate) mod navigation_precommit_controller;
+#[cfg(not(test))]
+pub(crate) mod navigation_transition;
 #[cfg(not(test))]
 pub(crate) mod navigation_type;
 #[cfg(not(test))]
 pub(crate) mod navigator;
+#[cfg(not(test))]
+pub(crate) mod navigator_mixins;
 #[cfg(not(test))]
 pub(crate) mod numbers;
 #[cfg(not(test))]
@@ -212,6 +238,12 @@ pub(crate) mod sanitizer;
 #[cfg(not(test))]
 pub(crate) mod sanitizer_configuration;
 #[cfg(not(test))]
+pub(crate) mod session_history_entry;
+#[cfg(not(test))]
+pub(crate) mod shared_worker;
+#[cfg(not(test))]
+pub(crate) mod shared_worker_global_scope;
+#[cfg(not(test))]
 pub(crate) mod storage;
 #[cfg(not(test))]
 pub(crate) mod storage_event;
@@ -238,6 +270,8 @@ pub(crate) mod toggle_event;
 #[cfg(not(test))]
 pub(crate) mod track_event;
 #[cfg(not(test))]
+pub(crate) mod user_activation;
+#[cfg(not(test))]
 pub(crate) mod validity_state;
 #[cfg(not(test))]
 pub(crate) mod video_playback_quality;
@@ -253,5 +287,13 @@ pub(crate) mod visibility_state_entry;
 pub(crate) mod window;
 #[cfg(not(test))]
 pub(crate) mod window_or_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod worker;
+#[cfg(not(test))]
+pub(crate) mod worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod worker_location;
+#[cfg(not(test))]
+pub(crate) mod worker_navigator;
 #[cfg(not(test))]
 pub(crate) mod xml_serializer;

@@ -55,6 +55,7 @@ SUPPORTED_TYPE_EXTENDED_ATTRIBUTES = {
 
 # The integer types, with the Rust type of their values.
 INTEGER_TYPES = {
+    "octet": "u8",
     "short": "i16",
     "unsigned short": "u16",
     "long": "i32",
@@ -87,6 +88,7 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 SHARED_UNNAMED_UNIONS = {
     "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
     "NodeOrDOMString": "crate::bindings::dom_node",
+    "TrustedScriptURLOrUSVString": "crate::trusted_types::trusted_script_url",
 }
 
 # The shared unions whose node members the bindings always hold as DomNode handles (see dom_node_handles()). The IDL
@@ -142,6 +144,26 @@ def is_member_implemented_in_rust(member) -> bool:
     """Whether an attribute or an operation of an interface implemented in C++ is [ImplementedIn=Rust]: its bindings
     and its steps are Rust code, which the C++ bindings call to define it on the interface prototype object."""
     return member.extended_attributes.get("ImplementedIn") == "Rust"
+
+
+# The interfaces of the global objects, and of WorkerGlobalScope that the worker global objects inherit from, whose
+# members can be [ImplementedIn=Rust], with the flag of the C++ EventTarget core that tells their objects apart. The
+# Rust bindings hold the object such a member runs on as a DomEventTarget.
+GLOBAL_SCOPE_EVENT_TARGET_FLAGS = {
+    "Window": "EVENT_TARGET_IS_WINDOW",
+    "WorkerGlobalScope": "EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE",
+    "DedicatedWorkerGlobalScope": "EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE",
+    "SharedWorkerGlobalScope": "EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE",
+    "ServiceWorkerGlobalScope": "EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE",
+}
+
+
+def global_scope_event_target_flag(interface: Optional[Interface]) -> Optional[str]:
+    """The flag of the C++ EventTarget core of the objects of a global interface, or of WorkerGlobalScope, whose members
+    the Rust bindings can implement."""
+    if interface is None:
+        return None
+    return GLOBAL_SCOPE_EVENT_TARGET_FLAGS.get(interface.name)
 
 
 def is_stringifier_implemented_in_rust(interface: Interface) -> bool:
@@ -207,7 +229,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
 
 # The interfaces implemented in C++ that an interface implemented in Rust can inherit from
 # (Libraries/LibWeb/Bindings/RustEventTarget.h).
-CPP_PARENT_INTERFACES = ("EventTarget", "Event", "MouseEvent")
+CPP_PARENT_INTERFACES = ("EventTarget", "Event", "UIEvent")
 
 
 def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[Interface]:
@@ -621,7 +643,10 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
         if is_result:
             return "Gc<FunctionObject>"
         return "PromiseCallbackFunction" if is_promise_type(callback_function.return_type) else "CallbackFunction"
-    if is_callback_interface(idl_type, context) and not is_result:
+    if is_callback_interface(idl_type, context):
+        # NB: A callback interface value that the implementation returns is the object that it represents.
+        if is_result:
+            return "Gc<Object>"
         return callback_interface_rust_type()
     interface = rust_interface(idl_type, context)
     if interface is not None:
@@ -705,11 +730,11 @@ def holds_cells(
 
 
 def is_sequence_of_cells(idl_type: IDLType, context: GenerationContext) -> bool:
-    """Whether the type is a sequence whose elements are or can hold cells, which the bindings gather in a MarkedVec
-    for a parameter."""
+    """Whether the type is a sequence, or a frozen array, whose elements are or can hold cells, which the bindings
+    gather in a MarkedVec for a parameter or the value of an attribute setter."""
     return (
         isinstance(idl_type, IDLParameterizedType)
-        and idl_type.name == "sequence"
+        and idl_type.name in ("sequence", "FrozenArray")
         and not idl_type.nullable
         and holds_cells(idl_type.parameters[0], context)
     )
