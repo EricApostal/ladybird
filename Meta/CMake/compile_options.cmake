@@ -105,8 +105,6 @@ add_cxx_compile_options(-Wno-maybe-uninitialized)
 add_cxx_compile_options(-Wno-shorten-64-to-32)
 add_cxx_compile_options(-Wno-unknown-warning-option)
 add_cxx_compile_options(-Wno-unused-command-line-argument)
-# Newer Clang warns of globals that a platform's code only writes, which upstream has and builds with -Werror.
-add_cxx_compile_options(-Wno-unused-but-set-global)
 add_cxx_only_compile_options(-Wno-user-defined-literals)
 
 add_cxx_compile_options(-Werror)
@@ -161,6 +159,9 @@ elseif (MSVC)
     add_cxx_compile_options(/W4)
     add_cxx_compile_options(-Wno-reserved-identifier)
     add_cxx_compile_options(-Wno-microsoft-unqualified-friend) # MSVC doesn't support unqualified friends
+    # Newer clang-cl warns of globals that are only written here, what reads them being left out on Windows. This has to
+    # come after /W4, which turns the warning back on.
+    add_cxx_compile_options(-Wno-unused-but-set-global)
     add_cxx_compile_definitions(_CRT_SECURE_NO_WARNINGS) # _s replacements not desired (or implemented on any other platform other than VxWorks)
     add_cxx_compile_definitions(_CRT_NONSTDC_NO_WARNINGS) # POSIX names are just fine, thanks
 
