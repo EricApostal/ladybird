@@ -9,6 +9,7 @@
 #include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
 #include <LibMedia/RemoteVideoDecoder.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoDecoder.h>
+#include <LibMediaCodecs/RawYUVVideoDecoder.h>
 #ifdef AK_OS_APPLE
 #    include <LibMedia/AudioToolbox/AudioToolboxAudioDecoder.h>
 #endif
@@ -26,9 +27,9 @@ DelegatedVideoDecoderSet remote_video_decoders()
     return { RemoteVideoDecoder::capabilities, RemoteVideoDecoder::try_create };
 }
 
-static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_ffmpeg_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data, DecoderLatency latency)
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_ffmpeg_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
 {
-    return NonnullOwnPtr<VideoDecoder> { TRY(FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data, latency)) };
+    return NonnullOwnPtr<VideoDecoder> { TRY(FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data)) };
 }
 
 ReadonlySpan<VideoDecoderRegistration> ffmpeg_video_decoders()
@@ -38,6 +39,14 @@ ReadonlySpan<VideoDecoderRegistration> ffmpeg_video_decoders()
 #if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
         VideoDecoderRegistration { FFmpeg::system_ffmpeg_video_decoder_capabilities, FFmpeg::create_system_ffmpeg_video_decoder },
 #endif
+    };
+    return decoders;
+}
+
+ReadonlySpan<VideoDecoderRegistration> raw_video_decoders()
+{
+    static Array const decoders {
+        VideoDecoderRegistration { RawYUVVideoDecoder::capabilities, RawYUVVideoDecoder::create },
     };
     return decoders;
 }

@@ -760,8 +760,6 @@ class Timer;
 class TimeRanges;
 class UserActivation;
 class UserScrollGestureHold;
-class ValidityState;
-class VideoPlaybackQuality;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;

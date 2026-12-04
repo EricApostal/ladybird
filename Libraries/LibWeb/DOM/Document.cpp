@@ -1136,7 +1136,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_implementation);
     visitor.visit(m_fragment_directive);
     visitor.visit(m_text_fragment_ranges);
-    visitor.visit(m_current_script);
     visitor.visit(m_associated_inert_template_document);
     visitor.visit(m_appropriate_template_contents_owner_document);
     visitor.visit(m_pending_parsing_blocking_script);
@@ -2432,11 +2431,14 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
     // Read before anything below writes the render state, while the main thread knows it from the round.
     bool const collects_boxes_with_auto_content_visibility = layout_tree_changed == LayoutTreeChanged::Yes
         && Layout::RustFFI::render_state_may_have_auto_content_visibility(layout_node_arena().host(), &read);
-    Layout::RustFFI::render_state_invalidate_searchable_text(layout_node_arena().host());
     // A committed layout may be stale relative to style changes made while its frame was in flight. This callback
     // reconciles caches against that committed tree, so use the node from the read rather than asking whether it is
     // the latest tree for the document.
-    if (auto* viewport = unsafe_layout_node(read))
+    // OPTIMIZATION: The node is read before the write below, as a read behind a write waits for the render state to
+    //               take the write in.
+    auto* viewport = unsafe_layout_node(read);
+    Layout::RustFFI::render_state_invalidate_searchable_text(layout_node_arena().host());
+    if (viewport)
         viewport->invalidate_searchable_text_cache();
 
     set_needs_to_record_display_list();
@@ -3692,19 +3694,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString co
     return TRY(DOM::create_element(*this, move(normalized_local_name), move(namespace_), {}, move(is_value), true, registry));
 }
 
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString const& local_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element(local_name, element_creation_options);
-}
-
 // https://dom.spec.whatwg.org/#dom-document-createelementns
 // https://dom.spec.whatwg.org/#internal-createelementns-steps
 WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options)
@@ -3722,25 +3711,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16
 
     // 3. Return the result of creating an element given document, localName, namespace, prefix, is, true, and registry.
     return TRY(DOM::create_element(*this, extracted_qualified_name.local_name(), extracted_qualified_name.namespace_(), extracted_qualified_name.prefix(), move(is_value), true, registry));
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element_ns(namespace_, qualified_name, element_creation_options);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16FlyString> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    auto namespace_utf16 = namespace_.map([](auto const& value) { return value.to_utf16_string(); });
-    return create_element_ns(namespace_utf16, qualified_name, options);
 }
 
 GC::Ref<DocumentFragment> Document::create_document_fragment()
@@ -3891,15 +3861,6 @@ HTML::HTMLOrSVGScriptElement& Document::take_pending_parsing_blocking_script(Bad
     return as<HTML::HTMLOrSVGScriptElement>(*script);
 }
 
-Variant<GC::Ref<HTML::HTMLScriptElement>, GC::Ref<SVG::SVGScriptElement>, Empty> Document::current_script_for_bindings() const
-{
-    if (auto* html_script_element = as_if<HTML::HTMLScriptElement>(m_current_script.ptr()))
-        return GC::Ref { *html_script_element };
-    if (auto* svg_script_element = as_if<SVG::SVGScriptElement>(m_current_script.ptr()))
-        return GC::Ref { *svg_script_element };
-    return Empty {};
-}
-
 void Document::add_script_to_execute_when_parsing_has_finished(Badge<HTML::HTMLOrSVGScriptElement>, HTML::HTMLOrSVGScriptElement& script)
 {
     m_scripts_to_execute_when_parsing_has_finished.append(script.as_element());
@@ -3930,21 +3891,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Imp
     // 6. Return the result of cloning a node given node with document set to this, subtree set to subtree, and
     //   fallbackRegistry set to registry.
     return node->clone_node(this, subtree, nullptr, registry);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const& options)
-{
-    auto import_node_options = options.visit(
-        [](bool value) -> ImportNodeOptions {
-            return {
-                .custom_element_registry = nullptr,
-                .self_only = !value,
-            };
-        },
-        [](ImportNodeOptions const& options) {
-            return options;
-        });
-    return import_node(node, import_node_options);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -4702,7 +4648,7 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
                 block_position,
                 Bindings::ScrollLogicalPosition::Nearest);
         } else {
-            Bindings::ScrollIntoViewOptions scroll_options;
+            HTML::ScrollIntoViewOptions scroll_options;
             scroll_options.block = block_position;
             scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
             target->scroll_into_view(scroll_options, nullptr);
@@ -10605,7 +10551,9 @@ GC::Ptr<HTML::CustomElementRegistry> Document::effective_global_custom_element_r
 
     // 1. If document’s custom element registry is a global custom element registry, then return document’s custom
     //    element registry.
-    if (HTML::is_a_global_custom_element_registry(custom_element_registry()))
+    // OPTIMIZATION: Whether the registry is a global custom element registry is kept when it is set, so that this does
+    //               not ask the registry each time an element looks its registry up.
+    if (m_document_core.custom_element_registry_is_global)
         return custom_element_registry();
 
     // 2. Return null.
@@ -11314,27 +11262,30 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(JS::Realm& realm,
     return document;
 }
 
-static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text, TrustedTypes::InjectionSink sink)
+// NB: text is passed as two parallel spans: an entry is a TrustedHTML object if its pointer is not null, and the
+//     string at the same index otherwise.
+static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings, TrustedTypes::InjectionSink sink)
 {
     // 1. Let string be the empty string.
     Utf16StringBuilder string;
 
     // 2. Let isTrusted be false if text contains a string; otherwise true.
     auto is_trusted = true;
-    for (auto const& value : text) {
-        if (value.has<Utf16String>()) {
+    for (auto const* value : trusted_html) {
+        if (!value) {
             is_trusted = false;
             break;
         }
     }
 
     // 3. For each value of text:
-    for (auto const& value : text) {
-        string.append(value.visit(
-            // 1. If value is a TrustedHTML object, then append value's associated data to string.
-            [](GC::Root<TrustedTypes::TrustedHTML> const& value) { return value->to_string(); },
-            // 2. Otherwise, append value to string.
-            [](Utf16String const& value) { return value; }));
+    for (size_t i = 0; i < trusted_html.size(); ++i) {
+        // 1. If value is a TrustedHTML object, then append value's associated data to string.
+        if (auto const* value = trusted_html[i])
+            string.append(value->to_string());
+        // 2. Otherwise, append value to string.
+        else
+            string.append(strings[i]);
     }
 
     // 4. If isTrusted is false, set string to the result of invoking the Get Trusted Type compliant string algorithm
@@ -11353,14 +11304,14 @@ static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Doc
     return string.to_string();
 }
 
-WebIDL::ExceptionOr<void> write(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> write(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.write(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_write)));
+    return document.write(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_write)));
 }
 
-WebIDL::ExceptionOr<void> writeln(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> writeln(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.writeln(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_writeln)));
+    return document.writeln(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_writeln)));
 }
 
 GC::Ptr<ViewTransition::ViewTransition> start_view_transition(DOM::Document& document, GC::Ptr<WebIDL::CallbackType> update_callback)
@@ -11396,6 +11347,21 @@ JS::Value document_named_item_value(WrapperWorld& wrapper_world, JS::Realm& real
     // 4. Otherwise return an HTMLCollection rooted at the Document node, whose filter matches only named elements with the name name.
     auto collection = DOM::HTMLCollection::create(*const_cast<DOM::Document*>(&document), DOM::HTMLCollection::Scope::Descendants, GC::create_function(document.heap(), GC::captures(name), [](auto const& name, DOM::Element const& element) { return DOM::Document::is_named_element_with_name(element, name); }), DOM::HTMLCollection::AttributeInvalidationType::IdOrName);
     return wrap(wrapper_world, realm, collection);
+}
+
+}
+
+namespace Web::DOM {
+
+extern "C" {
+
+// Called by the Rust bindings of Document, see Bindings/Rust/src/dom/document.rs.
+WEB_API Document* web_dom_document_create_for_constructor(JS::Realm*);
+
+Document* web_dom_document_create_for_constructor(JS::Realm* realm)
+{
+    return Document::create_for_constructor(realm->global_object()).ptr();
+}
 }
 
 }

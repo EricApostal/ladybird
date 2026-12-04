@@ -19,7 +19,6 @@
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
-#include <LibWebCommon/IndexedDB/StoredDatabaseStatus.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
@@ -37,6 +36,7 @@
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
+#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationRequest.h>
@@ -51,7 +51,6 @@
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/ViewImplementation.h>
-#include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebContentTestClient.h>
@@ -1393,6 +1392,14 @@ void WebContentPage::clear_storage_for_testing(Web::StorageAPI::StorageEndpointT
         storage_jar->clear_storage_key(storage_endpoint, *canonical_key);
 }
 
+Optional<u64> WebContentPage::connect_to_indexed_db(Web::HTML::EnvironmentId const& environment_id)
+{
+    auto canonical_key = canonical_storage_key(environment_id);
+    if (!canonical_key.has_value())
+        return {};
+    return IndexedDBRegistry::the().connect(client().session(), *canonical_key, client());
+}
+
 Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id)
 {
     auto canonical_key = canonical_storage_key(environment_id);
@@ -1413,53 +1420,6 @@ Messages::WebContentClient::ConnectToStorageAreaResponse WebContentPage::connect
         values.unchecked_append(move(item.value));
     }
     return { connection->id, move(keys), move(values), connection->usage };
-}
-
-Messages::WebContentClient::LoadIndexedDatabaseResponse WebContentPage::load_indexed_database(Web::HTML::EnvironmentId environment_id, ByteBuffer const& database_name, bool has_copy)
-{
-    using LoadStatus = Web::IndexedDB::StoredDatabaseStatus;
-    Messages::WebContentClient::LoadIndexedDatabaseResponse unavailable { to_underlying(LoadStatus::Unavailable), {}, {} };
-
-    auto canonical_key = canonical_storage_key(environment_id);
-    auto& store = client().session().indexed_db_store;
-    if (!canonical_key.has_value() || !store)
-        return unavailable;
-
-    // NB: The client's address tells its copy of a database from those of other processes.
-    auto rows = store->load(reinterpret_cast<FlatPtr>(&client()), *canonical_key, database_name, has_copy);
-    if (rows.is_error()) {
-        dbgln("Unable to read an IndexedDB database: {}", rows.error());
-        return unavailable;
-    }
-    if (!rows.value().has_value())
-        return { to_underlying(LoadStatus::Current), {}, {} };
-    return { to_underlying(LoadStatus::Loaded), move(rows.value()->keys), move(rows.value()->values) };
-}
-
-Messages::WebContentClient::ListIndexedDatabasesResponse WebContentPage::list_indexed_databases(Web::HTML::EnvironmentId environment_id)
-{
-    auto canonical_key = canonical_storage_key(environment_id);
-    auto& store = client().session().indexed_db_store;
-    if (!canonical_key.has_value() || !store)
-        return Vector<ByteBuffer> {};
-
-    auto names = store->database_names(*canonical_key);
-    if (names.is_error()) {
-        dbgln("Unable to list IndexedDB databases: {}", names.error());
-        return Vector<ByteBuffer> {};
-    }
-    return names.release_value();
-}
-
-void WebContentPage::commit_indexed_database(Web::HTML::EnvironmentId environment_id, ByteBuffer const& database_name, bool replaces_database, Vector<ByteBuffer> const& put_keys, Vector<ByteBuffer> const& put_values, Vector<ByteBuffer> const& deleted_keys)
-{
-    auto canonical_key = canonical_storage_key(environment_id);
-    auto& store = client().session().indexed_db_store;
-    if (!canonical_key.has_value() || !store)
-        return;
-
-    if (auto result = store->commit(reinterpret_cast<FlatPtr>(&client()), *canonical_key, database_name, replaces_database, put_keys, put_values, deleted_keys); result.is_error())
-        warnln("Unable to save an IndexedDB database: {}", result.error());
 }
 
 void WebContentPage::did_change_needs_beforeunload_check(bool needs_beforeunload_check)
@@ -4278,6 +4238,7 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
     auto usage = client().session().storage_jar->usage(*canonical_key);
     if (auto* store = client().session().file_system_store.ptr())
         usage += store->usage(*canonical_key);
+    usage += IndexedDBRegistry::the().usage(client().session(), *canonical_key);
     return usage;
 }
 

@@ -62,10 +62,13 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "CookieStore": (2, 3, "the C++ facade creates the Rust CookieStore in a given realm"),
     "DOM": (
-        10,
-        22,
+        11,
+        35,
         "The AbortSignal and AbortController facades and node helpers use callback/materialization realms; "
-        "the C++ glue of the Rust CustomEvent creates it in a given realm",
+        "the C++ glue of the Rust CustomEvent creates it in a given realm; "
+        "the constructor exports for the Rust bindings of Document and Event create them in the realm of the call; "
+        "the exports for the Rust bindings of Document and Event return a WindowProxy or wrap event targets in the "
+        "realm of the this value",
     ),
     "Fetch": (
         15,
@@ -78,12 +81,12 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "FileAPI": (2, 9, "Blob glue still creates streams and buffers in selected realms"),
     "HTML": (
-        72,
-        182,
+        69,
+        176,
         "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use, and cross-origin Window/Location property functions are created in the current realm; window postMessage glue supplies principal realms and routes remote messages; "
         "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
         "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm; "
-        "and the exports for the Rust bindings of the global scopes wrap objects in the realm of the call",
+        "and the exports for the Rust bindings of the global scopes and of Location wrap objects in the realm of the call",
     ),
     "IndexedDB": (
         4,
@@ -102,6 +105,7 @@ ALLOWED_REALM_MENTIONS = {
         8,
         "policy creation reports CSP violations in the caller's realm, and the Rust factory is created for its global's realm",
     ),
+    "UIEvents": (1, 2, "the constructor export for the Rust bindings of UIEvent creates it in the realm of the call"),
     "WebAssembly": (
         2,
         8,

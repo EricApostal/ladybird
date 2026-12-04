@@ -170,6 +170,11 @@ CORE_API ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd = PipeReadEnd::R
 #if defined(AK_OS_WINDOWS)
 // Two connected ends of a named pipe, each read and written, as socketpair() gives elsewhere.
 CORE_API ErrorOr<Array<Handle, 2>> duplex_pipe();
+enum class PipeDirection : u8 {
+    OneWay,
+    Duplex,
+};
+CORE_API ErrorOr<Array<Handle, 2>> unnamed_pipe(PipeDirection, size_t buffer_size);
 // A handle to the device that an event loop polls its sockets through. Polls are issued through it, and that is all it
 // is good for: it is not a socket. The device is opened by name, which a process in a sandbox may not be allowed to do.
 CORE_API ErrorOr<Handle> open_socket_poller();
@@ -197,7 +202,9 @@ ErrorOr<void> getsockopt(SocketHandle::NativeType sockfd, int level, int option,
 CORE_API ErrorOr<void> setsockopt(SocketHandle::NativeType sockfd, int level, int option, void const* value, socklen_t value_size);
 ErrorOr<void> getsockname(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
 ErrorOr<void> getpeername(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol);
+#endif
 CORE_API ErrorOr<void> set_socket_blocking(SocketHandle::NativeType socket, bool enabled);
 ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servname, struct addrinfo const& hints);
 

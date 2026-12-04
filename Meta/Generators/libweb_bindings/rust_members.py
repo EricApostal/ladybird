@@ -39,7 +39,12 @@ RUST_METHOD_NAME = re.compile(r"[a-z][a-z0-9_]*")
 SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "AttributeCallbackName",
     "CachedAccessor",
+    # NB: Only an unforgeable attribute of an interface implemented in C++ can be [CachedAttribute], whose getter the
+    #     main world wrapper caches on itself.
+    "CachedAttribute",
     "CEReactions",
+    # NB: The getter of a [CppGetter] attribute returns the object that its C++ getter returns, see is_cpp_getter().
+    "CppGetter",
     # NB: The setter converts the value of an attribute of an integer type with [Clamp] or [EnforceRange] as it does a
     #     parameter with it.
     "Clamp",
@@ -53,6 +58,8 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     #     more for an interface implemented in Rust.
     "ImplementedIn",
     "LegacyNullToEmptyString",
+    # NB: An unforgeable attribute of an interface implemented in C++ is defined on the object itself.
+    "LegacyUnforgeable",
     # NB: The member is exposed only in that navigator compatibility mode.
     "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
@@ -63,6 +70,8 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     # NB: The setter of a read only [Replaceable] attribute defines an own data property on the this value.
     "Replaceable",
     "ReturnsJSValue",
+    # NB: The steps of a [RustBindings] member are its C++ method, see has_cpp_steps().
+    "RustBindings",
     "SameObject",
     "SecureContext",
     # NB: See SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES.
@@ -78,16 +87,21 @@ SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "ImplementedAs",
     # NB: See SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES.
     "ImplementedIn",
+    "LegacyUnforgeable",
     "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
+    # NB: The implementation returns the JS value of the result, as it does for an attribute.
+    "ReturnsJSValue",
+    "RustBindings",
     "SameObject",
     "SecureContext",
     # NB: The C++ bindings define @@unscopables on the interface prototype object, whichever language implements the
     #     member.
     "Unscopable",
 }
-SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed"}
+# NB: A stringifier converts no arguments and returns a string, which the realm of the call does not change.
+SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed", "LegacyUnforgeable", "NeedsCallerRealm"}
 
 # The values of [Exposed] that the Rust bindings handle on a member, without spaces, with the condition on the realm
 # under which the member is exposed.
@@ -479,13 +493,20 @@ def rust_members(interface: Interface) -> RustMembers:
         raise UnsupportedByRustBindings(f"{interface.path}: {interface.name} is [ImplementedIn=Rust], but {message}")
 
     def check_extended_attributes(member_name: str, extended_attributes: dict, supported: set) -> None:
+        if "RustBindings" in extended_attributes:
+            # NB: The C++ steps of a [RustBindings] member call the function of the bindings glue that implements it.
+            supported = supported | {"ImplementedInBindings"}
         unsupported = set(extended_attributes) - supported
         if unsupported:
             fail(f"the Rust bindings do not handle the extended attributes {sorted(unsupported)} of {member_name}")
 
     def method_of(member_name: str, extended_attributes: dict) -> str:
-        """The method of the implementation for a member, which the IDL can name with [ImplementedAs]."""
+        """The method of the implementation for a member, which the IDL can name with [ImplementedAs]. A member whose
+        steps are C++ names the C++ method with it, and the generated functions of its bindings are named after its
+        identifier."""
         method = extended_attributes.get("ImplementedAs")
+        if "RustBindings" in extended_attributes:
+            method = None
         if method is None:
             return rust_identifier(member_name)
         if not RUST_METHOD_NAME.fullmatch(method):
@@ -669,8 +690,25 @@ def rust_members(interface: Interface) -> RustMembers:
             continue
         if "CachedAccessor" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [CachedAccessor] and not read only")
+        if "LegacyUnforgeable" in attribute.extended_attributes and is_implemented_in_rust(interface):
+            fail(
+                f"its attribute {attribute.name} is [LegacyUnforgeable], which only a member of a C++ interface can be"
+            )
+        if "CachedAttribute" in attribute.extended_attributes and (
+            "LegacyUnforgeable" not in attribute.extended_attributes or not attribute.readonly
+        ):
+            fail(f"its attribute {attribute.name} is [CachedAttribute] and not a read only [LegacyUnforgeable] one")
         if "PutForwards" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [PutForwards] and not read only")
+        if "CppGetter" in attribute.extended_attributes and (
+            is_implemented_in_rust(interface)
+            or not attribute.readonly
+            or set(attribute.extended_attributes) - {"CppGetter", "ImplementedAs", "ImplementedIn", "SameObject"}
+        ):
+            fail(
+                f"its attribute {attribute.name} is [CppGetter], which only a read only attribute of a C++ interface "
+                "without other extended attributes than [ImplementedAs] and [SameObject] can be"
+            )
         if "Unscopable" in attribute.extended_attributes and is_implemented_in_rust(interface):
             fail(f"its attribute {attribute.name} is [Unscopable], which only a member of a C++ interface can be")
         if attribute.type.name in ("EventHandler", "EventHandlerNonNull"):
@@ -706,6 +744,11 @@ def rust_members(interface: Interface) -> RustMembers:
             check_exposure(operation.name, operation.extended_attributes)
             if "Unscopable" in operation.extended_attributes and is_implemented_in_rust(interface):
                 fail(f"its operation {operation.name} is [Unscopable], which only a member of a C++ interface can be")
+            if "LegacyUnforgeable" in operation.extended_attributes and (static or is_implemented_in_rust(interface)):
+                fail(
+                    f"its operation {operation.name} is [LegacyUnforgeable], which only a regular operation of a C++ "
+                    "interface can be"
+                )
             if "Default" in operation.extended_attributes and (
                 static or operation.name != "toJSON" or operation.return_type.name != "object" or operation.parameters
             ):
@@ -718,9 +761,12 @@ def rust_members(interface: Interface) -> RustMembers:
         #     implemented unless another overload of theirs is.
         overload_sets = operation_overload_sets(interface, static=static)
         for name, operations in overload_sets.items():
+            cpp_steps = all("RustBindings" in operation.extended_attributes for operation in operations)
             if len(operations) > 1:
-                # NB: As for constructors, the IDL names the Rust method of every overload.
-                if not all("ImplementedAs" in operation.extended_attributes for operation in operations):
+                # NB: As for constructors, the IDL names the Rust method of every overload whose steps are Rust.
+                if not cpp_steps and not all(
+                    "ImplementedAs" in operation.extended_attributes for operation in operations
+                ):
                     fail(
                         f"its operation {name} is overloaded, and not all of the overloads name their Rust method with "
                         "[ImplementedAs]"
@@ -740,6 +786,10 @@ def rust_members(interface: Interface) -> RustMembers:
             overloads = [
                 RustOperation(operation, method_of(name, operation.extended_attributes)) for operation in operations
             ]
+            if cpp_steps and len(overloads) > 1:
+                # NB: The generated functions of the overloads are named after the number of each.
+                for index, overload in enumerate(overloads):
+                    overload.method = f"{overload.method}_{index}"
             for method in {overload.method for overload in overloads}:
                 shared = [overload for overload in overloads if overload.method == method]
                 if len(shared) == 1:

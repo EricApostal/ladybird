@@ -244,8 +244,6 @@ private:
         }
         if (AImage_getPlanePixelStride(&image, 1, &pixel_stride) != AMEDIA_OK)
             return;
-        int64_t timestamp = 0;
-        (void)AImage_getTimestamp(&image, &timestamp);
 
         auto upright = upright_size();
         auto chroma_width = (upright.width + 1) / 2;
@@ -266,7 +264,7 @@ private:
             .height = upright.height,
             .data = m_picture.bytes(),
             .bytes_per_row = upright.width,
-            .timestamp = AK::Duration::from_nanoseconds(timestamp),
+            .captured_at = MonotonicTime::now(),
         });
     }
 

@@ -9,8 +9,10 @@ set(SOURCES
     Codecs/HDR10Plus.cpp
     Codecs/HighDynamicRangeMetadataTracker.cpp
     Codecs/MPEG4Audio.cpp
+    Codecs/RawYUV.cpp
     Codecs/StreamFormatTracker.cpp
     Codecs/SupplementalEnhancementInformation.cpp
+    Codecs/VP8.cpp
     Codecs/VP9.cpp
     Color/CodingIndependentCodePoints.cpp
     Color/ColorMetadata.cpp
@@ -23,6 +25,7 @@ set(SOURCES
     FFmpeg/VideoFramesAwaitingOutput.cpp
     HardwareVideoDecoders.cpp
     NonReferenceFrameDetector.cpp
+    RawYUVVideoDecoder.cpp
     VideoDecoderRegistry.cpp
     VideoDecoderServerConnection.cpp
     VideoFrame.cpp

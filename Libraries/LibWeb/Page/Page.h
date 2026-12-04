@@ -38,6 +38,7 @@
 #include <LibIPC/Forward.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMedia/Forward.h>
+#include <LibMedia/PlaybackMode.h>
 #include <LibMediaClient/Forward.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
@@ -716,6 +717,7 @@ private:
 
     PendingNonBlockingDialog m_pending_non_blocking_dialog { PendingNonBlockingDialog::None };
     GC::Weak<HTML::HTMLElement> m_pending_non_blocking_dialog_target;
+    Optional<Utf16String> m_value_before_color_picker;
     Utf16String m_pending_date_picker_input_type;
 
     HashMap<u64, ClipboardRequest> m_pending_clipboard_requests;
@@ -1141,13 +1143,13 @@ public:
 
     // Every audio context and media element gets its own, which plays its sound for this page.
     virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory();
-    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager();
+    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode = Media::PlaybackMode::Default);
     // A media element adopted from another page's document plays its sound for this page from then on.
     virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager&);
     // Every microphone track captures through its own, for this page.
     // Every camera track captures through a stream of its source's, for this page.
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>);
-    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&)>);
+    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
 
     virtual void page_did_start_using_gamepads() { }

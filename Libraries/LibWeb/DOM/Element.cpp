@@ -3888,19 +3888,6 @@ void Element::scroll_into_view(Element::ScrollIntoViewOptions const& options, GC
     // FIXME: 9. Optionally perform some other action that brings the element to the user’s attention.
 }
 
-void Element::scroll_into_view(Variant<bool, ScrollIntoViewOptions> const& arg, GC::Ptr<WebIDL::Promise> promise)
-{
-    if (arg.has<bool>()) {
-        ScrollIntoViewOptions options;
-        if (!arg.get<bool>())
-            options.block = ScrollLogicalPosition::End;
-        scroll_into_view(options, promise);
-        return;
-    }
-
-    scroll_into_view(arg.get<ScrollIntoViewOptions>(), promise);
-}
-
 #define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute)                  \
     Optional<Utf16String> Element::name() const                      \
     {                                                                \
@@ -4232,21 +4219,16 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
     VERIFY(definition);
 
     // 2. Let callback be the value of the entry in definition's lifecycle callbacks with key callbackName.
-    GC::Ptr<Web::WebIDL::CallbackType> callback;
-    if (auto callback_iterator = definition->lifecycle_callbacks().find(callback_name); callback_iterator != definition->lifecycle_callbacks().end())
-        callback = callback_iterator->value;
+    auto lifecycle_callback = HTML::CustomElementDefinition::lifecycle_callback_with_name(callback_name);
+    auto callback = definition->lifecycle_callback(lifecycle_callback);
 
     // 3. If callbackName is "connectedMoveCallback" and callback is null:
-    if (callback_name == HTML::CustomElementReactionNames::connectedMoveCallback && !callback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::ConnectedMoveCallback && !callback) {
         // 1. Let disconnectedCallback be the value of the entry in definition's lifecycle callbacks with key "disconnectedCallback".
-        GC::Ptr<WebIDL::CallbackType> disconnected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::disconnectedCallback); it != definition->lifecycle_callbacks().end())
-            disconnected_callback = it->value;
+        auto disconnected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::DisconnectedCallback);
 
         // 2. Let connectedCallback be the value of the entry in definition's lifecycle callbacks with key "connectedCallback".
-        GC::Ptr<WebIDL::CallbackType> connected_callback;
-        if (auto it = definition->lifecycle_callbacks().find(HTML::CustomElementReactionNames::connectedCallback); it != definition->lifecycle_callbacks().end())
-            connected_callback = it->value;
+        auto connected_callback = definition->lifecycle_callback(HTML::CustomElementDefinition::LifecycleCallback::ConnectedCallback);
 
         // 3. If connectedCallback and disconnectedCallback are null, then return.
         if (!connected_callback && !disconnected_callback)
@@ -4266,13 +4248,13 @@ void Element::enqueue_a_custom_element_callback_reaction(Utf16FlyString const& c
         return;
 
     // 5. If callbackName is "attributeChangedCallback":
-    if (callback_name == HTML::CustomElementReactionNames::attributeChangedCallback) {
+    if (lifecycle_callback == HTML::CustomElementDefinition::LifecycleCallback::AttributeChangedCallback) {
         // 1. Let attributeName be the first element of args.
         VERIFY(arguments.has<CustomElementAttributeChangedCallbackReactionArguments>());
         auto const& attribute_name = arguments.get<CustomElementAttributeChangedCallbackReactionArguments>().attribute_name;
 
         // 2. If definition's observed attributes does not contain attributeName, then return.
-        if (!definition->observed_attributes().contains_slow(attribute_name))
+        if (!definition->observes_attribute(attribute_name))
             return;
     }
 
@@ -4829,14 +4811,14 @@ void Element::scroll(double x, double y, GC::Ptr<WebIDL::Promise> promise)
     //     3. Normalize non-finite values for x and y.
     //     4. Let the left dictionary member of options have the value x.
     //     5. Let the top dictionary member of options have the value y.
-    Bindings::ScrollToOptions options;
+    HTML::ScrollToOptions options;
     options.left = HTML::normalize_non_finite_values(x);
     options.top = HTML::normalize_non_finite_values(y);
     scroll(options, promise);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-element-scroll
-void Element::scroll(Bindings::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
+void Element::scroll(HTML::ScrollToOptions options, GC::Ptr<WebIDL::Promise> promise, Optional<CSSPixelPoint> relative_displacement)
 {
     // 1. If invoked with one argument, follow these substeps:
     //     1. Let options be the argument.
@@ -5369,7 +5351,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
         // NB: libweb_rust has already parsed the classes, and staged those that joined or left with the style engine,
         //     see Rust/src/dom/attributes.rs.
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
-            rare_data->class_list->associated_attribute_changed(value);
+            rare_data->class_list->associated_attribute_changed();
 
         if (style_node_id().value() == 0 && is_connected())
             CSS::record_waiting_element_classes_changed(*this);
@@ -5465,7 +5447,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             }
         }
         if (auto* rare_data = element_rare_data(); rare_data && rare_data->part_list)
-            rare_data->part_list->associated_attribute_changed(value);
+            rare_data->part_list->associated_attribute_changed();
         CSS::record_element_parts_changed(*this);
     } else if (local_name == HTML::AttributeNames::exportparts) {
         CSS::Invalidation::invalidate_style_after_exportparts_attribute_change(*this);
@@ -6171,42 +6153,6 @@ DOM::Element* element_from_value(JS::Value value)
     if (!value.is_object())
         return nullptr;
     return Bindings::impl_from<DOM::Element>(&value.as_object());
-}
-
-static GC::Ref<Geometry::DOMRect> create_dom_rect(CSSPixelRect const& rect)
-{
-    return Geometry::DOMRect::create(static_cast<double>(rect.x()), static_cast<double>(rect.y()), static_cast<double>(rect.width()), static_cast<double>(rect.height()));
-}
-
-GC::Ref<Geometry::DOMRect> get_bounding_client_rect(DOM::Element const& element)
-{
-    return create_dom_rect(element.get_bounding_client_rect());
-}
-
-GC::Ref<Geometry::DOMRectList> get_client_rects(DOM::Element const& element)
-{
-    Vector<Gfx::DoubleRect> rects;
-    for (auto const& rect : element.get_client_rects())
-        rects.append(rect.to_type<double>());
-
-    return Geometry::DOMRectList::create(rects);
-}
-
-GC::Ref<WebIDL::Promise> request_pointer_lock(DOM::Element& element, Optional<PointerLockOptions> const& options)
-{
-    DOM::Element::PointerLockOptions dom_options;
-    if (options.has_value()) {
-        dom_options = DOM::Element::PointerLockOptions {
-            .unadjusted_movement = options->unadjusted_movement,
-        };
-    }
-    auto promise = WebIDL::create_promise_for(element);
-    auto result = element.request_pointer_lock(dom_options);
-    if (result.is_error())
-        WebIDL::reject_promise_with_exception(promise, result.release_error());
-    else
-        WebIDL::resolve_promise(promise);
-    return promise;
 }
 
 WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element& element)

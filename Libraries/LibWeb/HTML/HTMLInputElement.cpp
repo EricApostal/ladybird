@@ -23,6 +23,8 @@
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/RegExpObject.h>
 #include <LibURL/Parser.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
@@ -45,6 +47,7 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -623,6 +626,23 @@ void HTMLInputElement::did_pick_color(Optional<Color> picked_color, ColorPickerU
     }
 }
 
+void HTMLInputElement::did_dismiss_color_picker(Optional<Utf16String> value_before_picker)
+{
+    set_is_open(false);
+
+    if (type_state() != TypeAttributeState::Color || !value_before_picker.has_value())
+        return;
+
+    // The alpha or colorspace attribute can have changed since the picker opened.
+    auto restored_value = value_sanitization_algorithm(*value_before_picker);
+    if (restored_value == value())
+        return;
+
+    m_text_control_core.value = move(restored_value);
+    update_color_well_element();
+    user_interaction_did_change_input_value();
+}
+
 void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, MultipleHandling multiple_handling)
 {
     set_is_open(false);
@@ -653,8 +673,7 @@ void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, Multi
         if (mime_type == "application/octet-stream"sv || mime_type.starts_with("extra/"sv))
             mime_type = {};
 
-        // FIXME: Fill in other fields (e.g. last_modified).
-        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()));
+        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()), selected_file.last_modified());
         files->add_file(file);
     }
 
@@ -2695,6 +2714,112 @@ bool HTMLInputElement::is_mutable() const
         // https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute:concept-fe-mutable
         // The readonly attribute is a boolean attribute that controls whether or not the user can edit the form control. When specified, the element is not mutable.
         && !(has_attribute(AttributeNames::readonly) && is_allowed_to_be_readonly());
+}
+
+}
+
+// NB: The exports for the Rust bindings of HTMLInputElement, declared on the Rust side in
+//     Libraries/LibWeb/Bindings/Rust/src/html/html_input_element.rs.
+namespace Web::HTML {
+
+enum class InputElementBoolean : u8 {
+    Checked,
+    Indeterminate,
+};
+
+enum class InputElementDimension : u8 {
+    Height,
+    Width,
+};
+
+extern "C" {
+bool web_html_input_element_boolean(HTMLInputElement*, InputElementBoolean);
+void web_html_input_element_set_boolean(HTMLInputElement*, InputElementBoolean, bool value);
+u32 web_html_input_element_dimension(HTMLInputElement*, InputElementDimension);
+void web_html_input_element_set_dimension(HTMLInputElement*, InputElementDimension, u32 value);
+FlatPtr web_html_input_element_type(HTMLInputElement*);
+void web_html_input_element_set_type(HTMLInputElement*, FlatPtr value);
+Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement*);
+void web_html_input_element_set_files(HTMLInputElement*, Bindings::RustInterfaceCell* files);
+JSCompletion web_html_input_element_show_picker(HTMLInputElement*);
+}
+
+bool web_html_input_element_boolean(HTMLInputElement* element, InputElementBoolean which)
+{
+    switch (which) {
+    case InputElementBoolean::Checked:
+        return element->checked();
+    case InputElementBoolean::Indeterminate:
+        return element->indeterminate();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_html_input_element_set_boolean(HTMLInputElement* element, InputElementBoolean which, bool value)
+{
+    switch (which) {
+    case InputElementBoolean::Checked:
+        element->set_checked(value);
+        return;
+    case InputElementBoolean::Indeterminate:
+        element->set_indeterminate(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+u32 web_html_input_element_dimension(HTMLInputElement* element, InputElementDimension which)
+{
+    switch (which) {
+    case InputElementDimension::Height:
+        return element->height();
+    case InputElementDimension::Width:
+        return element->width();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_html_input_element_set_dimension(HTMLInputElement* element, InputElementDimension which, u32 value)
+{
+    switch (which) {
+    case InputElementDimension::Height:
+        element->set_height(value);
+        return;
+    case InputElementDimension::Width:
+        element->set_width(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+FlatPtr web_html_input_element_type(HTMLInputElement* element)
+{
+    return element->type().into_raw();
+}
+
+void web_html_input_element_set_type(HTMLInputElement* element, FlatPtr value)
+{
+    auto string = Utf16String::from_raw(value);
+    element->set_type(string);
+}
+
+Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement* element)
+{
+    return element->files().ptr();
+}
+
+void web_html_input_element_set_files(HTMLInputElement* element, Bindings::RustInterfaceCell* files)
+{
+    element->set_files(static_cast<FileAPI::FileList*>(files));
+}
+
+JSCompletion web_html_input_element_show_picker(HTMLInputElement* element)
+{
+    auto& vm = JS::VM::the();
+    auto result = element->show_picker();
+    if (result.is_exception())
+        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
+    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
 }
 
 }

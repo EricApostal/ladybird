@@ -36,7 +36,7 @@ use crate::bindings::services::{
     web_bindings_perform_a_security_check, web_bindings_realm_exposes_experimental_member,
     web_bindings_realm_is_secure_context, web_bindings_realm_is_window, web_bindings_report_an_exception,
     web_bindings_report_an_exception_to_global_object, web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper,
-    web_bindings_with_temporary_execution_context,
+    web_bindings_with_temporary_execution_context, web_bindings_wrap_constructed_object,
 };
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
@@ -310,6 +310,45 @@ pub(crate) fn this_cpp_object(
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
 }
 
+/// The wrapper that a member of an interface implemented in C++ runs on, if the this value is one of the host class, which
+/// only a wrapper of an object of the interface has, and the realm of the this value. A nullish this value stands for
+/// the global object of the current realm.
+#[inline(always)]
+pub(crate) fn this_object_of_host_class(
+    vm: &Vm,
+    host_class: &'static JSHostClass,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
+    let mut this_value = vm.this_value();
+    if this_value.is_nullish() {
+        let current_realm = vm.current_realm().expect("a native function runs in a realm");
+        this_value = Value::from_object(current_realm.global_object());
+    }
+    if this_value.is_object() {
+        let object = this_value.as_object();
+        if is_host_instance_of(&object, host_class) {
+            return Ok((object, object.shape().realm()));
+        }
+    }
+    this_is_no_object_of_host_class(vm, this_value, name, identifier, check_type)
+}
+
+#[cold]
+#[inline(never)]
+fn this_is_no_object_of_host_class(
+    vm: &Vm,
+    this_value: Value,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
+    // NB: This runs after the check above, which no Window or Location object passes.
+    perform_a_security_check(vm, this_value, identifier, check_type)?;
+    vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
+}
+
 /// The object that a wrapper of exactly the interface wraps.
 pub(crate) fn implementation_of<T: Interface>(wrapper: Gc<Object>) -> Ref<T> {
     implementation_if(wrapper).expect("a wrapper holds the cell of its object")
@@ -399,6 +438,16 @@ pub(crate) fn wrap<T: Interface>(cx: &CallContext, object: Ref<T>) -> Gc<Object>
     wrapper.upcast()
 }
 
+/// The cell of a new object of an interface implemented in C++, which a C++ export created for its constructor.
+pub(crate) struct ConstructedCppCell(pub(crate) NonNull<c_void>);
+
+impl ConstructedCppObject for ConstructedCppCell {
+    #[inline(always)]
+    fn wrappable(&self) -> NonNull<c_void> {
+        self.0
+    }
+}
+
 /// The wrapper that a construction creates for the new object of the interface, with the prototype that the new
 /// target of the construction decides.
 pub(crate) fn construct_wrapper<T: Interface>(
@@ -420,6 +469,35 @@ pub(crate) fn construct_wrapper<T: Interface>(
         register_wrapper_outside_main_world(realm, object, wrapper);
     }
     wrapper
+}
+
+/// A new object of an interface implemented in C++ that the constructor steps of the interface create in Rust.
+pub(crate) trait ConstructedCppObject {
+    /// The start of the cell of the object, a Bindings::GCAllocatedWrappable.
+    fn wrappable(&self) -> NonNull<c_void>;
+}
+
+/// The wrapper that a construction creates for the new object of an interface implemented in C++, which the
+/// Web::Bindings::InterfaceName `interface_name` names, with the prototype that the new target of the construction
+/// decides.
+pub(crate) fn construct_cpp_wrapper(
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    object: impl ConstructedCppObject,
+    interface_name: u16,
+) -> Gc<Object> {
+    // SAFETY: The realm, the object and the prototype are live, and the object implements the interface.
+    let wrapper = unsafe {
+        web_bindings_wrap_constructed_object(
+            realm.as_ptr().cast(),
+            object.wrappable().as_ptr(),
+            prototype.as_ptr().cast(),
+            interface_name,
+        )
+    };
+    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the new object");
+    // SAFETY: LibWeb returns a live wrapper.
+    unsafe { Gc::from_non_null(wrapper) }
 }
 
 fn register_wrapper_outside_main_world<T: Interface>(realm: Gc<Realm>, object: Ref<T>, wrapper: Gc<HostObject>) {
@@ -804,6 +882,27 @@ pub(crate) fn define_operation(
         behaviour,
         length,
         PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
+        None,
+    );
+}
+
+/// Defines an unforgeable operation of an interface implemented in C++ on an object of the interface, which is not
+/// writable or configurable, as LibWeb's C++ bindings define it: https://webidl.spec.whatwg.org/#define-the-unforgeable-regular-operations
+pub(crate) fn define_unforgeable_operation(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
+    name: &str,
+    behaviour: RawNativeFunctionPointer,
+    length: i32,
+) {
+    object.define_native_function(
+        vm,
+        realm,
+        &PropertyKey::from_utf8(name),
+        behaviour,
+        length,
+        PropertyAttributes::new(Attribute::ENUMERABLE),
         None,
     );
 }

@@ -48,11 +48,6 @@ GC::Ref<Range> Range::create(Document& document)
     return GC::Heap::the().allocate<Range>(document);
 }
 
-WebIDL::ExceptionOr<GC::Ref<Range>> Range::create_for_constructor(JS::Object& relevant_global_object)
-{
-    return Range::create(HTML::relevant_window(relevant_global_object).associated_document());
-}
-
 GC::Ref<Range> Range::create(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset)
 {
     return GC::Heap::the().allocate<Range>(start_container, start_offset, end_container, end_offset);
@@ -263,6 +258,16 @@ void Range::collapse(bool to_start)
 GC::Ref<Range> Range::clone_range() const
 {
     return Range::create(start_container(), start_offset(), end_container(), end_offset());
+}
+
+extern "C" {
+// NB: The Rust bindings of Range call this, see Bindings/Rust/src/dom/range.rs.
+WEB_API Range* web_dom_range_create(Node* start_container, u32 start_offset, Node* end_container, u32 end_offset);
+}
+
+Range* web_dom_range_create(Node* start_container, u32 start_offset, Node* end_container, u32 end_offset)
+{
+    return Range::create(*start_container, start_offset, *end_container, end_offset).ptr();
 }
 
 // https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer

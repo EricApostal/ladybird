@@ -5,7 +5,6 @@ set(SOURCES
     DevToolsDebugger.cpp
     DevToolsIndexedDB.cpp
     ExtensionRuntime.cpp
-    IndexedDBPersistence.cpp
     PageClient.cpp
     PageHost.cpp
     TestConnection.cpp

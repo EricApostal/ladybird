@@ -13,6 +13,7 @@
 #include <AK/Utf16String.h>
 #include <LibAudio/Forward.h>
 #include <LibMedia/Forward.h>
+#include <LibMediaCodecs/Codecs/StreamFormatTracker.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/Bindings/MediaStreamTrack.h>
 #include <LibWeb/Bindings/RTCPeerConnection.h>
@@ -217,11 +218,26 @@ private:
     // [[PendingRemoteDescription]]
     GC::Ptr<RTCSessionDescription> m_pending_remote_description;
 
+    // Times received media by its RTP timestamps, which keep its frames as far apart as they were captured, from the
+    // frame that arrived soonest after it was sent.
+    class ReceivedMediaTiming {
+    public:
+        MonotonicTime capture_time_of(u32 rtp_timestamp, u32 clock_rate, MonotonicTime arrived_at);
+
+    private:
+        // RTP timestamps wrap around every 13 hours or so, and are counted on from the first one received.
+        Optional<u32> m_last_rtp_timestamp;
+        i64 m_elapsed_rtp_ticks { 0 };
+        i64 m_anchor_rtp_ticks { 0 };
+        MonotonicTime m_anchor_time;
+    };
+
     // Decoded audio goes to the receiver's track, and from there to whatever consumes it: media elements,
     // WebAudio, or another peer connection.
     struct ReceiverAudioDecoder {
         Media::CodecID codec { Media::CodecID::Unknown };
         NonnullOwnPtr<Media::AudioDecoder> decoder;
+        ReceivedMediaTiming timing;
     };
     HashMap<u64, ReceiverAudioDecoder> m_receiver_audio_decoders;
     Vector<float> m_decoded_audio_scratch;
@@ -229,9 +245,7 @@ private:
 
     // Received video stays encoded on its way to the receiver's track, and is decoded by whatever plays the track.
     struct ReceivedVideo {
-        // RTP timestamps wrap around every 13 hours or so, and are counted on from the first one delivered.
-        Optional<u32> last_rtp_timestamp;
-        i64 elapsed_rtp_ticks { 0 };
+        ReceivedMediaTiming timing;
         // Frames are numbered as they arrive. Each one but a key frame needs the one before it, so when a transform
         // doesn't hand a frame back, the ones after it are of no use until the next key frame.
         u64 next_frame_id { 0 };
@@ -256,6 +270,8 @@ private:
         u64 source_frames { 0 };
         Vector<float> float_accumulator;
         Atomic<size_t> pending_frames { 0 };
+        // Frames that were dropped before reaching the main thread, whose time still passes on the wire.
+        Atomic<u32> dropped_frames { 0 };
     };
     // Main-thread state for encoding and routing the producer's 20 ms PCM frames.
     struct OutgoingAudioPipeline {
@@ -267,6 +283,7 @@ private:
         u64 generation { 0 };
         u32 next_rtp_timestamp { 0 };
         u16 next_sequence_number { 0 };
+        Optional<u32> last_sent_rtp_timestamp;
     };
     HashMap<u64, NonnullOwnPtr<OutgoingAudioPipeline>> m_outgoing_audio_pipelines;
     HashTable<u64> m_requested_senders;
@@ -287,7 +304,7 @@ private:
         RefPtr<MediaCapture::VideoFrameSink> sink;
         GC::Ptr<MediaCapture::MediaStreamTrack> track;
         // Frames are stamped with how long after the first one they were captured.
-        Optional<AK::Duration> first_timestamp;
+        Optional<MonotonicTime> first_captured_at;
         u64 next_frame_id { 0 };
         u16 next_sequence_number { 0 };
         // The backend moves its clock on by a duration after each frame, which is the time from the frame before.
@@ -295,6 +312,13 @@ private:
         SentVideoCodec codec;
         bool has_warned_about_codec { false };
         u64 pipeline { 0 };
+        // Follows the track's key frames for the size of their pictures, which black frames are sent at.
+        OwnPtr<Media::Codecs::StreamFormatTracker> key_frame_format_tracker;
+        // While the track's output is disabled, or the track has ended, black frames are sent instead of its own. The
+        // encoder starts once there is a size to send them at.
+        bool sends_black { false };
+        RefPtr<MediaCapture::VideoTrackEncoder> black_frame_encoder;
+        RefPtr<Core::Timer> black_frame_timer;
     };
     HashMap<u64, OutgoingVideo> m_outgoing_video;
     u64 m_next_outgoing_video_pipeline { 1 };
@@ -303,6 +327,10 @@ private:
     void start_outgoing_video_for_sender(GC::Ref<RTCRtpSender>);
     void stop_outgoing_video_for_sender(u64 sender_id);
     void route_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const&);
+    void send_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const&);
+    void update_black_video_for_sender(u64 sender_id);
+    static void stop_black_video(OutgoingVideo&);
+    static void request_key_frame_for_outgoing_video(OutgoingVideo&);
 };
 
 }

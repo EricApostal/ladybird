@@ -47,7 +47,6 @@ set(SOURCES
     HistoryDebug.cpp
     HistoryStore.cpp
     HybridSession.cpp
-    IndexedDBStore.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
@@ -91,6 +90,8 @@ set(SOURCES
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
     SiteCompatibility.cpp
+    IndexedDBRegistry.cpp
+    IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
     SystemDescription.cpp

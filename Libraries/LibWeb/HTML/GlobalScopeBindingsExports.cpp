@@ -13,6 +13,7 @@
 #include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/MediaQueryList.h>
 #include <LibWeb/CSS/Screen.h>
 #include <LibWeb/CSS/VisualViewport.h>
@@ -27,8 +28,10 @@
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/External.h>
 #include <LibWeb/HTML/History.h>
+#include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Navigator.h>
+#include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
 #include <LibWeb/HTML/Storage.h>
@@ -76,7 +79,6 @@ enum class WindowMoveOrResize : u8 {
 enum class GlobalScopeObject : u8 {
     History,
     Navigation,
-    CustomElements,
     Locationbar,
     Menubar,
     Personalbar,
@@ -101,6 +103,25 @@ enum class GlobalScopeObject : u8 {
     WorkerLocation,
     WorkerNavigator,
     ServiceWorkerCookieStore,
+    Document,
+};
+
+enum class WindowCrossOriginValue : u8 {
+    Window,
+    Self,
+    Location,
+    Closed,
+    Frames,
+    Length,
+    Top,
+    Opener,
+    Parent,
+};
+
+enum class WindowCrossOriginSteps : u8 {
+    Close,
+    Focus,
+    Blur,
 };
 
 enum class GlobalScopeString : u8 {
@@ -177,6 +198,8 @@ extern "C" {
 double web_html_window_metric(DOM::EventTarget*, WindowMetric);
 void web_html_window_move_or_resize(DOM::EventTarget*, WindowMoveOrResize, i32, i32);
 JSCompletion web_html_global_scope_object(DOM::EventTarget*, bool is_window, JS::Realm*, GlobalScopeObject);
+CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget*);
+CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget*);
 FlatPtr web_html_global_scope_string(DOM::EventTarget*, bool is_window, GlobalScopeString);
 void web_html_global_scope_set_string(DOM::EventTarget*, GlobalScopeString, FlatPtr);
 bool web_html_global_scope_boolean(DOM::EventTarget*, bool is_window, GlobalScopeBoolean);
@@ -187,6 +210,11 @@ bool web_html_window_confirm(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_prompt(DOM::EventTarget*, FlatPtr message, FlatPtr default_, FlatPtr* result);
 bool web_html_window_find(DOM::EventTarget*, FlatPtr string);
 JSCompletion web_html_window_open(DOM::EventTarget*, JS::Realm*, FlatPtr url, FlatPtr target, FlatPtr features);
+JSValue web_html_window_cross_origin_value(DOM::EventTarget*, RemoteWindow*, JS::Realm*, WindowCrossOriginValue);
+void web_html_window_cross_origin_steps(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginSteps);
+RemoteNavigable* web_html_remote_window_navigable(RemoteWindow*);
+JSCompletion web_html_window_set_opener(DOM::EventTarget*, JS::Realm*, JSValue);
+void* web_html_window_get_computed_style(DOM::EventTarget*, DOM::Element*, bool has_pseudo_element, FlatPtr pseudo_element);
 CSS::MediaQueryList* web_html_window_match_media(DOM::EventTarget*, FlatPtr query);
 Selection::Selection* web_html_window_get_selection(DOM::EventTarget*);
 void web_html_window_scroll(DOM::EventTarget*, WindowScroll, u8 behavior, bool has_left, double left, bool has_top, double top, WebIDL::Promise*);
@@ -257,8 +285,6 @@ JSCompletion web_html_global_scope_object(DOM::EventTarget* target, bool is_wind
             return wrapped(*realm, as_window(target).history());
         case GlobalScopeObject::Navigation:
             return wrapped(*realm, as_window(target).navigation());
-        case GlobalScopeObject::CustomElements:
-            return wrapped(*realm, as_window(target).custom_elements());
         case GlobalScopeObject::Locationbar:
             return wrapped(*realm, as_window(target).locationbar());
         case GlobalScopeObject::Menubar:
@@ -301,6 +327,8 @@ JSCompletion web_html_global_scope_object(DOM::EventTarget* target, bool is_wind
             return wrapped(*realm, as_worker_global_scope(target).navigator());
         case GlobalScopeObject::ServiceWorkerCookieStore:
             return wrapped(*realm, static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).cookie_store());
+        case GlobalScopeObject::Document:
+            return wrapped(*realm, GC::Ref { const_cast<DOM::Document&>(*as_window(target).document()) });
         default:
             break;
         }
@@ -407,6 +435,86 @@ JSCompletion web_html_window_open(DOM::EventTarget* target, JS::Realm* realm, Fl
     return completion_of(realm->vm(), window_proxy_value(*realm, result.release_value()));
 }
 
+JSValue web_html_window_cross_origin_value(DOM::EventTarget* target, RemoteWindow* remote_window, JS::Realm* realm, WindowCrossOriginValue which)
+{
+    // NB: A RemoteWindow declares the members that cross-origin access allows as Window does.
+    auto value = [&](auto& window) -> JS::Value {
+        switch (which) {
+        case WindowCrossOriginValue::Window:
+            return window_proxy_value(*realm, window.window());
+        case WindowCrossOriginValue::Self:
+            return window_proxy_value(*realm, window.self());
+        case WindowCrossOriginValue::Location:
+            return wrapped(*realm, window.location());
+        case WindowCrossOriginValue::Closed:
+            return JS::Value(window.closed());
+        case WindowCrossOriginValue::Frames:
+            return window_proxy_value(*realm, window.frames());
+        case WindowCrossOriginValue::Length:
+            return JS::Value(window.length());
+        case WindowCrossOriginValue::Top:
+            return window_proxy_value(*realm, window.top());
+        case WindowCrossOriginValue::Opener:
+            return window.opener();
+        case WindowCrossOriginValue::Parent:
+            return window_proxy_value(*realm, window.parent());
+        }
+        VERIFY_NOT_REACHED();
+    };
+    if (remote_window)
+        return JS::HostABI::value_to_abi(value(*remote_window));
+    return JS::HostABI::value_to_abi(value(as_window(target)));
+}
+
+void web_html_window_cross_origin_steps(DOM::EventTarget* target, RemoteWindow* remote_window, WindowCrossOriginSteps which)
+{
+    auto steps = [&](auto& window) {
+        switch (which) {
+        case WindowCrossOriginSteps::Close:
+            return window.close();
+        case WindowCrossOriginSteps::Focus:
+            return window.focus();
+        case WindowCrossOriginSteps::Blur:
+            return window.blur();
+        }
+        VERIFY_NOT_REACHED();
+    };
+    if (remote_window)
+        return steps(*remote_window);
+    return steps(as_window(target));
+}
+
+RemoteNavigable* web_html_remote_window_navigable(RemoteWindow* remote_window)
+{
+    return remote_window->post_message_target().ptr();
+}
+
+JSCompletion web_html_window_set_opener(DOM::EventTarget* target, JS::Realm* realm, JSValue value)
+{
+    auto result = as_window(target).set_opener(JS::HostABI::value_from_abi(value));
+    if (result.is_exception())
+        return completion_of(realm->vm(), result.release_error());
+    return completion_of(realm->vm(), JS::js_undefined());
+}
+
+void* web_html_window_get_computed_style(DOM::EventTarget* target, DOM::Element* element, bool has_pseudo_element, FlatPtr pseudo_element)
+{
+    Optional<Utf16String> pseudo_element_string;
+    if (has_pseudo_element)
+        pseudo_element_string = Utf16String::from_raw(pseudo_element);
+    return &as_window(target).get_computed_style(*element, pseudo_element_string)->ensure_owner();
+}
+
+CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget* target)
+{
+    return as_worker_global_scope(target).fonts().ptr();
+}
+
+CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget* target)
+{
+    return as_window(target).custom_elements().ptr();
+}
+
 CSS::MediaQueryList* web_html_window_match_media(DOM::EventTarget* target, FlatPtr query)
 {
     return MUST(as_window(target).match_media(Utf16String::from_raw(query))).ptr();
@@ -419,7 +527,7 @@ Selection::Selection* web_html_window_get_selection(DOM::EventTarget* target)
 
 void web_html_window_scroll(DOM::EventTarget* target, WindowScroll kind, u8 behavior, bool has_left, double left, bool has_top, double top, WebIDL::Promise* promise)
 {
-    Bindings::ScrollToOptions options;
+    HTML::ScrollToOptions options;
     options.behavior = static_cast<Bindings::ScrollBehavior>(behavior);
     if (has_left)
         options.left = left;

@@ -5,53 +5,64 @@
  */
 
 #include <AK/Array.h>
-#include <AK/Hex.h>
-#include <LibDatabase/Database.h>
 #include <LibWebView/IndexedDBStore.h>
 
 namespace WebView {
 
 static constexpr u32 INDEXED_DB_SCHEMA_BASELINE_VERSION = 1u;
 
-// What a database is known by in memory. A storage key holds no newline.
-static ByteString identity_of(String const& storage_key, ByteBuffer const& database_name)
+ErrorOr<Database::MigrationOutcome> IndexedDBStore::migrate_schema(Database::Database& database, Database::MigrationMode mode)
 {
-    return ByteString::formatted("{}\n{}", storage_key, encode_hex(database_name.bytes()));
-}
-
-ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::create(ByteString const& directory)
-{
-    auto database = TRY(Database::Database::create(directory, "IndexedDB"sv));
-
     auto migrations = to_array<Database::Migration>({
         {
             .version = INDEXED_DB_SCHEMA_BASELINE_VERSION,
             .sql = R"#(
-                CREATE TABLE IF NOT EXISTS IndexedDBRows (
+                CREATE TABLE IF NOT EXISTS IndexedDBDatabases (
+                    storage_key TEXT NOT NULL,
+                    name BLOB NOT NULL,
+                    metadata BLOB NOT NULL,
+                    last_write INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(storage_key, name)
+                );
+                CREATE TABLE IF NOT EXISTS IndexedDBRecords (
                     storage_key TEXT NOT NULL,
                     database_name BLOB NOT NULL,
-                    row_key BLOB NOT NULL,
-                    row_value BLOB NOT NULL,
-                    last_modified INTEGER NOT NULL,
-                    PRIMARY KEY(storage_key, database_name, row_key)
+                    store INTEGER NOT NULL,
+                    key BLOB NOT NULL,
+                    value BLOB NOT NULL,
+                    index_keys BLOB NOT NULL,
+                    PRIMARY KEY(storage_key, database_name, store, key)
                 );
             )#"sv,
         },
     });
-    if (TRY(database->migrate("IndexedDB"sv, migrations)) != Database::MigrationOutcome::Success)
-        return Error::from_string_literal("The IndexedDB databases were written by a newer version of the browser");
 
+    return database.migrate("IndexedDB"sv, migrations, mode);
+}
+
+ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::create(Database::Database& database)
+{
     Statements statements {};
-    statements.select_rows = TRY(database->prepare_statement("SELECT row_key, row_value FROM IndexedDBRows WHERE storage_key = ? AND database_name = ?;"sv));
-    statements.select_names = TRY(database->prepare_statement("SELECT DISTINCT database_name FROM IndexedDBRows WHERE storage_key = ?;"sv));
-    statements.put_row = TRY(database->prepare_statement("INSERT OR REPLACE INTO IndexedDBRows (storage_key, database_name, row_key, row_value, last_modified) VALUES (?, ?, ?, ?, ?);"sv));
-    statements.delete_row = TRY(database->prepare_statement("DELETE FROM IndexedDBRows WHERE storage_key = ? AND database_name = ? AND row_key = ?;"sv));
-    statements.delete_database = TRY(database->prepare_statement("DELETE FROM IndexedDBRows WHERE storage_key = ? AND database_name = ?;"sv));
-    // The schema row, whose key is the single byte "S", carries when the database was last written to.
-    statements.touch_database = TRY(database->prepare_statement("UPDATE IndexedDBRows SET last_modified = ? WHERE storage_key = ? AND database_name = ? AND row_key = X'53';"sv));
-    statements.delete_modified_since = TRY(database->prepare_statement("DELETE FROM IndexedDBRows WHERE (storage_key, database_name) IN (SELECT storage_key, database_name FROM IndexedDBRows WHERE last_modified >= ?);"sv));
 
-    return adopt_own(*new IndexedDBStore { move(database), statements });
+    statements.select_databases = TRY(database.prepare_statement("SELECT name, metadata FROM IndexedDBDatabases WHERE storage_key = ?;"sv));
+    statements.select_records = TRY(database.prepare_statement("SELECT database_name, store, key, value, index_keys FROM IndexedDBRecords WHERE storage_key = ?;"sv));
+    statements.put_database = TRY(database.prepare_statement("INSERT OR REPLACE INTO IndexedDBDatabases (storage_key, name, metadata) VALUES (?, ?, ?);"sv));
+    statements.put_record = TRY(database.prepare_statement("INSERT OR REPLACE INTO IndexedDBRecords (storage_key, database_name, store, key, value, index_keys) VALUES (?, ?, ?, ?, ?, ?);"sv));
+    statements.delete_record = TRY(database.prepare_statement("DELETE FROM IndexedDBRecords WHERE storage_key = ? AND database_name = ? AND store = ? AND key = ?;"sv));
+    statements.delete_store = TRY(database.prepare_statement("DELETE FROM IndexedDBRecords WHERE storage_key = ? AND database_name = ? AND store = ?;"sv));
+    statements.delete_database = TRY(database.prepare_statement("DELETE FROM IndexedDBDatabases WHERE storage_key = ? AND name = ?;"sv));
+    statements.delete_database_records = TRY(database.prepare_statement("DELETE FROM IndexedDBRecords WHERE storage_key = ? AND database_name = ?;"sv));
+    statements.set_last_write = TRY(database.prepare_statement("UPDATE IndexedDBDatabases SET last_write = ? WHERE storage_key = ? AND name = ?;"sv));
+    statements.select_storage_keys_written_since = TRY(database.prepare_statement("SELECT DISTINCT storage_key FROM IndexedDBDatabases WHERE last_write >= ?;"sv));
+    statements.delete_storage_key_databases = TRY(database.prepare_statement("DELETE FROM IndexedDBDatabases WHERE storage_key = ?;"sv));
+    statements.delete_storage_key_records = TRY(database.prepare_statement("DELETE FROM IndexedDBRecords WHERE storage_key = ?;"sv));
+    statements.estimate_size_written_since = TRY(database.prepare_statement(R"#(
+        SELECT
+            (SELECT COALESCE(SUM(OCTET_LENGTH(storage_key) + OCTET_LENGTH(name) + OCTET_LENGTH(metadata)), 0) FROM IndexedDBDatabases WHERE storage_key IN (SELECT storage_key FROM IndexedDBDatabases WHERE last_write >= ?))
+          + (SELECT COALESCE(SUM(OCTET_LENGTH(storage_key) + OCTET_LENGTH(database_name) + OCTET_LENGTH(key) + OCTET_LENGTH(value) + OCTET_LENGTH(index_keys)), 0) FROM IndexedDBRecords WHERE storage_key IN (SELECT storage_key FROM IndexedDBDatabases WHERE last_write >= ?));
+    )#"sv));
+
+    return adopt_own(*new IndexedDBStore { database, statements });
 }
 
 IndexedDBStore::IndexedDBStore(NonnullRefPtr<Database::Database> database, Statements statements)
@@ -60,74 +71,195 @@ IndexedDBStore::IndexedDBStore(NonnullRefPtr<Database::Database> database, State
 {
 }
 
-IndexedDBStore::~IndexedDBStore() = default;
-
-ErrorOr<Optional<IndexedDBStore::Rows>> IndexedDBStore::load(u64 client_id, String const& storage_key, ByteBuffer const& database_name, bool has_copy)
+bool IndexedDBStore::load(StringView storage_key_view, OnDatabase const& on_database, OnRecord const& on_record)
 {
-    auto& current_clients = m_current_clients.ensure(identity_of(storage_key, database_name));
-    if (has_copy && current_clients.contains(client_id))
-        return Optional<Rows> {};
+    auto storage_key = MUST(String::from_utf8(storage_key_view));
 
-    Rows rows;
-    TRY(m_database->try_execute_statement(
-        m_statements.select_rows,
-        [&](auto statement_id) -> ErrorOr<void> {
-            TRY(rows.keys.try_append(m_database->result_column<ByteBuffer>(statement_id, 0)));
-            TRY(rows.values.try_append(m_database->result_column<ByteBuffer>(statement_id, 1)));
-            return {};
-        },
-        storage_key, database_name));
+    // NB: Nothing is handed over unless every row could be read: A database without some of its records would have
+    //     its next write replace rows that this didn't read.
+    struct DatabaseRow {
+        ByteBuffer name;
+        ByteBuffer metadata;
+    };
+    struct RecordRow {
+        ByteBuffer database;
+        u64 store { 0 };
+        ByteBuffer key;
+        ByteBuffer value;
+        ByteBuffer index_keys;
+    };
+    Vector<DatabaseRow> databases;
+    Vector<RecordRow> records;
 
-    current_clients.set(client_id);
-    return Optional<Rows> { move(rows) };
-}
-
-ErrorOr<Vector<ByteBuffer>> IndexedDBStore::database_names(String const& storage_key)
-{
-    Vector<ByteBuffer> names;
-    TRY(m_database->try_execute_statement(
-        m_statements.select_names,
-        [&](auto statement_id) -> ErrorOr<void> {
-            TRY(names.try_append(m_database->result_column<ByteBuffer>(statement_id, 0)));
-            return {};
-        },
-        storage_key));
-    return names;
-}
-
-ErrorOr<void> IndexedDBStore::commit(u64 client_id, String const& storage_key, ByteBuffer const& database_name, bool replaces_database,
-    Vector<ByteBuffer> const& put_keys, Vector<ByteBuffer> const& put_values, Vector<ByteBuffer> const& deleted_keys)
-{
-    if (put_keys.size() != put_values.size())
-        return Error::from_string_literal("A write has keys and values that do not match");
-
-    // Whether or not the write succeeds, no other client's copy is the one kept here any more. The writer's is if it
-    // was before.
-    auto& current_clients = m_current_clients.ensure(identity_of(storage_key, database_name));
-    auto writer_was_current = current_clients.contains(client_id);
-    current_clients.clear();
-
-    auto now = UnixDateTime::now();
-    TRY(m_database->transaction([&]() -> ErrorOr<void> {
-        if (replaces_database)
-            TRY(m_database->try_execute_statement(m_statements.delete_database, {}, storage_key, database_name));
-        for (size_t i = 0; i < put_keys.size(); ++i)
-            TRY(m_database->try_execute_statement(m_statements.put_row, {}, storage_key, database_name, put_keys[i], put_values[i], now));
-        for (auto const& key : deleted_keys)
-            TRY(m_database->try_execute_statement(m_statements.delete_row, {}, storage_key, database_name, key));
-        TRY(m_database->try_execute_statement(m_statements.touch_database, {}, now, storage_key, database_name));
+    // NB: Both reads see one committed state, so the records match the shapes even if another process on the same
+    //     profile writes in between.
+    auto result = m_database->read_transaction([&]() -> ErrorOr<void> {
+        TRY(m_database->try_execute_statement(
+            m_statements.select_databases,
+            [&](auto statement_id) -> ErrorOr<void> {
+                databases.append({ m_database->result_column<ByteBuffer>(statement_id, 0), m_database->result_column<ByteBuffer>(statement_id, 1) });
+                return {};
+            },
+            storage_key));
+        TRY(m_database->try_execute_statement(
+            m_statements.select_records,
+            [&](auto statement_id) -> ErrorOr<void> {
+                auto store = m_database->result_column<i64>(statement_id, 1);
+                if (store < 0)
+                    return Error::from_string_literal("An IndexedDB record has a negative object store id");
+                records.append({
+                    m_database->result_column<ByteBuffer>(statement_id, 0),
+                    static_cast<u64>(store),
+                    m_database->result_column<ByteBuffer>(statement_id, 2),
+                    m_database->result_column<ByteBuffer>(statement_id, 3),
+                    m_database->result_column<ByteBuffer>(statement_id, 4),
+                });
+                return {};
+            },
+            storage_key));
         return {};
-    }));
+    });
+    if (result.is_error()) {
+        warnln("Unable to load IndexedDB databases: {}", result.error());
+        return false;
+    }
 
-    if (writer_was_current)
-        current_clients.set(client_id);
-    return {};
+    for (auto const& database : databases)
+        on_database(database.name, database.metadata);
+    for (auto const& record : records)
+        on_record(record.database, record.store, record.key, record.value, record.index_keys);
+    return true;
 }
 
-ErrorOr<void> IndexedDBStore::remove_databases_modified_since(UnixDateTime since)
+void IndexedDBStore::begin_write(StringView storage_key, ReadonlyBytes database)
 {
-    m_current_clients.clear();
-    return m_database->try_execute_statement(m_statements.delete_modified_since, {}, since);
+    m_storage_key = MUST(String::from_utf8(storage_key));
+    m_database_name = MUST(ByteBuffer::copy(database));
+    m_pending_writes.clear();
+}
+
+void IndexedDBStore::put_metadata(ReadonlyBytes metadata)
+{
+    m_pending_writes.append({ .type = PendingWrite::Type::Metadata, .value = MUST(ByteBuffer::copy(metadata)) });
+}
+
+// NB: SQLite's integers are signed; an id the backend gives an object store stays far below 2^63.
+static i64 store_id(u64 store)
+{
+    return static_cast<i64>(store);
+}
+
+void IndexedDBStore::put_record(u64 store, ReadonlyBytes key, ReadonlyBytes value, ReadonlyBytes index_keys)
+{
+    m_pending_writes.append({
+        .type = PendingWrite::Type::Record,
+        .store = store_id(store),
+        .key = MUST(ByteBuffer::copy(key)),
+        .value = MUST(ByteBuffer::copy(value)),
+        .index_keys = MUST(ByteBuffer::copy(index_keys)),
+    });
+}
+
+void IndexedDBStore::delete_record(u64 store, ReadonlyBytes key)
+{
+    m_pending_writes.append({ .type = PendingWrite::Type::DeleteRecord, .store = store_id(store), .key = MUST(ByteBuffer::copy(key)) });
+}
+
+void IndexedDBStore::delete_store(u64 store)
+{
+    m_pending_writes.append({ .type = PendingWrite::Type::DeleteStore, .store = store_id(store) });
+}
+
+void IndexedDBStore::delete_database()
+{
+    m_pending_writes.append({ .type = PendingWrite::Type::DeleteDatabase });
+}
+
+bool IndexedDBStore::end_write(bool durable)
+{
+    auto writes = move(m_pending_writes);
+    auto write = [&]() -> ErrorOr<void> {
+        ReadonlyBytes database_name = m_database_name;
+        for (auto const& write : writes) {
+            switch (write.type) {
+            case PendingWrite::Type::Metadata:
+                TRY(m_database->try_execute_statement(m_statements.put_database, {}, m_storage_key, database_name, write.value.bytes()));
+                break;
+            case PendingWrite::Type::Record:
+                TRY(m_database->try_execute_statement(m_statements.put_record, {}, m_storage_key, database_name, write.store, write.key.bytes(), write.value.bytes(), write.index_keys.bytes()));
+                break;
+            case PendingWrite::Type::DeleteRecord:
+                TRY(m_database->try_execute_statement(m_statements.delete_record, {}, m_storage_key, database_name, write.store, write.key.bytes()));
+                break;
+            case PendingWrite::Type::DeleteStore:
+                TRY(m_database->try_execute_statement(m_statements.delete_store, {}, m_storage_key, database_name, write.store));
+                break;
+            case PendingWrite::Type::DeleteDatabase:
+                TRY(m_database->try_execute_statement(m_statements.delete_database, {}, m_storage_key, database_name));
+                TRY(m_database->try_execute_statement(m_statements.delete_database_records, {}, m_storage_key, database_name));
+                break;
+            }
+        }
+        TRY(m_database->try_execute_statement(m_statements.set_last_write, {}, UnixDateTime::now().milliseconds_since_epoch(), m_storage_key, database_name));
+        return {};
+    };
+    auto result = durable ? m_database->durable_transaction(move(write)) : m_database->transaction(move(write));
+    if (result.is_error()) {
+        warnln("Unable to persist an IndexedDB change: {}", result.error());
+        return false;
+    }
+    return true;
+}
+
+Vector<String> IndexedDBStore::storage_keys_written_since(UnixDateTime since) const
+{
+    Vector<String> storage_keys;
+    auto result = m_database->try_execute_statement(
+        m_statements.select_storage_keys_written_since,
+        [&](auto statement_id) -> ErrorOr<void> {
+            storage_keys.append(m_database->result_column<String>(statement_id, 0));
+            return {};
+        },
+        since.milliseconds_since_epoch());
+    if (result.is_error())
+        warnln("Unable to list the storage keys of IndexedDB databases: {}", result.error());
+    return storage_keys;
+}
+
+bool IndexedDBStore::delete_storage_key(StringView storage_key_view)
+{
+    auto storage_key = MUST(String::from_utf8(storage_key_view));
+    auto result = m_database->transaction([&]() -> ErrorOr<void> {
+        TRY(m_database->try_execute_statement(m_statements.delete_storage_key_databases, {}, storage_key));
+        TRY(m_database->try_execute_statement(m_statements.delete_storage_key_records, {}, storage_key));
+        return {};
+    });
+    if (result.is_error()) {
+        warnln("Unable to delete the IndexedDB databases of {} from the profile: {}", storage_key, result.error());
+        return false;
+    }
+    return true;
+}
+
+Requests::CacheSizes IndexedDBStore::estimate_size_written_since(UnixDateTime since) const
+{
+    auto estimate = [&](i64 since_milliseconds) -> u64 {
+        u64 size = 0;
+        auto result = m_database->try_execute_statement(
+            m_statements.estimate_size_written_since,
+            [&](auto statement_id) -> ErrorOr<void> {
+                size = static_cast<u64>(max<i64>(m_database->result_column<i64>(statement_id, 0), 0));
+                return {};
+            },
+            since_milliseconds, since_milliseconds);
+        if (result.is_error())
+            warnln("Unable to estimate the size of IndexedDB databases: {}", result.error());
+        return size;
+    };
+    Requests::CacheSizes sizes;
+    sizes.since_requested_time = estimate(since.milliseconds_since_epoch());
+    sizes.total = estimate(0);
+    return sizes;
 }
 
 }

@@ -462,7 +462,7 @@ pub struct ElementStepHooks {
     pub create_dom_token_list:
         unsafe extern "C" fn(element: RawNodeRef, attribute: TokenListAttribute) -> NonNull<c_void>,
     /// See [`dom_token_list_attribute_changed`].
-    pub dom_token_list_attribute_changed: unsafe extern "C" fn(list: NonNull<c_void>, value: usize, has_value: bool),
+    pub dom_token_list_attribute_changed: unsafe extern "C" fn(list: NonNull<c_void>),
     /// See [`enqueue_form_disabled_callback_reaction`].
     pub enqueue_form_disabled_callback_reaction: unsafe extern "C" fn(element: RawNodeRef, is_disabled: bool),
     /// See [`enqueue_form_reset_callback_reaction`].
@@ -1768,8 +1768,6 @@ pub enum MediaStep {
     HasPlaybackManager,
     /// Whether the playback manager of the element, which it must have, has reached the end of the media resource.
     PlaybackManagerHasEnded,
-    /// Whether the MediaStream that the element plays is active.
-    MediaStreamIsActive,
     /// https://html.spec.whatwg.org/multipage/media.html#allowed-to-play
     IsAllowedToPlay,
     /// Whether the node document of the element lets it autoplay: its active sandboxing flag set does not have the
@@ -2651,6 +2649,23 @@ pub(crate) fn remove_task(main_thread: &mut MainThread<'_>, task_id: u64) {
 pub enum TokenListAttribute {
     For,
     Rel,
+    Sizes,
+    Blocking,
+    Sandbox,
+}
+
+impl TokenListAttribute {
+    /// The local name of the content attribute that the DOMTokenList reflects.
+    #[inline(always)]
+    pub(crate) const fn local_name(self) -> &'static str {
+        match self {
+            Self::For => "for",
+            Self::Rel => "rel",
+            Self::Sizes => "sizes",
+            Self::Blocking => "blocking",
+            Self::Sandbox => "sandbox",
+        }
+    }
 }
 
 /// A new DOMTokenList that C++ allocates, whose element is `element` and whose attribute name is `attribute`, as the
@@ -2667,24 +2682,13 @@ pub(crate) fn create_dom_token_list(
     unsafe { (hooks(main_thread).element_steps.create_dom_token_list)(element, attribute) }
 }
 
-/// Runs the attribute change steps of the DOMTokenList whose cell starts at `list`, whose attribute was set to `value`,
-/// or removed.
+/// Runs the attribute change steps of the DOMTokenList whose cell starts at `list`, whose attribute was set or removed.
 ///
-/// Allocates. Runs no script, and leaves the tree as it is.
+/// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn dom_token_list_attribute_changed(
-    main_thread: &mut MainThread<'_>,
-    list: NonNull<c_void>,
-    value: Option<&ak::Utf16String>,
-) {
-    // SAFETY: The callback is called on the main thread with a live DOMTokenList, and the value lives for the call.
-    unsafe {
-        (hooks(main_thread).element_steps.dom_token_list_attribute_changed)(
-            list,
-            value.map_or(0, ak::Utf16String::raw_identity),
-            value.is_some(),
-        );
-    }
+pub(crate) fn dom_token_list_attribute_changed(main_thread: &mut MainThread<'_>, list: NonNull<c_void>) {
+    // SAFETY: The callback is called on the main thread with a live DOMTokenList.
+    unsafe { (hooks(main_thread).element_steps.dom_token_list_attribute_changed)(list) };
 }
 
 /// Enqueues a custom element callback reaction with `element`, a form-associated custom element, callback name

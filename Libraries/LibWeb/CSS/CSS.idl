@@ -34,7 +34,7 @@ partial namespace CSS {
 
 // https://drafts.csswg.org/cssom/#extensions-to-the-window-interface
 partial interface Window {
-    [NewObject] CSSStyleProperties getComputedStyle(Element elt, optional CSSOMString? pseudoElt);
+    [NewObject, ImplementedIn=Rust] CSSStyleProperties getComputedStyle(Element elt, optional CSSOMString? pseudoElt);
 };
 
 // https://w3c.github.io/csswg-drafts/cssom-view/#extensions-to-the-window-interface
@@ -88,8 +88,8 @@ partial interface Window {
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface
 partial interface Document {
-    Element? elementFromPoint(double x, double y);
-    sequence<Element> elementsFromPoint(double x, double y);
+    [ImplementedIn=Rust] Element? elementFromPoint(double x, double y);
+    [ImplementedIn=Rust] sequence<Element> elementsFromPoint(double x, double y);
     CaretPosition? caretPositionFromPoint(double x, double y, optional CaretPositionFromPointOptions options = {});
     [ImplementedIn=Rust] readonly attribute Element? scrollingElement;
 };
@@ -97,8 +97,8 @@ partial interface Document {
 // INTEROP: Chrome and Safari also expose these hit-testing methods on ShadowRoot.
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface
 partial interface ShadowRoot {
-    Element? elementFromPoint(double x, double y);
-    sequence<Element> elementsFromPoint(double x, double y);
+    [ImplementedIn=Rust] Element? elementFromPoint(double x, double y);
+    [ImplementedIn=Rust] sequence<Element> elementsFromPoint(double x, double y);
 };
 
 dictionary CaretPositionFromPointOptions {
@@ -107,9 +107,9 @@ dictionary CaretPositionFromPointOptions {
 
 // https://drafts.csswg.org/cssom/#extensions-to-the-document-or-shadow-root-interface
 partial interface mixin DocumentOrShadowRoot {
-    [SameObject, ImplementedInBindings] readonly attribute StyleSheetList styleSheets;
+    [SameObject, ImplementedIn=Rust] readonly attribute StyleSheetList styleSheets;
     // FIXME: adoptedStyleSheets should be ObservableArray<CSSStyleSheet>.
-    [ImplementedInBindings] attribute any adoptedStyleSheets;
+    [ImplementedIn=Rust] attribute any adoptedStyleSheets;
 };
 
 // https://drafts.csswg.org/cssom-view/#extension-to-the-element-interface
@@ -131,18 +131,18 @@ dictionary CheckVisibilityOptions {
 };
 
 partial interface Element {
-    [ImplementedInBindings] DOMRectList getClientRects();
-    [NewObject, ImplementedInBindings] DOMRect getBoundingClientRect();
+    [ImplementedIn=Rust] DOMRectList getClientRects();
+    [ImplementedIn=Rust, NewObject] DOMRect getBoundingClientRect();
 
-    boolean checkVisibility(optional CheckVisibilityOptions options = {});
+    [ImplementedIn=Rust] boolean checkVisibility(optional CheckVisibilityOptions options = {});
 
-    [CreatesPromise] Promise<undefined> scrollIntoView(optional (boolean or ScrollIntoViewOptions) arg = {});
-    [CreatesPromise] Promise<undefined> scroll(optional ScrollToOptions options = {});
-    [CreatesPromise] Promise<undefined> scroll(unrestricted double x, unrestricted double y);
-    [CreatesPromise, ImplementedAs=scroll] Promise<undefined> scrollTo(optional ScrollToOptions options = {});
-    [CreatesPromise, ImplementedAs=scroll] Promise<undefined> scrollTo(unrestricted double x, unrestricted double y);
-    [CreatesPromise] Promise<undefined> scrollBy(optional ScrollToOptions options = {});
-    [CreatesPromise] Promise<undefined> scrollBy(unrestricted double x, unrestricted double y);
+    [ImplementedIn=Rust, CreatesPromise] Promise<undefined> scrollIntoView(optional (boolean or ScrollIntoViewOptions) arg = {});
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll] Promise<undefined> scroll(optional ScrollToOptions options = {});
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll_coordinates] Promise<undefined> scroll(unrestricted double x, unrestricted double y);
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll] Promise<undefined> scrollTo(optional ScrollToOptions options = {});
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll_coordinates] Promise<undefined> scrollTo(unrestricted double x, unrestricted double y);
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll_by] Promise<undefined> scrollBy(optional ScrollToOptions options = {});
+    [ImplementedIn=Rust, CreatesPromise, ImplementedAs=scroll_by_coordinates] Promise<undefined> scrollBy(unrestricted double x, unrestricted double y);
     [ImplementedIn=Rust] attribute unrestricted double scrollTop;
     [ImplementedIn=Rust] attribute unrestricted double scrollLeft;
     [ImplementedIn=Rust] readonly attribute long scrollWidth;
@@ -156,5 +156,5 @@ partial interface Element {
 
 // https://drafts.csswg.org/css-shadow-1/#idl
 partial interface Element {
-    [SameObject, PutForwards=value, ImplementedAs=part_list] readonly attribute DOMTokenList part;
+    [SameObject, PutForwards=value, ImplementedIn=Rust] readonly attribute DOMTokenList part;
 };

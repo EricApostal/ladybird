@@ -7,60 +7,80 @@
 #pragma once
 
 #include <AK/ByteBuffer.h>
-#include <AK/ByteString.h>
-#include <AK/Error.h>
-#include <AK/HashMap.h>
-#include <AK/HashTable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
-#include <LibDatabase/Forward.h>
-#include <LibWebView/Forward.h>
+#include <LibDatabase/Database.h>
+#include <LibRequests/CacheSizes.h>
+#include <LibWebCommon/IndexedDB/Backend.h>
+#include <LibWebView/Export.h>
 
 namespace WebView {
 
-// The IndexedDB databases of a browsing session that is kept on disk. WebContent processes hold the databases they use in
-// memory and send what their transactions change. This keeps each database as the rows it was sent, which it does not
-// look into. It runs on the main thread.
-class WEBVIEW_API IndexedDBStore {
+// The rows of a browsing session's IndexedDB databases, in the browsing database of its profile, which the session's
+// IndexedDB backend loads and writes. The rows are bytes that only the backend reads.
+class WEBVIEW_API IndexedDBStore final : public Web::IndexedDB::BackendPersistence {
     AK_MAKE_NONCOPYABLE(IndexedDBStore);
     AK_MAKE_NONMOVABLE(IndexedDBStore);
 
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // The databases get a file of their own, apart from the rest of what is browsed.
-    static ErrorOr<NonnullOwnPtr<IndexedDBStore>> create(ByteString const& directory);
-    ~IndexedDBStore();
+    static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
+    static ErrorOr<NonnullOwnPtr<IndexedDBStore>> create(Database::Database&);
 
-    struct Rows {
-        Vector<ByteBuffer> keys;
-        Vector<ByteBuffer> values;
-    };
+    virtual ~IndexedDBStore() override = default;
 
-    // The rows of a database for a client, or nothing if the copy the client has is still the one kept here. `has_copy`
-    // says whether it has one at all.
-    ErrorOr<Optional<Rows>> load(u64 client_id, String const& storage_key, ByteBuffer const& database_name, bool has_copy);
-    ErrorOr<Vector<ByteBuffer>> database_names(String const& storage_key);
+    virtual bool load(StringView storage_key, OnDatabase const&, OnRecord const&) override;
 
-    // Either all of a write is applied or none of it. One that replaces the database and puts nothing deletes it.
-    ErrorOr<void> commit(u64 client_id, String const& storage_key, ByteBuffer const& database_name, bool replaces_database,
-        Vector<ByteBuffer> const& put_keys, Vector<ByteBuffer> const& put_values, Vector<ByteBuffer> const& deleted_keys);
+    virtual void begin_write(StringView storage_key, ReadonlyBytes database) override;
+    virtual void put_metadata(ReadonlyBytes metadata) override;
+    virtual void put_record(u64 store, ReadonlyBytes key, ReadonlyBytes value, ReadonlyBytes index_keys) override;
+    virtual void delete_record(u64 store, ReadonlyBytes key) override;
+    virtual void delete_store(u64 store) override;
+    virtual void delete_database() override;
+    virtual bool end_write(bool durable) override;
 
-    // Deletes every database written to since then.
-    ErrorOr<void> remove_databases_modified_since(UnixDateTime);
+    Vector<String> storage_keys_written_since(UnixDateTime) const;
+
+    bool delete_storage_key(StringView storage_key);
+
+    // The bytes that the rows take, of every storage key, and of those whose databases changed at or after the time.
+    Requests::CacheSizes estimate_size_written_since(UnixDateTime) const;
 
 private:
     struct Statements {
-        Database::StatementID select_rows { 0 };
-        Database::StatementID select_names { 0 };
-        Database::StatementID put_row { 0 };
-        Database::StatementID delete_row { 0 };
+        Database::StatementID select_databases { 0 };
+        Database::StatementID select_records { 0 };
+        Database::StatementID put_database { 0 };
+        Database::StatementID put_record { 0 };
+        Database::StatementID delete_record { 0 };
+        Database::StatementID delete_store { 0 };
         Database::StatementID delete_database { 0 };
-        Database::StatementID touch_database { 0 };
-        Database::StatementID delete_modified_since { 0 };
+        Database::StatementID delete_database_records { 0 };
+        Database::StatementID set_last_write { 0 };
+        Database::StatementID select_storage_keys_written_since { 0 };
+        Database::StatementID delete_storage_key_databases { 0 };
+        Database::StatementID delete_storage_key_records { 0 };
+        Database::StatementID estimate_size_written_since { 0 };
+    };
+
+    struct PendingWrite {
+        enum class Type : u8 {
+            Metadata,
+            Record,
+            DeleteRecord,
+            DeleteStore,
+            DeleteDatabase,
+        };
+
+        Type type;
+        i64 store { 0 };
+        ByteBuffer key {};
+        ByteBuffer value {};
+        ByteBuffer index_keys {};
     };
 
     IndexedDBStore(NonnullRefPtr<Database::Database>, Statements);
@@ -68,8 +88,9 @@ private:
     NonnullRefPtr<Database::Database> m_database;
     Statements m_statements;
 
-    // For each database that has been read or written since startup, the clients whose copy of it is up to date.
-    HashMap<ByteString, HashTable<u64>> m_current_clients;
+    String m_storage_key;
+    ByteBuffer m_database_name;
+    Vector<PendingWrite> m_pending_writes;
 };
 
 }

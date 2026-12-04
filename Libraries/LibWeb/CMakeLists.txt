@@ -190,6 +190,7 @@ set(SOURCES
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
+    DOM/NodeBindingsExports.cpp
     DOM/NodeClassSteps.cpp
     DOM/NodeIdentity.cpp
     DOM/NodeList.cpp
@@ -462,8 +463,6 @@ set(SOURCES
     HTML/UserActivation.cpp
     HTML/UserNavigationInvolvement.cpp
     HTML/UniversalGlobalScope.cpp
-    HTML/ValidityState.cpp
-    HTML/VideoPlaybackQuality.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/WebViewHints.cpp
     HTML/Window.cpp
@@ -478,8 +477,8 @@ set(SOURCES
     HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IDBFactory.cpp
+    IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
-    IndexedDB/Persistence.cpp
     IndexedDB/RustIntegration.cpp
     Infra/ByteSequences.cpp
     Infra/JSON.cpp
@@ -725,8 +724,6 @@ set(SOURCES
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/ObservableArray.cpp
-    WebIDL/OverloadResolution.cpp
-    WebIDL/OverloadTypes.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
     WebRTC/RTCCertificate.cpp

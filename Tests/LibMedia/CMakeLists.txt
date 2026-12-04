@@ -9,6 +9,7 @@ set(TEST_SOURCES
     TestAudioBlockTimingRing.cpp
     TestAudioDiscardIntervals.cpp
     TestAudioMixer.cpp
+    TestAudioSinks.cpp
     TestBitReader.cpp
     TestBufferedRanges.cpp
     TestCICP.cpp
@@ -40,6 +41,7 @@ set(TEST_SOURCES
     TestParseMatroska.cpp
     TestPipelineNodes.cpp
     TestPlaybackManager.cpp
+    TestRawYUV.cpp
     TestRemoteVideoDecoder.cpp
     TestRemoteVideoNode.cpp
     TestSourceBufferDemuxer.cpp

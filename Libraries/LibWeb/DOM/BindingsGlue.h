@@ -46,7 +46,6 @@ WEB_API DOM::Event* event_from_value(JS::Value);
 WEB_API DOM::Event* event_from_callback_argument(JS::VM&);
 WEB_API JS::Value event(JS::Realm&, GC::Ref<DOM::Event>);
 WEB_API GC::Ptr<JS::Object> current_target_wrapper(JS::Realm&, DOM::Event const&);
-WEB_API JS::Value current_target_value(JS::Realm&, DOM::Event const&);
 
 WEB_API JS::Value document(JS::Realm&, GC::Ref<DOM::Document>);
 WEB_API GC::Ref<CSS::StyleSheetList> style_sheets(DOM::Document&);
@@ -58,8 +57,8 @@ inline WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html(JS::Realm& realm,
 {
     return parse_html(realm.global_object(), html, options);
 }
-WEB_API WebIDL::ExceptionOr<void> write(DOM::Document&, Vector<TrustedTypes::TrustedHTMLOrString> const&);
-WEB_API WebIDL::ExceptionOr<void> writeln(DOM::Document&, Vector<TrustedTypes::TrustedHTMLOrString> const&);
+WEB_API WebIDL::ExceptionOr<void> write(DOM::Document&, ReadonlySpan<TrustedTypes::TrustedHTML*>, ReadonlySpan<Utf16String>);
+WEB_API WebIDL::ExceptionOr<void> writeln(DOM::Document&, ReadonlySpan<TrustedTypes::TrustedHTML*>, ReadonlySpan<Utf16String>);
 WEB_API GC::Ptr<ViewTransition::ViewTransition> start_view_transition(DOM::Document&, GC::Ptr<WebIDL::CallbackType> update_callback);
 WEB_API JS::Value document_named_item_value(WrapperWorld&, JS::Realm&, DOM::Document const&, Utf16FlyString const& name);
 
