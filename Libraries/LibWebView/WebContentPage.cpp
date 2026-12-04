@@ -3656,6 +3656,19 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         report_download_finished(0, nullptr, "Download destination was not selected"sv);
         return;
     }
+    // AD-HOC: Like other browsers, close a window that a page opened for what turned out to be a download. It would
+    //         be left showing nothing.
+    auto close_window_opened_for_the_download = [this] {
+        auto view = view_if_exists();
+        if (!view || !traversable().is_created_by_web_content() || !traversable().active_document().is_initial_about_blank())
+            return;
+        // NB: Closing it now would destroy this page while it is still handling the response.
+        Core::deferred_invoke([view = view->make_weak_ptr<ViewImplementation>()] {
+            if (view && view->on_close)
+                view->on_close();
+        });
+    };
+
     auto& file_downloader = Application::the().file_downloader();
     if (auto const* body = response.body.get_pointer<ByteBuffer>()) {
         auto download_id = file_downloader.start_download(client().is_private(), response_url, destination.release_value(), body->size());
@@ -3671,6 +3684,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
             return;
         }
         report_download_finished(body->size(), nullptr, {});
+        close_window_opened_for_the_download();
         return;
     }
     auto body = loader.response_body_for_a_download();
@@ -3680,8 +3694,10 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     }
     auto download_id = file_downloader.adopt_download(client().is_private(), response_url, destination.release_value(), Web::response_content_length(*header_list), body->same_site_context, body->transfer_lease.source_client_id, body->transfer_lease.source_request_id, body->owner_client_id, move(report_download_finished));
     // NB: A download that failed before adopting the response body leaves the loader to stop it.
-    if (is_download_in_progress(file_downloader, download_id))
+    if (is_download_in_progress(file_downloader, download_id)) {
         loader.did_hand_response_body_to_a_download();
+        close_window_opened_for_the_download();
+    }
 
     //       6. Set saveExtraDocumentState to false.
 }
