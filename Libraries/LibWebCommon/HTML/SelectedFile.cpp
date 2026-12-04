@@ -30,7 +30,7 @@ Optional<i64> SelectedFile::last_modified_time_of_file(int fd)
     auto status = Core::File::fstat(fd);
     if (status.is_error())
         return {};
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_APPLE)
     return UnixDateTime::from_unix_timespec(status.value().st_mtimespec).milliseconds_since_epoch();
 #elif !defined(AK_OS_WINDOWS)
     return UnixDateTime::from_unix_timespec(status.value().st_mtim).milliseconds_since_epoch();
