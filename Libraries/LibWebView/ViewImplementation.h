@@ -585,6 +585,10 @@ public:
 
     void debug_request(ByteString const& request, ByteString const& argument = {});
 
+    // AD-HOC: A user agent for this view alone, as for a tab asking for desktop sites. Empty gives the application's.
+    void set_user_agent_override(Optional<String>);
+    Optional<String> const& user_agent_override() const { return m_user_agent_override; }
+
     void run_javascript(String const&);
     void js_console_input(String const&);
     void exit_fullscreen();
@@ -1237,6 +1241,7 @@ protected:
     Gfx::Color m_page_background_color { 255, 255, 255 };
     Gfx::Color m_system_canvas_background_color { 255, 255, 255 };
     Web::CSS::PreferredColorScheme m_preferred_color_scheme { Web::CSS::PreferredColorScheme::Auto };
+    Optional<String> m_user_agent_override;
     // The geometry of the window the view sits in, as the UI last reported it. Every page the tab comes to be
     // hosted by is told it, so a page created after the window was last resized or moved answers outerWidth,
     // outerHeight, screenX and screenY like the pages before it.

@@ -3129,7 +3129,7 @@ void Application::set_user_agent_string(String user_agent)
     WorkerAgentManager::the().update_user_agent(m_user_agent_string);
 
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.debug_request("spoof-user-agent"sv, m_user_agent_string.to_byte_string());
+        view.debug_request("spoof-user-agent"sv, view.user_agent_override().value_or(m_user_agent_string).to_byte_string());
         view.debug_request("clear-cache"sv); // Clear the cache to ensure requests are re-done with the new value.
         return IterationDecision::Continue;
     });
@@ -3208,7 +3208,7 @@ void Application::apply_view_options(Badge<ViewImplementation>, ViewImplementati
     page.async_debug_request("set-caret-hit-test-debug-overlay"sv, m_shows_caret_hit_test_debug_overlay ? "on"sv : "off"sv);
     page.async_debug_request("scripting"sv, m_scripting_enabled ? "on"sv : "off"sv);
     page.async_debug_request("block-pop-ups"sv, m_blocks_pop_ups ? "on"sv : "off"sv);
-    page.async_debug_request("spoof-user-agent"sv, m_user_agent_string);
+    page.async_debug_request("spoof-user-agent"sv, view.user_agent_override().value_or(m_user_agent_string));
     page.async_debug_request("navigator-compatibility-mode"sv, navigator_compatibility_mode_to_string(m_navigator_compatibility_mode));
 }
 

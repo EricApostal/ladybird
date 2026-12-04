@@ -3352,8 +3352,11 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
     auto* performance_view = view_if_exists();
     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
     auto network_loader = NavigationNetworkLoader::create(NavigationNetworkLoader::client_provider_for(session, performance_owner), content_blocking, may_read_local_file);
-    if (auto* view = view_if_exists())
+    if (auto* view = view_if_exists()) {
         network_loader->set_view_id(view->view_id());
+        if (auto const& user_agent = view->user_agent_override(); user_agent.has_value())
+            network_loader->set_user_agent(*user_agent);
+    }
     if (Application::web_content_options().proxy_autoconfig_url.has_value())
         network_loader->set_uses_proxy_autoconfig();
     if (auto* view = view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())

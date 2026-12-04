@@ -64,6 +64,9 @@ public:
     // The content blocker does not filter a request whose top-level creation URL's site is one of these hosts.
     void set_sites_without_content_blocking(HashTable<String> sites) { m_sites_without_content_blocking = move(sites); }
 
+    // AD-HOC: The user agent of the tab whose navigation this loads, where it has its own.
+    void set_user_agent(String user_agent) { m_user_agent = move(user_agent); }
+
     // The settings its fetches read: the UI process's, with the site compatibility data a test gave, if any.
     NonnullRefPtr<Web::LoaderConfigSnapshot const> loader_config() const;
     void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
@@ -94,6 +97,7 @@ private:
 
     ClientProvider m_client_provider;
     Optional<u64> m_view_id;
+    Optional<String> m_user_agent;
     ContentBlocking m_content_blocking { ContentBlocking::Disabled };
     MayReadLocalFile m_may_read_local_file { MayReadLocalFile::No };
     RefPtr<NavigationRequestServerClient> m_client;

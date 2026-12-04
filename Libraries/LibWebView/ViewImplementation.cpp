@@ -3498,6 +3498,20 @@ void ViewImplementation::debug_request(ByteString const& request, ByteString con
     page().async_debug_request(request, argument);
 }
 
+void ViewImplementation::set_user_agent_override(Optional<String> user_agent)
+{
+    m_user_agent_override = move(user_agent);
+
+    // A view without a traversable has no pages yet. They take it as they're created.
+    if (!has_traversable())
+        return;
+    auto effective_user_agent = m_user_agent_override.value_or(Application::the().user_agent_string());
+    traversable().for_each_hosting_page([&](WebContentPage& page) {
+        page.async_debug_request("spoof-user-agent"sv, effective_user_agent);
+        page.async_debug_request("clear-cache"sv, {});
+    });
+}
+
 void ViewImplementation::run_javascript(String const& js_source)
 {
     page().async_run_javascript(js_source);

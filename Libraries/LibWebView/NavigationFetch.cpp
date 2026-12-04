@@ -96,10 +96,13 @@ NonnullRefPtr<NavigationNetworkLoader> NavigationNetworkLoader::create(ClientPro
 NonnullRefPtr<Web::LoaderConfigSnapshot const> NavigationNetworkLoader::loader_config() const
 {
     auto snapshot = Web::current_loader_config();
-    if (!m_site_compatibility_data_for_testing)
+    if (!m_site_compatibility_data_for_testing && !m_user_agent.has_value())
         return snapshot;
     auto config = snapshot->config;
-    config.site_compatibility = *m_site_compatibility_data_for_testing;
+    if (m_site_compatibility_data_for_testing)
+        config.site_compatibility = *m_site_compatibility_data_for_testing;
+    if (m_user_agent.has_value())
+        config.user_agent = *m_user_agent;
     return make_ref_counted<Web::LoaderConfigSnapshot>(move(config));
 }
 
