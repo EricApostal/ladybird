@@ -356,7 +356,7 @@ public:
         HTML
     };
 
-    static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&);
+    static WebIDL::ExceptionOr<GC::Ref<Document>> create_and_initialize(Type, Utf16FlyString content_type, HTML::NavigationParams const&, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery = {});
 
     [[nodiscard]] static GC::Ref<Document> create(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url = URL::about_blank());
     [[nodiscard]] static GC::Ref<Document> create_for_constructor(JS::Object&);
@@ -952,6 +952,7 @@ public:
     //         that way. Until the document has completely loaded, the requests it makes without a cache mode of their
     //         own use this cache mode too. Otherwise, this is "default".
     HTTP::CacheMode cache_mode_while_loading() const { return is_completely_loaded() ? HTTP::CacheMode::Default : m_navigation_cache_mode; }
+    bool is_loading_for_a_history_traversal() const { return m_created_for_a_history_traversal && !is_completely_loaded(); }
 
     // Reports the state of the containers of this document's child navigables to the UI process, which forwards it to
     // the processes that host child navigables whose documents are in another process.
@@ -2149,6 +2150,7 @@ private:
     bool m_text_directive_user_activation { false };
     bool m_browsing_context_group_has_remote_contexts { false };
     HTTP::CacheMode m_navigation_cache_mode { HTTP::CacheMode::Default };
+    bool m_created_for_a_history_traversal { false };
 
     u32 m_ignore_destructive_writes_counter { 0 };
     size_t m_document_write_depth { 0 };

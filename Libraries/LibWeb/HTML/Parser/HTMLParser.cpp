@@ -377,12 +377,13 @@ void HTMLParser::configure_element_created_by_rust_parser(DOM::Element& element)
 
     if (!m_parsing_fragment && m_scripting_mode != ParserScriptingMode::Fragment)
         script_element->set_parser_document(Badge<HTMLParser> {}, document());
-    script_element->set_force_async(Badge<HTMLParser> {}, false);
+    if (m_scripting_mode != ParserScriptingMode::Fragment)
+        script_element->set_force_async(Badge<HTMLParser> {}, false);
     if (m_parsing_fragment && m_scripting_mode != ParserScriptingMode::Fragment)
         script_element->set_already_started(Badge<HTMLParser> {}, true);
 }
 
-GC::Ref<DOM::Element> HTMLParser::create_element_for_rust_parser(Utf16FlyString const& local_name, ReadonlySpan<RustFfiHtmlParserAttribute> attributes, Optional<Utf16FlyString> const& namespace_, DOM::Node& intended_parent, bool had_duplicate_attribute, GC::Ptr<HTMLFormElement> form_element, bool has_template_element_on_stack)
+GC::Ref<DOM::Element> HTMLParser::create_element_for_rust_parser(Utf16FlyString const& local_name, ReadonlySpan<RustFfiHtmlParserAttribute> attributes, Optional<Utf16FlyString> const& namespace_, DOM::Node& intended_parent, bool had_duplicate_attribute, GC::Ptr<HTMLFormElement> form_element, bool parsing_template_contents)
 {
     auto element = create_element_for(local_name, attributes, namespace_, intended_parent);
     configure_element_created_by_rust_parser(element);
@@ -391,16 +392,15 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for_rust_parser(Utf16FlyString 
     if (had_duplicate_attribute)
         element->set_had_duplicate_attribute_during_tokenization({});
 
-    // 21. If element is a form-associated element and not a form-associated custom element, the form element pointer
+    // 22. If element is a form-associated element and not a form-associated custom element, the form element pointer
     //     is not null, the parser is not parsing template contents, the parser's fragment context element is null,
     //     element is either not listed or doesn't have a form attribute, the intendedParent is in the same tree as
     //     the element pointed to by the form element pointer, and the parser's insertion target redirection map[the
     //     element pointed to by the form element pointer] does not exist, then associate element with the form
     //     element pointed to by the form element pointer and set element's parser inserted flag.
-    // FIXME: Check the fragment context element and the full parsing-template-contents predicate.
     // NB: The Rust tree builder passes a null form element if the insertion target redirection map has an entry for
     //     the element pointed to by the form element pointer.
-    if (form_element && !has_template_element_on_stack) {
+    if (form_element && !parsing_template_contents && !m_context_element) {
         auto* html_element = as_if<HTML::HTMLElement>(*element);
         if (html_element && html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
             if ((!html_element->is_listed() || !html_element->has_attribute(HTML::AttributeNames::form))
@@ -1263,21 +1263,29 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
     //     otherwise false.
     bool will_execute_script = definition && !m_parsing_fragment;
 
-    // 14. If willExecuteScript is true:
+    // 14. Let parserDocument be the parser's Document.
+    GC::Ref<DOM::Document> parser_document = this->document();
+
+    // 15. If willExecuteScript is true:
     if (will_execute_script) {
         // 1. Increment document's throw-on-dynamic-markup-insertion counter.
         document->increment_throw_on_dynamic_markup_insertion_counter({});
 
-        // 2. If the JavaScript execution context stack is empty, then perform a microtask checkpoint.
+        // 2. If parserDocument is not document, then increment parserDocument's throw-on-dynamic-markup-insertion
+        //    counter.
+        if (parser_document != document)
+            parser_document->increment_throw_on_dynamic_markup_insertion_counter({});
+
+        // 3. If the JavaScript execution context stack is empty, then perform a microtask checkpoint.
         auto& vm = main_thread_event_loop().vm();
         if (!vm.has_running_execution_context())
             perform_a_microtask_checkpoint();
 
-        // 3. Push a new element queue onto document's relevant agent's custom element reactions stack.
+        // 4. Push a new element queue onto document's relevant agent's custom element reactions stack.
         relevant_similar_origin_window_agent(document).custom_element_reactions_stack.element_queue_stack.append({});
     }
 
-    // 15. Let element be the result of creating an element given document, localName, namespace, prefix, is,
+    // 16. Let element be the result of creating an element given document, localName, namespace, prefix, is,
     //     willExecuteScript, and creationRegistry.
     // NB: This helper currently implements only the default null prefix.
     auto element = DOM::create_element(*document, local_name, namespace_, {}, is_value, will_execute_script, creation_registry).release_value_but_fixme_should_propagate_errors();
@@ -1295,11 +1303,11 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
     if (auto* style_element = as_if<DOM::StyleElementBase>(*element))
         style_element->set_parser_document({}, document);
 
-    // 16. If sanitizerAction is "Replace with children", then set element's custom element registry to registry.
+    // 17. If sanitizerAction is "Replace with children", then set element's custom element registry to registry.
     if (sanitizer_action == SanitizerAction::ReplaceWithChildren)
         element->set_custom_element_registry(registry);
 
-    // 17. For each attribute of token's attributes:
+    // 18. For each attribute of token's attributes:
     element->ensure_attribute_capacity(attributes.size());
     for (auto const& attribute : attributes) {
         auto attribute_local_name = Utf16FlyString::from_raw(attribute.local_name);
@@ -1336,7 +1344,7 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
         }
     }
 
-    // 18. If willExecuteScript is true:
+    // 19. If willExecuteScript is true:
     if (will_execute_script) {
         // 1. Let queue be the result of popping from document's relevant agent's custom element reactions stack.
         //    (This will be the same element queue as was pushed above.)
@@ -1345,16 +1353,21 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
         // 2. Invoke custom element reactions in queue.
         invoke_custom_element_reactions(queue);
 
-        // 3. Decrement document's throw-on-dynamic-markup-insertion counter.
+        // 3. If parserDocument is not document, then decrement parserDocument's throw-on-dynamic-markup-insertion
+        //    counter.
+        if (parser_document != document)
+            parser_document->decrement_throw_on_dynamic_markup_insertion_counter({});
+
+        // 4. Decrement document's throw-on-dynamic-markup-insertion counter.
         document->decrement_throw_on_dynamic_markup_insertion_counter({});
     }
 
-    // FIXME: 19. If element has an xmlns attribute in the XMLNS namespace whose value is not exactly the same as the element's namespace, that is a parse error.
+    // FIXME: 20. If element has an xmlns attribute in the XMLNS namespace whose value is not exactly the same as the element's namespace, that is a parse error.
     //            Similarly, if element has an xmlns:xlink attribute in the XMLNS namespace whose value is not the XLink Namespace, that is a parse error.
 
     if (auto* html_element = as_if<HTML::HTMLElement>(*element)) {
         if (html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
-            // 20. If element is a resettable element and not a form-associated custom element, then invoke its reset algorithm.
+            // 21. If element is a resettable element and not a form-associated custom element, then invoke its reset algorithm.
             //     (This initializes the element's value and checkedness based on the element's attributes.)
             // NB: libweb_rust invokes the reset algorithm, which the class of the element defines in either language, see
             //     Rust/src/html/form_controls.rs.
@@ -1365,7 +1378,7 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
 
     // NB: Step 21 (parser form association) is performed by create_element_for_rust_parser().
 
-    // 22. Return element.
+    // 23. Return element.
     return element;
 }
 
@@ -1794,7 +1807,7 @@ WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> HTMLParser::parse_html_fragm
     auto parser = GC::Heap::the().allocate<HTMLParser>(*document, scripting_mode, input, FragmentParser::Yes);
     parser->initialize(context_document.relevant_settings_object().realm());
     parser->set_allow_declarative_shadow_roots(allow_declarative_shadow_roots);
-    parser->m_context_element = context; // FIXME: Is this needed?
+    parser->m_context_element = context;
 
     // 10. Set the state of the HTML parser's tokenization stage as follows, switching on context:
     bool const context_element_is_html = context->namespace_uri() == Namespace::HTML;
@@ -2480,7 +2493,7 @@ extern "C" size_t ladybird_html_parser_node_index(size_t node)
     return node_from_html_parser_ffi(node).index();
 }
 
-extern "C" size_t ladybird_html_parser_create_element(void* parser, size_t intended_parent, RustFfiHtmlNamespace namespace_, u16 const* namespace_uri_ptr, size_t namespace_uri_len, size_t local_name_raw, RustFfiHtmlParserAttribute const* attributes, size_t attribute_count, bool had_duplicate_attribute, size_t form_element, bool has_template_element_on_stack)
+extern "C" size_t ladybird_html_parser_create_element(void* parser, size_t intended_parent, RustFfiHtmlNamespace namespace_, u16 const* namespace_uri_ptr, size_t namespace_uri_len, size_t local_name_raw, RustFfiHtmlParserAttribute const* attributes, size_t attribute_count, bool had_duplicate_attribute, size_t form_element, bool parsing_template_contents)
 {
     auto& html_parser = parser_from_html_parser_ffi(parser);
     auto local_name = Utf16FlyString::from_raw(local_name_raw);
@@ -2488,7 +2501,7 @@ extern "C" size_t ladybird_html_parser_create_element(void* parser, size_t inten
     GC::Ptr<HTMLFormElement> form_element_ptr;
     if (form_element)
         form_element_ptr = as<HTMLFormElement>(node_from_html_parser_ffi(form_element));
-    auto element = html_parser.create_element_for_rust_parser(local_name, { attributes, attribute_count }, namespace_from_html_parser_ffi(namespace_, namespace_uri_ptr, namespace_uri_len), intended_parent_node, had_duplicate_attribute, form_element_ptr, has_template_element_on_stack);
+    auto element = html_parser.create_element_for_rust_parser(local_name, { attributes, attribute_count }, namespace_from_html_parser_ffi(namespace_, namespace_uri_ptr, namespace_uri_len), intended_parent_node, had_duplicate_attribute, form_element_ptr, parsing_template_contents);
 
     return reinterpret_cast<size_t>(element.ptr());
 }
