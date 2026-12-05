@@ -33,11 +33,11 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{
     web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
-    web_bindings_perform_a_security_check, web_bindings_realm_exposes_experimental_member,
-    web_bindings_realm_is_secure_context, web_bindings_realm_is_window, web_bindings_report_an_exception,
-    web_bindings_report_an_exception_to_global_object, web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper,
-    web_bindings_with_temporary_execution_context, web_bindings_wrap_constructed_object,
+    web_bindings_realm_exposes_experimental_member, web_bindings_realm_is_secure_context, web_bindings_realm_is_window,
+    web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper, web_bindings_with_temporary_execution_context,
+    web_bindings_wrap_constructed_object,
 };
+use crate::html::{cross_origin, exception_reporting};
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
 /// the virtual functions of Web::Bindings::Wrappable.
@@ -226,9 +226,8 @@ impl<T: Interface> ConstructedObject<T> for Ref<T> {
     }
 }
 
-/// HTML::SecurityCheckType.
+/// The kind of member that a security check is performed for.
 #[derive(Clone, Copy)]
-#[repr(u8)]
 pub(crate) enum SecurityCheckType {
     Method,
     Getter,
@@ -242,19 +241,7 @@ pub(crate) fn perform_a_security_check(
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<()> {
-    let realm = vm.current_realm().expect("a native function runs in a realm");
-    // SAFETY: The realm is live, the value is live while the native function runs, and the identifier is lent for the
-    //         call.
-    unsafe {
-        web_bindings_perform_a_security_check(
-            realm.as_ptr().cast(),
-            platform_object.to_raw(),
-            ak::Span::new(identifier.as_bytes()),
-            check_type as u8,
-        )
-    }
-    .into_completion()
-    .map(|_| ())
+    cross_origin::perform_a_security_check(vm, platform_object, identifier, check_type)
 }
 
 /// The object an attribute or an operation of an interface runs on, if it is a wrapper of the interface or of an
@@ -564,6 +551,12 @@ impl InterfaceCell {
         unsafe { cell.as_ref() }
     }
 
+    /// The VM whose heap the cell lives in.
+    pub(crate) fn vm(&self) -> &Vm {
+        // SAFETY: An InterfaceCell is live for as long as the reference to it.
+        unsafe { crate::bindings::cpp_cell::vm_of_cell(core::ptr::from_ref(self).cast()) }
+    }
+
     /// The object of the interface whose cell this is.
     pub(crate) fn object<T: Interface>(&self) -> Ref<T> {
         self.object_if()
@@ -656,17 +649,26 @@ pub(crate) fn realm_exposes_experimental_member(realm: Gc<Realm>, name: &str) ->
     unsafe { web_bindings_realm_exposes_experimental_member(realm.as_ptr().cast(), ak::Span::new(name.as_bytes())) }
 }
 
-/// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+/// https://html.spec.whatwg.org/multipage/webappapis.html#report-the-exception
 pub(crate) fn report_an_exception(realm: Gc<Realm>, exception: Value) {
-    // SAFETY: The realm and the exception are live.
-    unsafe { web_bindings_report_an_exception(realm.as_ptr().cast(), exception.to_raw()) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_the_exception(vm, exception, realm);
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
 /// Reports the exception to the global object of the realm, which fires an error event at it.
 pub(crate) fn report_an_exception_to_global_object(realm: Gc<Realm>, exception: Value) {
-    // SAFETY: The realm and the exception are live.
-    unsafe { web_bindings_report_an_exception_to_global_object(realm.as_ptr().cast(), exception.to_raw()) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_an_exception(
+        vm,
+        realm.global_object(),
+        exception,
+        None,
+        exception_reporting::OmitError::No,
+        None,
+    );
 }
 
 /// Runs the steps while an execution context of the realm is on the stack, for steps that can run script but that do not

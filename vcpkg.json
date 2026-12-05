@@ -124,10 +124,6 @@
     "openssl",
     "pdfjs",
     {
-      "name": "pthread",
-      "platform": "windows"
-    },
-    {
       "name": "qtbase",
       "platform": "freebsd",
       "default-features": false,
@@ -460,10 +456,6 @@
       "version": "6.5.438#0"
     },
     {
-      "name": "pthread",
-      "version": "3.0.0#2"
-    },
-    {
       "name": "qtbase",
       "version": "6.11.3#1"
     },
@@ -493,7 +485,7 @@
     },
     {
       "name": "skia",
-      "version": "148#2"
+      "version": "148#3"
     },
     {
       "name": "sparkle",

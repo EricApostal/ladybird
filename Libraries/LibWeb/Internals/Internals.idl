@@ -107,7 +107,7 @@ interface Internals {
     [CreatesPromise] Promise<undefined> mouseEventThroughUIProcess(MouseEventThroughUIProcessType type, double x, double y, optional MouseEventThroughUIProcessOptions options = {});
     // Performs a WebDriver action sequence, given as the JSON parameters of Perform Actions, through the UI process.
     [CreatesPromise] Promise<undefined> performActions(DOMString actions);
-    [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {});
+    [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
     // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character.
     undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0);
@@ -350,6 +350,9 @@ interface Internals {
     undefined setSystemMicrophoneAuthorization(DOMString authorization, optional DOMString answer = "authorized", optional boolean held = false);
     undefined releaseSystemMicrophoneAnswer();
     DOMString microphoneState();
+    undefined setSystemCameraAuthorization(DOMString authorization, optional DOMString answer = "authorized", optional boolean held = false);
+    undefined releaseSystemCameraAnswer();
+    DOMString cameraState();
     // Whether this process has a capture waiting on the AudioServer for its device.
     boolean audioCaptureIsPending();
     // A live video track that keeps delivering the encoded frames of the media's first video track, the way a track

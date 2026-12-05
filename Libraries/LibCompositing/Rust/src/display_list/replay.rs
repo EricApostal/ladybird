@@ -591,6 +591,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                     command.rect.height,
                     command.recorded_size,
                 ),
+                apply_force_dark: command.apply_force_dark,
             };
             if painter.begin_vector_image(&placement, command.requires_direct_replay) == VectorImageReplay::Skipped {
                 return;
@@ -752,6 +753,7 @@ pub struct ReplaySelection<'a> {
     pub record_spans: Option<&'a [ListSpan]>,
     pub skip_root_isolation_layer: bool,
     pub allows_lcd_text: bool,
+    pub gain_map_headroom: Option<f32>,
     /// Per clip node, whether the compositor applies it as it composites what the replay draws.
     pub clips_left_to_composite: Option<&'a [bool]>,
     /// The effect that the compositor composites the replayed records inside. The replay leaves it out, with the

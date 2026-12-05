@@ -6,15 +6,11 @@
  */
 
 #include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/ErrorEvent.h>
-#include <LibWeb/HTML/ErrorInformation.h>
-#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -24,7 +20,6 @@
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWeb/XHR/FormData.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
@@ -72,7 +67,7 @@ bool web_html_navigation_document_is_initial_about_blank(DOM::Document*);
 bool web_html_navigation_is_too_deeply_nested_to_load(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_must_be_a_replace(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_can_have_its_url_rewritten(DOM::Document*, URL::FFI::RustUrl const*);
-JSCompletion web_html_navigation_navigate(void* realm, DOM::Document*, URL::FFI::RustUrl const*, u8 history_handling, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker*);
+bool web_html_navigation_navigate(DOM::RustFFI::HookException*, DOM::Document*, URL::FFI::RustUrl const*, u8 history_handling, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker*);
 void web_html_navigation_reload(DOM::Document*, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker*);
 void web_html_navigation_request_traversal(void* navigation, DOM::Document*, FlatPtr key, NavigationAPIMethodTracker*);
 void web_html_navigation_revoke_history_operation(Window*, u64 namespace_id, u64 local_id);
@@ -83,7 +78,6 @@ bool web_html_navigation_navigable_is_top_level_traversable(Window*);
 bool web_html_navigation_has_history_action_activation(Window*);
 void web_html_navigation_consume_history_action_user_activation(Window*);
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document*, DOM::Element*);
-void web_html_navigation_fire_navigateerror(JS::Realm*, DOM::EventTarget* navigation, JSValue reason);
 void web_html_navigation_report_navigation_api_state_update(DOM::Document*, SessionHistoryEntry*);
 void web_html_navigation_inform_the_navigation_api_about_aborting_navigation(DOM::Document*);
 void web_html_navigation_restore_scroll_position_data(Window*);
@@ -333,7 +327,7 @@ bool web_html_navigation_can_have_its_url_rewritten(DOM::Document* document, URL
     return can_have_its_url_rewritten(document->url(), url_from_rust(url));
 }
 
-JSCompletion web_html_navigation_navigate(void* realm, DOM::Document* document, URL::FFI::RustUrl const* url, u8 history_handling, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker* api_method_tracker)
+bool web_html_navigation_navigate(DOM::RustFFI::HookException* exception, DOM::Document* document, URL::FFI::RustUrl const* url, u8 history_handling, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker* api_method_tracker)
 {
     auto result = document->navigable()->navigate({
         .url = url_from_rust(url),
@@ -342,12 +336,7 @@ JSCompletion web_html_navigation_navigate(void* realm, DOM::Document* document, 
         .navigation_api_state = storage_serialization_record_from(navigation_api_state),
         .api_method_tracker = api_method_tracker,
     });
-    if (result.is_error()) {
-        auto& js_realm = *static_cast<JS::Realm*>(realm);
-        auto completion = WebIDL::exception_to_throw_completion(js_realm.vm(), js_realm, result.release_error());
-        return JS::HostABI::throw_completion_to_abi(completion.value());
-    }
-    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::js_undefined()));
+    return DOM::completed_normally(*exception, result);
 }
 
 void web_html_navigation_reload(DOM::Document* document, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker* api_method_tracker)
@@ -439,17 +428,6 @@ void web_html_navigation_consume_history_action_user_activation(Window* window)
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document* document, DOM::Element* element)
 {
     return element->document().origin().is_same_origin_domain(document->origin());
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#abort-a-navigateevent
-void web_html_navigation_fire_navigateerror(JS::Realm* realm, DOM::EventTarget* navigation, JSValue reason)
-{
-    // 4. Let errorInfo be the result of extracting error information from reason.
-    auto error_info = extract_error_information(realm->vm(), JS::HostABI::value_from_abi(reason));
-
-    // 6. Fire an event named navigateerror at navigation using ErrorEvent, with additional attributes initialized
-    //    according to errorInfo.
-    navigation->dispatch_event(create_error_event(*realm, EventNames::navigateerror, {}, error_info));
 }
 
 void web_html_navigation_report_navigation_api_state_update(DOM::Document* document, SessionHistoryEntry* entry)

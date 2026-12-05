@@ -748,7 +748,7 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
         view.recreate_remote_layer_after_compositor_reconnect({});
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
-        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second());
+        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
         Application::the().update_compositor_context_presents_from_cpu_memory(context_id, view.presents_from_cpu_memory());
         view.update_ui_overlays();
@@ -1563,7 +1563,7 @@ void WebContentClient::decide_audio_capture_request(u64 request_id, Audio::Playb
     auto tab_view = page->view().tab_view();
 
     // Only a site the user allowed gets the system to ask the user, if it never has.
-    tab_view->ensure_microphone_authorization([weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+    tab_view->ensure_capture_authorization(CaptureDevice::Microphone, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
         auto self = weak_self.strong_ref();
         if (!self || !self->m_audio_server_client || !self->m_audio_server_client->is_open())
             return;
@@ -1736,10 +1736,10 @@ ErrorOr<void> WebContentClient::ensure_camera_server_controller()
     if (!preferred_camera().is_empty())
         m_camera_server_client->async_set_preferred_device(preferred_camera());
 
-    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64) {
+    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64 page_label) {
         auto self = weak_self.strong_ref();
         if (self && tab_id == self->m_audio_tab_id)
-            self->decide_camera_capture_request(request_id);
+            self->decide_camera_capture_request(request_id, page_label);
     };
     m_camera_server_client->on_capture_activity_changed = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 page_label, bool capturing) {
         auto self = weak_self.strong_ref();
@@ -1827,11 +1827,25 @@ void WebContentClient::update_capture_permissions()
     update_camera_capture_permission();
 }
 
-void WebContentClient::decide_camera_capture_request(u64 request_id)
+void WebContentClient::decide_camera_capture_request(u64 request_id, u64 page_label)
 {
-    // FIXME: Have the system asked for the camera where it keeps one from the browser (macOS), as for the microphone.
-    if (m_camera_server_client && m_camera_server_client->is_open())
-        m_camera_server_client->async_capture_decided(request_id, page_permitting_camera_capture() != nullptr);
+    auto* page = page_permitting_camera_capture();
+    if (!page) {
+        m_camera_server_client->async_capture_decided(request_id, false);
+        return;
+    }
+
+    // As for the microphone, the label only says where the user hears of a refusal.
+    if (auto* named_page = this->page(Web::PageId { page_label }); named_page && page_permits_camera_capture(*named_page))
+        page = named_page;
+
+    page->view().tab_view()->ensure_capture_authorization(CaptureDevice::Camera, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->m_camera_server_client || !self->m_camera_server_client->is_open())
+            return;
+        // The user may have taken the permission away while the system asked.
+        self->m_camera_server_client->async_capture_decided(request_id, authorized && self->page_permitting_camera_capture());
+    });
 }
 
 // The CameraServer counts every capture stream of the process, but the renderer labels them, so a label counts only for

@@ -200,6 +200,7 @@ pub use crate::html::input::InputException;
 use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
+use crate::html::marquee;
 pub use crate::html::media::MediaException;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
@@ -366,6 +367,22 @@ pub unsafe fn event_phase(this: &EventCell) -> u16 {
     u16::from(event.core().event_phase())
 }
 
+/// https://dom.spec.whatwg.org/#dom-event-currenttarget
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_current_target(this: &EventCell) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    // SAFETY: The event is live, and keeps its current target alive.
+    let current_target = unsafe { event.core().current_target() }?;
+    NonNull::new(current_target.as_ptr().cast_mut())
+}
+
 /// The offset of the GC::Member that names the start node of a range.
 pub const ABSTRACT_RANGE_START_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::START_CONTAINER_OFFSET;
 /// The offset of the GC::Member that names the end node of a range.
@@ -506,6 +523,21 @@ unsafe fn event_target(this: &EventTargetCell) -> EventTargetRef {
     let main_thread = unsafe { main_thread() };
     // SAFETY: The event target is live.
     unsafe { EventTargetRef::from_cell(this, &main_thread) }
+}
+
+/// The cell that the GC::NonnullMember at `offset` bytes into the cell at `cell` holds.
+///
+/// # Safety
+///
+/// `cell` must be the start of a live cell with a GC::NonnullMember at that offset.
+#[inline(always)]
+pub unsafe fn nonnull_member_at(cell: NonNull<c_void>, offset: usize) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller: the member is a compressed pointer to a live cell.
+    let compressed = unsafe { cell.byte_add(offset).cast::<u32>().read() };
+    let address = libgc_api::member::decompress(super::node::heap_region_base(), compressed);
+    // SAFETY: A compressed pointer decodes to an address in the heap region, which is never null. The base is an exposed
+    //         address of the region, whose provenance the cell's address takes.
+    unsafe { NonNull::new_unchecked(core::ptr::with_exposed_provenance_mut(address)) }
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the main world, or none while it has
@@ -2908,6 +2940,50 @@ pub unsafe fn set_progress_member(
     // SAFETY: The node is live.
     let progress = unsafe { NodeRef::from_cell(this, &main_thread) };
     gauges::set_progress_member(&mut main_thread, progress, member, value, serialize);
+}
+
+/// The loop IDL attribute of `this`, a marquee element.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-loop
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn marquee_loop(this: &NodeCell) -> i32 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::loop_count(&main_thread, marquee)
+}
+
+/// Sets the loop IDL attribute of `this`, a marquee element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn set_marquee_loop(this: &NodeCell, value: i32) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::set_loop(&mut main_thread, marquee, value);
+}
+
+/// Turns `this`, a marquee element, on, where `start` is true, or off.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn turn_marquee_on_or_off(this: &NodeCell, start: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    if start {
+        marquee::start(&mut main_thread, marquee);
+    } else {
+        marquee::stop(&mut main_thread, marquee);
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#api-for-a-and-area-elements

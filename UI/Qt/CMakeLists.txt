@@ -14,7 +14,6 @@ endif()
 
 add_library(ladybird_impl STATIC
     AllTabsPopover.cpp
-    Actions.cpp
     Application.cpp
     ApplicationActions.cpp
     Autocomplete.cpp
@@ -158,6 +157,7 @@ endif()
 if (APPLE)
     target_sources(ladybird_impl PRIVATE
         ApplicationIcon.mm
+        CaptureAuthorizerMacOS.mm
         Conversions.mm
         DefaultBrowserMacOS.mm
         DictionaryLookup.mm
@@ -166,7 +166,6 @@ if (APPLE)
         LadybirdAccessibilityElement.mm
         MacWindow.mm
         MacWindowFocus.mm
-        MicrophoneAuthorizerMacOS.mm
         NativeTextEditingBindings.mm
         Menu.mm
         PlatformColorsMac.mm
@@ -179,9 +178,9 @@ if (APPLE)
     )
     target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate "-framework ApplicationServices" "-framework AVFoundation" "-framework Carbon" "-framework Cocoa" "-framework CoreServices" "-framework IOSurface" "-framework QuartzCore")
     set_source_files_properties(
+        CaptureAuthorizerMacOS.mm
         DefaultBrowserMacOS.mm
         LadybirdAccessibilityElement.mm
-        MicrophoneAuthorizerMacOS.mm
         PlatformColorsMac.mm
         SoftwareUpdaterMac.mm
         SpellCheckerMac.mm

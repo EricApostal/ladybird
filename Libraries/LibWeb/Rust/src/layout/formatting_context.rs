@@ -481,6 +481,12 @@ impl PlacedChild {
         self
     }
 
+    /// The child with what the formatting context that places it holds of its sizes and its place.
+    pub(crate) fn with_size_held(mut self, size_held: fragment_tree::SizeHeld) -> Self {
+        self.facts_decided_by_parent.fragment_facts.show.size_held = size_held;
+        self
+    }
+
     /// The child, a block-level box, with the offset the relative positioning of the inline boxes it interrupts gives
     /// it.
     pub(crate) fn with_offset_from_relatively_positioned_inline_ancestors(mut self, offset: FfiCssPixelPoint) -> Self {
@@ -1860,7 +1866,18 @@ pub(crate) fn flex_self_block_size_resolution_space(
 ) -> Option<AvailableSpace> {
     let node = sized.node;
     let style = sizing.style(node);
-    if !style.display().is_flex_inside() || !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
+    if !style.display().is_flex_inside() {
+        return None;
+    }
+    // NB: A multi-line column container resolves its block size, floored by its min-height, before it collects its
+    //     items into lines, so they wrap at that size. Other containers with a min-height keep the eager resolution,
+    //     whose block size their lines stretch into.
+    let is_multi_line_column = matches!(
+        style.effective_flex_direction(),
+        flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+    ) && style.flex_wrap() != flex_wrap::NOWRAP
+        && style.display().inside != display_inside::_WEBKIT_BOX;
+    if !is_multi_line_column && !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
         return None;
     }
     if sizing.facts(node).document_in_quirks_mode() {

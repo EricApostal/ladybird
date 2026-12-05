@@ -16,16 +16,18 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, MarkedVec, RawNativeFunctionResult, Realm, Trace, Value};
+use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Value};
 use liburl_rust::origin::Origin;
+use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{dom_exception, wrapped_cpp_object};
+use crate::bindings::dom_node::{dom_exception, hook_exception, wrapped_cpp_object};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Interface, Ref, cell_from_abi, with_temporary_execution_context_and_callbacks, wrap};
 use crate::bindings::promise::{
-    WebIdlPromise, deferred_invoke, promise_from_abi, promise_realm, reject_promise_with_exception, resolve_promise,
+    WebIdlPromise, create_promise, deferred_invoke, promise_from_abi, promise_realm, reject_promise_with_exception,
+    resolve_promise,
 };
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::clipboard::clipboard::Clipboard;
@@ -84,12 +86,14 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn web_html_navigator_object(navigator_wrapper: *mut c_void, which: NavigatorObject) -> *mut c_void;
     fn web_html_navigator_boolean(navigator_wrapper: *mut c_void, which: NavigatorBoolean) -> bool;
+    fn web_html_navigator_set_battery_promise(navigator_wrapper: *mut c_void, promise: *mut c_void);
     fn web_html_navigator_send_beacon(
+        exception: *mut HookException,
         navigator_wrapper: *mut c_void,
         url: usize,
         data: *const BodyInitAbi<'_>,
         result: *mut bool,
-    ) -> RawNativeFunctionResult;
+    ) -> bool;
 }
 
 /// https://html.spec.whatwg.org/multipage/system-state.html#navigator
@@ -390,9 +394,36 @@ pub(crate) fn credentials(this: &CppInterface, _: &mut CallContext) -> WebIdlRes
 }
 
 /// https://w3c.github.io/battery/#the-getbattery-method
-pub(crate) fn get_battery(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+pub(crate) fn get_battery(this: &CppInterface, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    let battery_promise = navigator_object(this, NavigatorObject::BatteryPromise);
+
+    // 1. If this.[[BatteryPromise]] is null, then set it to a new promise in this's relevant realm.
+    // NB: Steps 2 and 3 only run when the promise is new, as a promise that is rejected stays rejected.
+    if battery_promise.is_null() {
+        let promise = create_promise(cx.vm(), window_of(this).realm());
+        // SAFETY: The wrapper is a live Navigator wrapper, which keeps the promise alive from now on.
+        unsafe { web_html_navigator_set_battery_promise(this.wrapper().as_ptr().cast(), promise.as_ptr().cast()) };
+
+        // 2. If this's relevant global object's associated Document is not allowed to use the "battery"
+        //    policy-controlled feature, then reject this.[[BatteryPromise]] with a "NotAllowedError" DOMException.
+        // FIXME: Check the policy-controlled feature, and run step 3 otherwise:
+        //        3. Otherwise:
+        //           1. If this.[[BatteryManager]] is null, then set it to the result of creating a new BatteryManager
+        //              in this's relevant realm.
+        //           2. Resolve this.[[BatteryPromise]] with this.[[BatteryManager]].
+        reject_promise_with_exception(
+            cx.vm(),
+            promise,
+            dom_exception("NotAllowedError", "Battery Status API is not yet implemented"),
+        );
+
+        // 4. Return this.[[BatteryPromise]].
+        return Ok(promise);
+    }
+
+    // 4. Return this.[[BatteryPromise]].
     // SAFETY: LibWeb returns a live promise.
-    Ok(unsafe { promise_from_abi(navigator_object(this, NavigatorObject::BatteryPromise)) })
+    Ok(unsafe { promise_from_abi(battery_promise) })
 }
 
 /// https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
@@ -453,21 +484,26 @@ pub(crate) fn get_gamepads<'vm>(
 /// https://w3c.github.io/beacon/#sendbeacon-method
 pub(crate) fn send_beacon(
     this: &CppInterface,
-    _: &mut CallContext,
+    cx: &mut CallContext,
     url: UsvString,
     data: Option<BodyInit>,
 ) -> WebIdlResult<bool> {
     let data = data.as_ref().map(body_init_to_abi);
+    let mut exception = HookException::new();
     let mut result = false;
-    // SAFETY: The wrapper is a live Navigator wrapper, and the URL and the data are lent for the call.
-    let completion = unsafe {
+    // SAFETY: The slot holds no exception, the wrapper is a live Navigator wrapper, and the URL and the data are lent
+    //         for the call.
+    let completed = unsafe {
         web_html_navigator_send_beacon(
+            &raw mut exception,
             this.wrapper().as_ptr().cast(),
             url.as_utf16_string().raw_identity(),
             data.as_ref().map_or(core::ptr::null(), |data| data),
             &raw mut result,
         )
     };
-    completion.into_completion()?;
+    if !completed {
+        return Err(hook_exception(cx.vm(), &mut exception));
+    }
     Ok(result)
 }

@@ -14,20 +14,17 @@
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CrossOrigin/AbstractOperations.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactions.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
@@ -82,19 +79,11 @@ bool rust_interface_object_implements_interface(JS::Object const& object, String
     return false;
 }
 
-JSCompletion completion_to_abi(JS::Realm& realm, WebIDL::ExceptionOr<JS::Value> result)
-{
-    if (result.is_exception())
-        return JS::HostABI::completion_to_abi(JS::ThrowCompletionOr<JS::Value> { WebIDL::exception_to_throw_completion(realm.vm(), realm, result.exception()) });
-    return JS::HostABI::completion_to_abi(JS::ThrowCompletionOr<JS::Value> { result.release_value() });
-}
-
 extern "C" {
 
 void* web_bindings_wrapper_world(void* realm, bool* is_main_world);
 JSObject* web_bindings_rust_wrapper_for(void* realm, void* cell);
 void web_bindings_set_rust_wrapper(void* realm, void* cell, JSObject* wrapper);
-void web_bindings_queue_a_microtask(void* realm, JSObject* function);
 void web_bindings_deferred_invoke(void* cell, void (*steps)(JSVM*, void*));
 void web_bindings_run_in_parallel(void* realm, void* cell, void (*steps)(JSVM*, void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(JSVM*, void*));
@@ -103,21 +92,21 @@ void web_bindings_remove_tasks(void* realm, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(void* realm);
 void web_bindings_spin_until_promise_is_settled(JSObject* promise);
 void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
-JSCompletion web_bindings_invoke_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments);
-void web_bindings_invoke_callback_function_and_report(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments);
+WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context);
+WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context)
+{
+    return GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callable), *callback_context).ptr();
+}
+
 JS::Realm* web_bindings_callback_context_realm(void* callback);
-JSObject* web_bindings_callback_function_callback(void* callback);
-JSCompletion web_bindings_call_user_object_operation(void* callback, u8 const* operation_name, size_t operation_name_length, ReadonlySpan<JSValue> arguments);
 JS::Realm* web_bindings_callback_associated_realm(void* callback);
-void* web_bindings_invoke_promise_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments);
+bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject*);
 HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
 void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack*);
 bool web_bindings_realm_is_window(void* realm);
 u8 web_navigator_compatibility_mode();
 bool web_bindings_realm_is_secure_context(void* realm);
 bool web_bindings_realm_exposes_experimental_member(void* realm, ReadonlyBytes name);
-void web_bindings_report_an_exception(void* realm, JSValue exception);
-void web_bindings_report_an_exception_to_global_object(void* realm, JSValue exception);
 HTML::Window* web_bindings_window_from_global_object(JSObject* global_object);
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*));
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
@@ -137,8 +126,8 @@ struct FfiFileSystemResponse {
     u8 error;
     bool has_child;
     u8 child_kind;
-    i32 fd;
-    i32 lock_fd;
+    Core::Handle::NativeType fd;
+    Core::Handle::NativeType lock_fd;
     u64 handle;
     u64 capacity;
 };
@@ -202,8 +191,7 @@ void web_bindings_environment_settings_object_encoding_parse_url(HTML::Environme
 void web_bindings_with_temporary_execution_context(void* realm, bool callbacks_enabled, void* context, void (*steps)(void*));
 bool web_bindings_object_implements_interface(JSObject* object, u16 interface_name);
 GC::Cell* web_bindings_cell_of_wrapper(JSObject* wrapper);
-bool web_bindings_object_is_window_proxy(JSObject* object);
-JSObject* web_bindings_window_proxy_object_in_realm(JSObject* object, void* realm);
+void* web_bindings_window_proxy_in_realm(HTML::WindowProxy* window_proxy, void* realm);
 JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, FlatPtr message);
 void* web_bindings_wrap_wrappable(void* realm, void* cell);
 JSObject* web_bindings_wrap_constructed_object(void* realm, void* cell, JSObject* prototype, u16 interface_name);
@@ -212,7 +200,6 @@ bool web_bindings_a_require_trusted_types_for_directive_was_made();
 void* web_bindings_element_attribute_map(void* element);
 void* web_bindings_relevant_global_object_of_node_document(void* node);
 size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url);
-JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform_object, ReadonlyBytes identifier, u8 type);
 JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception);
 bool web_bindings_extract_an_origin(JSObject* object, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
@@ -303,16 +290,6 @@ bool web_bindings_realm_exposes_experimental_member(void* realm, ReadonlyBytes n
 {
     auto& settings = principal_host_defined_environment_settings_object(*static_cast<JS::Realm*>(realm));
     return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(settings, StringView { name });
-}
-
-void web_bindings_report_an_exception(void* realm, JSValue exception)
-{
-    HTML::report_exception(JS::throw_completion(JS::HostABI::value_from_abi(exception)), *static_cast<JS::Realm*>(realm));
-}
-
-void web_bindings_report_an_exception_to_global_object(void* realm, JSValue exception)
-{
-    HTML::report_an_exception(static_cast<JS::Realm*>(realm)->global_object(), JS::HostABI::value_from_abi(exception));
 }
 
 HTML::CustomElementReactionsStack* web_bindings_push_element_queue()
@@ -439,8 +416,8 @@ void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environme
         FileSystem::did_take_lock(*environment);
 
     ffi_response->error = to_underlying(response.error);
-    ffi_response->fd = response.file.has_value() ? response.file->take_fd() : -1;
-    ffi_response->lock_fd = response.lock.has_value() ? response.lock->take_fd() : -1;
+    ffi_response->fd = response.file.has_value() ? response.file->take_handle().release() : Core::Handle {}.native();
+    ffi_response->lock_fd = response.lock.has_value() ? response.lock->take_handle().release() : Core::Handle {}.native();
     ffi_response->handle = response.handle;
     ffi_response->capacity = response.capacity;
     ffi_response->has_child = response.child_name.has_value();
@@ -682,18 +659,15 @@ GC::Cell* web_bindings_cell_of_wrapper(JSObject* wrapper)
     return wrappable_impl_from(JS::HostABI::object_from_abi(wrapper));
 }
 
-bool web_bindings_object_is_window_proxy(JSObject* object)
+// The object that scripts of the realm see for the WindowProxy, or null if it is null.
+void* web_bindings_window_proxy_in_realm(HTML::WindowProxy* window_proxy, void* realm)
 {
-    return HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
-}
-
-JSObject* web_bindings_window_proxy_object_in_realm(JSObject* object, void* realm)
-{
+    if (!window_proxy)
+        return nullptr;
     auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto& window_proxy = *HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
-    if (auto browsing_context = window_proxy.associated_browsing_context())
+    if (auto browsing_context = window_proxy->associated_browsing_context())
         return JS::HostABI::object_to_abi(&browsing_context->window_proxy_for(host_defined_wrapper_world(js_realm), js_realm)->object());
-    return object;
+    return JS::HostABI::object_to_abi(&window_proxy->object());
 }
 
 JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, FlatPtr message)
@@ -701,15 +675,6 @@ JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, Fla
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto exception = WebIDL::DOMException::create(Utf16FlyString::from_utf8_without_validation(name), Utf16String::from_raw(message));
     return JS::HostABI::object_to_abi(wrap(host_defined_wrapper_world(js_realm), js_realm, exception).ptr());
-}
-
-JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform_object, ReadonlyBytes identifier, u8 type)
-{
-    auto& vm = static_cast<JS::Realm*>(realm)->vm();
-    auto result = HTML::perform_a_security_check(vm, JS::HostABI::value_from_abi(platform_object), Utf16View::from_ascii(StringView { identifier }), static_cast<HTML::SecurityCheckType>(type));
-    if (result.is_error())
-        return JS::HostABI::throw_completion_to_abi(result.error().value());
-    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::js_undefined()));
 }
 
 JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception)
@@ -739,19 +704,6 @@ bool web_bindings_extract_an_origin(JSObject* object, void* ctx, void (*on_origi
         on_origin(ctx, &ffi_origin);
     });
     return true;
-}
-
-void web_bindings_queue_a_microtask(void* realm, JSObject* function)
-{
-    GC::Ref<JS::Realm> js_realm = *static_cast<JS::Realm*>(realm);
-    GC::Ref<JS::FunctionObject> steps = as<JS::FunctionObject>(*JS::HostABI::object_from_abi(function));
-    HTML::queue_a_microtask(nullptr, GC::create_function(GC::Heap::the(), GC::captures(js_realm, steps), [](auto& js_realm, auto& steps) {
-        HTML::TemporaryExecutionContext execution_context { js_realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        // NB: The steps cannot fail, but they can run into the abort of the script that they call.
-        auto& vm = steps->vm();
-        auto result = JS::call(vm, *steps, JS::js_undefined());
-        VERIFY(!result.is_error() || vm.interrupt_requested());
-    }));
 }
 
 void web_bindings_deferred_invoke(void* cell, void (*steps)(JSVM*, void*))
@@ -823,8 +775,9 @@ void web_bindings_remove_tasks(void* realm, ReadonlySpan<u64> task_ids)
 u64 web_bindings_currently_running_task(void* realm)
 {
     auto& event_loop = *HTML::relevant_agent(static_cast<JS::Realm*>(realm)->global_object()).event_loop;
-    VERIFY(event_loop.currently_running_task());
-    return event_loop.currently_running_task()->id().value();
+    auto task_id = event_loop.currently_running_task_id();
+    VERIFY(task_id.has_value());
+    return task_id->value();
 }
 
 void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise)
@@ -833,51 +786,9 @@ void* web_bindings_create_callback_function(JSObject* callable, bool returns_pro
     return GC::Heap::the().allocate<WebIDL::CallbackType>(object, HTML::incumbent_settings_object(), returns_promise ? WebIDL::OperationReturnsPromise::Yes : WebIDL::OperationReturnsPromise::No).ptr();
 }
 
-static GC::RootVector<JS::Value> callback_arguments(ReadonlySpan<JSValue> arguments)
-{
-    GC::RootVector<JS::Value> values;
-    values.ensure_capacity(arguments.size());
-    for (auto argument : arguments)
-        values.unchecked_append(JS::HostABI::value_from_abi(argument));
-    return values;
-}
-
-JSCompletion web_bindings_invoke_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments)
-{
-    Optional<JS::Value> this_argument;
-    if (has_this_value)
-        this_argument = JS::HostABI::value_from_abi(this_value);
-    auto completion = WebIDL::invoke_callback(*static_cast<WebIDL::CallbackType*>(callback), this_argument, callback_arguments(arguments));
-    if (completion.is_error())
-        return JS::HostABI::throw_completion_to_abi(completion.value());
-    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(completion.value()));
-}
-
-void web_bindings_invoke_callback_function_and_report(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments)
-{
-    Optional<JS::Value> this_argument;
-    if (has_this_value)
-        this_argument = JS::HostABI::value_from_abi(this_value);
-    (void)WebIDL::invoke_callback(*static_cast<WebIDL::CallbackType*>(callback), this_argument, WebIDL::ExceptionBehavior::Report, callback_arguments(arguments));
-}
-
 JS::Realm* web_bindings_callback_context_realm(void* callback)
 {
     return &static_cast<WebIDL::CallbackType*>(callback)->callback_context->realm();
-}
-
-JSObject* web_bindings_callback_function_callback(void* callback)
-{
-    return JS::HostABI::object_to_abi(static_cast<WebIDL::CallbackType*>(callback)->callback.ptr());
-}
-
-JSCompletion web_bindings_call_user_object_operation(void* callback, u8 const* operation_name, size_t operation_name_length, ReadonlySpan<JSValue> arguments)
-{
-    auto name = Utf16FlyString::from_ascii_without_validation(StringView { reinterpret_cast<char const*>(operation_name), operation_name_length });
-    auto completion = WebIDL::call_user_object_operation(*static_cast<WebIDL::CallbackType*>(callback), name, {}, callback_arguments(arguments));
-    if (completion.is_error())
-        return JS::HostABI::throw_completion_to_abi(completion.value());
-    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(completion.value()));
 }
 
 JS::Realm* web_bindings_callback_associated_realm(void* callback)
@@ -885,12 +796,17 @@ JS::Realm* web_bindings_callback_associated_realm(void* callback)
     return &static_cast<WebIDL::CallbackType*>(callback)->associated_realm();
 }
 
-void* web_bindings_invoke_promise_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments)
+// AD-HOC: None of invoking a callback function, constructing one, or calling a user object's operation checks that the
+//         callback's realm can still run script, so a callback from a page that's been navigated away from (or an
+//         iframe that's been removed) would keep running wherever a live object holds it — a timer on the new page's
+//         Window, e.g., which lets the old page's code re-arm itself there and keep the whole old page alive. So the
+//         Rust bindings refuse to call into a realm whose global object is a Window whose associated Document isn't
+//         fully active. See https://github.com/whatwg/webidl/issues/993.
+bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject* settings_object)
 {
-    Optional<JS::Value> this_argument;
-    if (has_this_value)
-        this_argument = JS::HostABI::value_from_abi(this_value);
-    return WebIDL::invoke_promise_callback(*static_cast<WebIDL::CallbackType*>(callback), this_argument, callback_arguments(arguments)).ptr();
+    // Only a Window's settings object has a responsible document: the Window's associated Document.
+    auto document = settings_object->responsible_document();
+    return document && !document->is_fully_active();
 }
 }
 

@@ -1066,6 +1066,7 @@ ReplicatedNavigableState LocalNavigable::replicated_state() const
         .container = container_state(),
         .delays_the_load_event_of_its_container = delays_the_load_event_of_its_container(),
         .compositor_context_id = has_compositor_context() ? Optional<Web::CompositorContextId> { compositor_context().id() } : Optional<Web::CompositorContextId> {},
+        .natural_size_of_active_document = m_natural_size_of_active_document,
     };
 }
 
@@ -1137,6 +1138,7 @@ HostedNavigableState LocalNavigable::hosted_state() const
         .container = container_state(),
         .delays_the_load_event_of_its_container = delays_the_load_event_of_its_container(),
         .compositor_context_id = has_compositor_context() ? Optional<Web::CompositorContextId> { compositor_context().id() } : Optional<Web::CompositorContextId> {},
+        .natural_size_of_active_document = m_natural_size_of_active_document,
     };
 }
 
@@ -1157,6 +1159,12 @@ void LocalNavigable::report_state_to_remote_container()
     // A navigable destroyed while its navigation was in flight has no document left to report the state of.
     if (is_local_root() && parent() && m_active_document)
         report_hosted_state();
+}
+
+void LocalNavigable::set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const& size)
+{
+    m_natural_size_of_active_document = size;
+    report_state_to_remote_container();
 }
 
 Optional<UniqueNodeID> LocalNavigable::active_document_id() const
@@ -1182,6 +1190,8 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
         forget_input_method_composition_session();
         m_active_document->set_navigable(nullptr);
     }
+    if (m_active_document != document)
+        m_natural_size_of_active_document = {};
     m_active_document = document;
     DOM::Document::invalidate_full_activity();
     if (document)
@@ -2402,7 +2412,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
     }
 
     // 15. Update document for history step application given navigable's active document, historyEntry, true,
-    //     scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+    //     scriptHistoryLength, scriptHistoryIndex, and historyHandling.
     active_document()->update_for_history_step_application(*history_entry, true, script_history_length, script_history_index, navigation_type);
 
     // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
@@ -6445,10 +6455,8 @@ GC::Ref<WebIDL::Promise> LocalNavigable::perform_a_scroll_of_the_viewport(CSSPix
     // 18. Resolve scrollPromise when both scrollPromise1 and scrollPromise2 have settled.
     auto& realm = HTML::relevant_realm(*doc);
     TemporaryExecutionContext execution_context_for_promise_reactions { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-    WebIDL::wait_for_all(
-        realm, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } },
-        GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise, Vector<JS::Value> const&) { WebIDL::resolve_promise(scroll_promise); }),
-        GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise, JS::Value) { WebIDL::resolve_promise(scroll_promise); }));
+    auto resolve_scroll_promise = GC::create_function(realm.heap(), GC::captures(scroll_promise), [](auto& scroll_promise) { WebIDL::resolve_promise(scroll_promise); });
+    WebIDL::wait_for_all(realm, { { layout_viewport_scroll.promise, visual_viewport_scroll.promise } }, resolve_scroll_promise, resolve_scroll_promise);
     return scroll_promise;
 }
 

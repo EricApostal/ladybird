@@ -49,6 +49,18 @@ void set_startup_transport_ports(Core::MachPort receive_right, Core::MachPort se
     *s_startup_ports = StartupPorts { move(receive_right), move(send_right) };
 }
 
+// RequestServer is written in Rust, which takes the ports from here and keeps them.
+extern "C" bool ipc_ios_take_startup_transport_ports(mach_port_t* receive_right, mach_port_t* send_right);
+extern "C" bool ipc_ios_take_startup_transport_ports(mach_port_t* receive_right, mach_port_t* send_right)
+{
+    if (!s_startup_ports->has_value())
+        return false;
+    auto ports = s_startup_ports->release_value();
+    *receive_right = ports.receive_right.release();
+    *send_right = ports.send_right.release();
+    return true;
+}
+
 ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
 {
     if (!s_startup_ports->has_value())
@@ -69,7 +81,7 @@ ErrorOr<void> take_over_startup_handle_broker()
         return {};
 
     auto channel = TRY(Core::take_inherited_handle("handle-broker"sv));
-    auto broker = TRY(HandleBrokerClient::create(to_fd(channel.release())));
+    auto broker = TRY(HandleBrokerClient::create(move(channel)));
     // NB: The broker lives for as long as this process does.
     Core::AccessBroker::install(*broker);
     HandleBroker::install(move(broker));

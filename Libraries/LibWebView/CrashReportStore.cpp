@@ -185,8 +185,8 @@ static ErrorOr<Core::Directory> open_report_directory(ByteString const& path,
     auto status = TRY(file->stat());
     if (!(status.st_mode & S_IFDIR))
         return Error::from_errno(ENOTDIR);
-    TRY(ensure_owned_by_current_user(to_handle(file->fd())));
-    return Core::Directory::adopt_fd(file->leak_fd(), LexicalPath { path });
+    TRY(ensure_owned_by_current_user(file->handle().native()));
+    return Core::Directory::adopt_handle(file->leak_handle(), LexicalPath { path });
 }
 
 static Optional<ReportFileStatus> regular_file_status(DWORD attributes, FILETIME modified, DWORD size_high, DWORD size_low)
@@ -211,7 +211,7 @@ static Optional<ReportFileStatus> owned_regular_file_at(Core::Directory const& d
 static Optional<ReportFileStatus> owned_regular_file(Core::File const& file)
 {
     BY_HANDLE_FILE_INFORMATION information {};
-    if (!GetFileInformationByHandle(to_handle(file.fd()), &information))
+    if (!GetFileInformationByHandle(file.handle().native(), &information))
         return {};
     return regular_file_status(information.dwFileAttributes, information.ftLastWriteTime, information.nFileSizeHigh, information.nFileSizeLow);
 }
@@ -253,9 +253,9 @@ static ErrorOr<void> finish_report_file(Core::File& file, UnixDateTime crashed_a
     FILE_BASIC_INFO information {};
     information.LastWriteTime.QuadPart = crashed_at.nanoseconds_since_epoch() / 100 + windows_epoch_offset_in_100_nanoseconds;
     information.FileAttributes = FILE_ATTRIBUTE_READONLY;
-    if (!SetFileInformationByHandle(to_handle(file.fd()), FileBasicInfo, &information, sizeof(information)))
+    if (!SetFileInformationByHandle(file.handle().native(), FileBasicInfo, &information, sizeof(information)))
         return Error::from_windows_error();
-    if (!FlushFileBuffers(to_handle(file.fd())))
+    if (!FlushFileBuffers(file.handle().native()))
         return Error::from_windows_error();
     return {};
 }
@@ -264,7 +264,7 @@ static ErrorOr<bool> try_lock_for_lifetime(Core::File& file)
 {
     OVERLAPPED overlapped {};
     overlapped.OffsetHigh = 0x80000000;
-    if (LockFileEx(to_handle(file.fd()), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped))
+    if (LockFileEx(file.handle().native(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped))
         return true;
     if (GetLastError() == ERROR_LOCK_VIOLATION)
         return false;
@@ -775,11 +775,10 @@ ErrorOr<void> CrashReportStore::initialize_browser_crash_handler()
     if (!TRY(try_lock_for_lifetime(*file)))
         return Error::from_string_literal("Could not lock the browser crash record");
 
-    auto fd = file->fd();
     *s_browser_crash_report = make<CrashReport>(move(file), ProcessType::Browser);
     if (auto result = (*s_browser_crash_report)->record_build_description(CrashReport::describe_current_build(ProcessType::Browser)); result.is_error())
         warnln("Could not record the build for Browser crash reports: {}", result.error());
-    TRY(Core::CrashHandler::initialize(fd));
+    TRY(Core::CrashHandler::initialize((*s_browser_crash_report)->handle()));
     if (atexit(remove_clean_browser_report) != 0)
         return Error::from_string_literal("Could not register browser crash report cleanup");
     return {};

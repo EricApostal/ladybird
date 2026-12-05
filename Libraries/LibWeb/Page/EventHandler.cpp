@@ -1362,6 +1362,13 @@ EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_positi
         return EventResult::Cancelled;
     }
 
+    // The UI zooms for the step once it learns that the page has not canceled it, so nothing scrolls by it here.
+    if (wheel_step_zooms_the_browser(modifiers, wheel_delta_precision)) {
+        record_input_routing(InputRoutingDecision::WheelStepZoomsTheBrowser, {}, wheel_event_target_node);
+        settle_gesture_if_it_ended();
+        return dispatch_result;
+    }
+
     // Without a compositor nothing scrolls by the event.
     if (dispatch_result == EventResult::Dropped || !wheel_gesture_mark.has_value() || !has_compositor || m_navigable->active_document() != document || !document->is_fully_active()) {
         settle_gesture_if_it_ended();
@@ -3787,8 +3794,8 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
         }
 
         if (auto* hit_layout_node = hit->layout_node(read)) {
-            if (auto container = MiddleButtonScrollHandler::find_scrollable_ancestor(document, *hit_layout_node)) {
-                m_middle_button_scroll_handler = make<MiddleButtonScrollHandler>(*container, visual_viewport_position, screen_position);
+            if (auto scrollers = MiddleButtonScrollHandler::find_scrollers(document, *hit_layout_node); scrollers.has_value()) {
+                m_middle_button_scroll_handler = make<MiddleButtonScrollHandler>(document, *scrollers, visual_viewport_position, screen_position);
                 m_navigable->page().set_middle_button_scrolling_navigable({}, m_navigable);
             }
         }
@@ -5057,6 +5064,19 @@ void EventHandler::apply_mouse_selection(Layout::BegunRead const& read, CSSPixel
     GC::Ptr<DOM::Node const> constraint_scope;
     if (m_mouse_selection_target)
         constraint_scope = m_mouse_selection_target->mouse_selection_scope();
+
+    // AD-HOC: The spec ends a selection that a user drags into a user-select: none element at that element's boundary.
+    //         But over the empty part of an absolutely positioned user-select: none box, the selection stays as it is:
+    //         Such a box can cover text that it comes after in the tree, as an overlay, and its boundary would then
+    //         take the selection over all of that text.
+    //         A selection scoped to a text control or editing host keeps tracking the mouse over such a box.
+    //         https://drafts.csswg.org/css-ui/#valdef-user-select-none
+    if (!constraint_scope) {
+        if (auto hit = document.hit_test(read, visual_viewport_position); hit.has_value() && !hit->is_text_fragment) {
+            if (auto const* hit_box = as_if<Layout::NodeWithStyle>(hit->layout_node(read)); hit_box && (hit_box->is_absolutely_positioned() || hit_box->is_fixed_position()) && hit_box->user_select_used_value() == CSS::UserSelect::None)
+                return;
+        }
+    }
 
     auto caret_position = document.caret_position_from_point(read, visual_viewport_position, constraint_scope);
     if (!caret_position.has_value())

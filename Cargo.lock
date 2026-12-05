@@ -1977,6 +1977,11 @@ name = "libhttp_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "cbindgen",
+ "ladybird_allocator",
+ "libc",
+ "libcrypto_rust",
+ "rustc-demangle",
 ]
 
 [[package]]
@@ -2259,6 +2264,7 @@ dependencies = [
  "libipc_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
+ "libwebcommon_rust",
  "libxml_rust",
  "rayon",
  "rustc-demangle",
@@ -2277,6 +2283,14 @@ dependencies = [
  "libipc_rust",
  "liburl_rust",
  "rustc-demangle",
+]
+
+[[package]]
+name = "libwebsocket_rust"
+version = "0.1.0"
+dependencies = [
+ "libcrypto_rust",
+ "libhttp_rust",
 ]
 
 [[package]]
@@ -3065,6 +3079,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "663ba70707f96e871406fe10d68128412e619b06d1d47cb91c3a4c6501176240"
 dependencies = [
  "bytecheck",
+]
+
+[[package]]
+name = "requestserver_service"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "getrandom 0.4.2",
+ "ladybird_allocator",
+ "libc",
+ "libcrypto_rust",
+ "libdns_rust",
+ "libhttp_rust",
+ "libipc_rust",
+ "liburl_rust",
+ "libwebsocket_rust",
+ "rustc-demangle",
+ "serde_json",
+ "socket2 0.6.5",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -17,7 +17,6 @@
 #include <AK/Checked.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
-#include <LibCore/MappedFile.h>
 #include <LibCore/Process.h>
 #include <LibCore/SocketAddress.h>
 #include <LibCore/System.h>
@@ -110,21 +109,6 @@ ErrorOr<void> release_address_space(void* address, size_t size)
 int getpid()
 {
     return GetCurrentProcessId();
-}
-
-ErrorOr<int> dup(int handle)
-{
-    if (handle < 0) {
-        return Error::from_windows_error(ERROR_INVALID_HANDLE);
-    }
-    // NB: Winsock has a call of its own for copying a socket, which opens the process that the copy is for by its ID.
-    //     A process in a sandbox may be kept from opening anything that way, itself included. A socket is a handle like
-    //     any other, though, and Winsock takes up a handle to a socket that it has not seen before the first time it is
-    //     used, as it does for the sockets that a process inherits or is handed.
-    HANDLE new_handle = 0;
-    if (!DuplicateHandle(GetCurrentProcess(), to_handle(handle), GetCurrentProcess(), &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return Error::from_windows_error();
-    return to_fd(new_handle);
 }
 
 ErrorOr<void> bind(SocketHandle::NativeType sockfd, struct sockaddr const* name, socklen_t name_size)
@@ -416,13 +400,6 @@ ErrorOr<ByteString> current_executable_path()
     return TRY(Process::get_name()).to_byte_string();
 }
 
-ErrorOr<void> set_close_on_exec(int handle, bool enabled)
-{
-    if (!SetHandleInformation(to_handle(handle), HANDLE_FLAG_INHERIT, enabled ? 0 : HANDLE_FLAG_INHERIT))
-        return Error::from_windows_error();
-    return {};
-}
-
 ErrorOr<void> set_close_on_exec(Handle const& handle, bool enabled)
 {
     if (!SetHandleInformation(handle.native(), HANDLE_FLAG_INHERIT, enabled ? 0 : HANDLE_FLAG_INHERIT))
@@ -486,18 +463,18 @@ ErrorOr<Handle> open_socket_poller()
     return Handle::adopt(poller, Handle::IO::Overlapped);
 }
 
-ErrorOr<bool> isatty(int handle)
+ErrorOr<bool> isatty(Handle const& handle)
 {
     // GetFileType() cannot answer this: it reports FILE_TYPE_CHAR for every character device, including NUL.
     // Only real consoles have a console mode.
     DWORD mode = 0;
-    return GetConsoleMode(to_handle(handle), &mode) != 0;
+    return GetConsoleMode(handle.native(), &mode) != 0;
 }
 
-ErrorOr<TerminalSize> terminal_size(int fd)
+ErrorOr<TerminalSize> terminal_size(Handle const& handle)
 {
     CONSOLE_SCREEN_BUFFER_INFO info {};
-    if (!GetConsoleScreenBufferInfo(to_handle(fd), &info))
+    if (!GetConsoleScreenBufferInfo(handle.native(), &info))
         return Error::from_windows_error();
     return TerminalSize {
         static_cast<size_t>(info.srWindow.Right - info.srWindow.Left + 1),
@@ -505,12 +482,12 @@ ErrorOr<TerminalSize> terminal_size(int fd)
     };
 }
 
-ErrorOr<void> enable_ansi_escape_sequence_processing(int fd)
+ErrorOr<void> enable_ansi_escape_sequence_processing(Handle const& handle)
 {
     DWORD mode = 0;
-    if (!GetConsoleMode(to_handle(fd), &mode))
+    if (!GetConsoleMode(handle.native(), &mode))
         return Error::from_windows_error();
-    if (!SetConsoleMode(to_handle(fd), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    if (!SetConsoleMode(handle.native(), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
         return Error::from_windows_error();
     return {};
 }
@@ -537,18 +514,6 @@ ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servnam
         TRY(addresses.try_append(*result));
 
     return AddressInfoVector { move(addresses), results };
-}
-
-ErrorOr<size_t> transfer_file_through_socket(int source_fd, SocketHandle::NativeType target_socket, size_t source_offset, size_t source_length)
-{
-    // FIXME: We could use TransmitFile (https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
-    //        here. But in order to transmit a subset of the file, we have to use overlapped IO.
-
-    if (!AK::is_within_range<off_t>(source_offset))
-        return Error::from_errno(EOVERFLOW);
-
-    auto mapped_file = TRY(MappedFile::map_from_fd_range_and_close(TRY(dup(source_fd)), {}, static_cast<off_t>(source_offset), source_length));
-    return send(target_socket, mapped_file->bytes(), 0);
 }
 
 }

@@ -68,7 +68,6 @@
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/ScrollOptions.h>
@@ -95,57 +94,6 @@
 #include <LibWebCommon/Infra/CharacterTypes.h>
 
 namespace Web::Bindings {
-
-// NB: The Rust bindings implement the members of Window that cross-origin access allows.
-static JS::NativeFunctionPointer cross_origin_function(WindowCrossOriginFunction function)
-{
-    return web_rust_window_cross_origin_function(function);
-}
-
-GC::Ref<JS::NativeFunction> create_window_cross_origin_method(JS::Realm& realm, Utf16FlyString const& property)
-{
-    if (property == u"close"sv)
-        return JS::NativeFunction::create(realm, cross_origin_function(WindowCrossOriginFunction::Close), 0, property);
-    if (property == u"focus"sv)
-        return JS::NativeFunction::create(realm, cross_origin_function(WindowCrossOriginFunction::Focus), 0, property);
-    if (property == u"blur"sv)
-        return JS::NativeFunction::create(realm, cross_origin_function(WindowCrossOriginFunction::Blur), 0, property);
-    if (property == u"postMessage"sv)
-        return JS::NativeFunction::create(realm, cross_origin_function(WindowCrossOriginFunction::PostMessage), 1, property);
-    VERIFY_NOT_REACHED();
-}
-
-GC::Ref<JS::NativeFunction> create_window_cross_origin_getter(JS::Realm& realm, Utf16FlyString const& property)
-{
-    auto getter = [&](WindowCrossOriginFunction function) {
-        return JS::NativeFunction::create(realm, cross_origin_function(function), 0, property, &realm, "get"sv);
-    };
-    if (property == u"window"sv)
-        return getter(WindowCrossOriginFunction::WindowGetter);
-    if (property == u"self"sv)
-        return getter(WindowCrossOriginFunction::SelfGetter);
-    if (property == u"location"sv)
-        return getter(WindowCrossOriginFunction::LocationGetter);
-    if (property == u"closed"sv)
-        return getter(WindowCrossOriginFunction::ClosedGetter);
-    if (property == u"frames"sv)
-        return getter(WindowCrossOriginFunction::FramesGetter);
-    if (property == u"length"sv)
-        return getter(WindowCrossOriginFunction::LengthGetter);
-    if (property == u"top"sv)
-        return getter(WindowCrossOriginFunction::TopGetter);
-    if (property == u"opener"sv)
-        return getter(WindowCrossOriginFunction::OpenerGetter);
-    if (property == u"parent"sv)
-        return getter(WindowCrossOriginFunction::ParentGetter);
-    VERIFY_NOT_REACHED();
-}
-
-GC::Ref<JS::NativeFunction> create_window_cross_origin_setter(JS::Realm& realm, Utf16FlyString const& property)
-{
-    VERIFY(property == u"location"sv);
-    return JS::NativeFunction::create(realm, cross_origin_function(WindowCrossOriginFunction::LocationSetter), 1, property, &realm, "set"sv);
-}
 
 HTML::Window* window_from_global_object(JS::Object& object)
 {
@@ -272,7 +220,7 @@ class IdleCallback final : public JS::Cell {
     GC_DECLARE_ALLOCATOR(IdleCallback);
 
 public:
-    using Handler = GC::Ref<GC::Function<JS::Completion(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
+    using Handler = IdleCallbackHandler;
 
     IdleCallback(Handler handler, u32 handle)
         : m_handler(handler)
@@ -280,7 +228,7 @@ public:
     {
     }
 
-    JS::Completion invoke(GC::Ref<RequestIdleCallback::IdleDeadline> deadline) { return m_handler->function()(deadline); }
+    void invoke(GC::Ref<RequestIdleCallback::IdleDeadline> deadline) { m_handler->function()(deadline); }
     u32 handle() const { return m_handle; }
     Optional<i32> timeout_timer_id() const { return m_timeout_timer_id; }
     void set_timeout_timer_id(i32 timeout_timer_id) { m_timeout_timer_id = timeout_timer_id; }
@@ -373,11 +321,20 @@ WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> Window::window_open_steps(Utf16View ur
     if (target_navigable == nullptr)
         return nullptr;
 
-    // 17. If noopener is true or windowType is "new with no opener", then return null.
-    if (no_opener == TokenizedFeature::NoOpener::Yes || window_type == WindowType::NewWithNoOpener)
+    // 17. If windowType is "new with no opener", then return null.
+    if (window_type == WindowType::NewWithNoOpener)
         return nullptr;
 
-    // 18. Return targetNavigable's active WindowProxy.
+    // 18. If noopener is true and target is not an ASCII case-insensitive match for "_self", "_parent", or "_top", then
+    //     return null.
+    if (no_opener == TokenizedFeature::NoOpener::Yes
+        && !target.equals_ignoring_ascii_case(u"_self"sv)
+        && !target.equals_ignoring_ascii_case(u"_parent"sv)
+        && !target.equals_ignoring_ascii_case(u"_top"sv)) {
+        return nullptr;
+    }
+
+    // 19. Return targetNavigable's active WindowProxy.
     return target_navigable->active_window_proxy();
 }
 
@@ -870,9 +827,8 @@ void Window::invoke_idle_callbacks()
         auto deadline_arg = RequestIdleCallback::IdleDeadline::create();
         // 3. Call callback with deadlineArg as its argument. If an uncaught runtime script error occurs, then report the exception.
         event_loop.did_run_idle_callback();
-        auto result = callback->invoke(deadline_arg);
-        if (result.is_error())
-            report_exception(result, principal_realm());
+        // NB: The handler reports the exception, see web_html_window_request_idle_callback().
+        callback->invoke(deadline_arg);
         // 4. If window's list of runnable idle callbacks is not empty, queue a task which performs the steps
         //    in the invoke idle callbacks algorithm with getDeadline and window as a parameters and return from this algorithm
         if (!m_runnable_idle_callbacks.is_empty()) {
@@ -911,9 +867,8 @@ void Window::invoke_idle_callback_timeout(u32 handle)
     auto deadline_arg = RequestIdleCallback::IdleDeadline::create(true);
 
     // 2.4. Invoke callback with « deadlineArg » and "report".
-    auto result = callback->invoke(deadline_arg);
-    if (result.is_error())
-        report_exception(result, principal_realm());
+    // NB: The handler reports the exception, see web_html_window_request_idle_callback().
+    callback->invoke(deadline_arg);
 }
 
 void Window::set_associated_document(DOM::Document& document)
@@ -1276,25 +1231,6 @@ JS::Value Window::opener() const
 
     // 4. Return current's opener browsing context's WindowProxy object.
     return &opener_window_proxy->object();
-}
-
-WebIDL::ExceptionOr<void> Window::set_opener(JS::Value value)
-{
-    // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener browsing context to null.
-    auto browsing_context = this->browsing_context();
-    if (value.is_null() && browsing_context) {
-        browsing_context->set_opener_browsing_context(nullptr);
-        if (auto navigable = this->navigable(); navigable && navigable->active_browsing_context() == browsing_context)
-            navigable->report_opener_browsing_context();
-    }
-
-    // 2. If the given value is non-null, then perform ? DefinePropertyOrThrow(this, "opener", { [[Value]]: the given value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }).
-    if (!value.is_null()) {
-        JS::PropertyDescriptor descriptor { .value = value, .writable = true, .enumerable = true, .configurable = true };
-        TRY(relevant_global_object(*this).define_property_or_throw(vm().names.opener, descriptor));
-    }
-
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent

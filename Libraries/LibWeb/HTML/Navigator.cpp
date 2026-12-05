@@ -11,7 +11,6 @@
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Clipboard/Clipboard.h>
 #include <LibWeb/CredentialManagement/CredentialsContainer.h>
@@ -63,7 +62,8 @@ Window* web_html_navigator_window(JSObject* navigator_wrapper);
 Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window);
 void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject);
 bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean);
-JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
+void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise*);
+bool web_html_navigator_send_beacon(DOM::RustFFI::HookException*, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
 
 // Called by Bindings/Rust/src/html/navigator_mixins.rs.
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
@@ -220,46 +220,18 @@ void Navigator::webkit_get_user_media(MediaCapture::MediaStreamConstraints const
     // 5. Upon fulfillment of p with value stream, run the following step:
     auto on_fulfilled = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(success_callback), [](WebIDL::CallbackType& success_callback, JS::Value stream) -> WebIDL::ExceptionOr<JS::Value> {
         // 1. Invoke successCallback with stream as the argument.
-        (void)WebIDL::invoke_callback(success_callback, {}, WebIDL::ExceptionBehavior::Report, { { stream } });
+        WebIDL::web_webidl_invoke_callback_and_report(success_callback.vm(), success_callback, JS::js_special_empty_value(), &stream, 1);
         return JS::js_undefined();
     });
 
     // 6. Upon rejection of p with reason r, run the following step:
     auto on_rejected = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(error_callback), [](WebIDL::CallbackType& error_callback, JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
         // 1. Invoke errorCallback with r as the argument.
-        (void)WebIDL::invoke_callback(error_callback, {}, WebIDL::ExceptionBehavior::Report, { { reason } });
+        WebIDL::web_webidl_invoke_callback_and_report(error_callback.vm(), error_callback, JS::js_special_empty_value(), &reason, 1);
         return JS::js_undefined();
     });
 
     WebIDL::react_to_promise(promise, on_fulfilled, on_rejected);
-}
-
-// https://w3c.github.io/battery/#the-getbattery-method
-GC::Ref<WebIDL::Promise> Navigator::get_battery()
-{
-    // 1. If this.[[BatteryPromise]] is null, then set it to a new promise in this's relevant realm.
-    if (!m_battery_promise) {
-        m_battery_promise = WebIDL::create_promise_for(*m_window);
-        start_get_battery_steps(*m_battery_promise);
-    }
-
-    // 4. Return this.[[BatteryPromise]].
-    return *m_battery_promise;
-}
-
-void Navigator::start_get_battery_steps(GC::Ref<WebIDL::Promise> promise)
-{
-    // 2. If this's relevant global object's associated Document is not allowed to use the "battery" policy-controlled
-    //    feature, then reject this.[[BatteryPromise]] with a "NotAllowedError" DOMException.
-    if (true) {
-        WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Battery Status API is not yet implemented"_utf16));
-    }
-    // 3. Otherwise:
-    else {
-        // FIXME: 1. If this.[[BatteryManager]] is null, then set it to the result of creating a new BatteryManager in this's
-        //           relevant realm.
-        // FIXME: 2. Resolve this.[[BatteryPromise]] with this.[[BatteryManager]].
-    }
 }
 
 GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
@@ -312,9 +284,15 @@ void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject whi
     case NavigatorObject::MimeTypes:
         return navigator.mime_types().ptr();
     case NavigatorObject::BatteryPromise:
-        return navigator.get_battery().ptr();
+        // NB: This is null until getBattery() sets it.
+        return navigator.battery_promise().ptr();
     }
     VERIFY_NOT_REACHED();
+}
+
+void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise* promise)
+{
+    navigator_of(navigator_wrapper).set_battery_promise(*promise);
 }
 
 bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean which)
@@ -329,15 +307,14 @@ bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean wh
     VERIFY_NOT_REACHED();
 }
 
-JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
+bool web_html_navigator_send_beacon(DOM::RustFFI::HookException* exception, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
 {
     *result = false;
-    auto& vm = JS::VM::the();
     auto sent = navigator_of(navigator_wrapper).send_beacon(Utf16String::from_raw(url), data);
-    if (sent.is_exception())
-        return Bindings::completion_to_abi(*vm.current_realm(), sent.release_error());
+    if (!DOM::completed_normally(*exception, sent))
+        return false;
     *result = sent.release_value();
-    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+    return true;
 }
 
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))

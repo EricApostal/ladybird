@@ -1116,6 +1116,7 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
+struct ContextAttributes;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
@@ -1124,8 +1125,6 @@ class WebGLRenderingContextBase;
 
 namespace Web::WebIDL {
 
-class ArrayBufferView;
-class BufferSource;
 class CallbackType;
 class DOMException;
 class ObservableArray;

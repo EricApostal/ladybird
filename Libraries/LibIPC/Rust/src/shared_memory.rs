@@ -12,10 +12,13 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(not(target_os = "ios"))]
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 
+/// Creates a file that only its descriptors keep alive, to share memory through.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     // NB: memfd_create() reads a NUL-terminated name and returns a new descriptor.
     let fd = unsafe { libc::memfd_create(c"".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
@@ -143,10 +146,11 @@ impl Drop for MappedPayload {
     }
 }
 
+/// Creates a file that only its descriptors keep alive, to share memory through.
 // AD-HOC: An iOS app's sandbox refuses shm_open(). An unlinked file in its temporary directory maps, and passes between
 //         processes, just as well.
 #[cfg(target_os = "ios")]
-pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
 
     for attempt in 0u32..16 {
@@ -170,8 +174,9 @@ pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
 }
 
+/// Creates a file that only its descriptors keep alive, to share memory through.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
-pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
     use std::os::fd::AsRawFd;
 

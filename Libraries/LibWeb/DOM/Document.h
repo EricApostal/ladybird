@@ -140,6 +140,11 @@ enum class QuirksMode {
     Yes
 };
 
+// What may stop a geometry read from answering without the pending work. See Document.cpp.
+enum class GeometryReadConcern : u32;
+// How layout stands for a geometry read. See Document.cpp.
+enum class LayoutForGeometryRead : u8;
+
 // What keeps a document's layout from being up to date, as far as the host knows without reading the render state.
 enum class KnownLayoutStaleness : u8 {
     NoneKnown,
@@ -606,6 +611,7 @@ public:
     // where `blocker` is none and the layout is not up to date. The next layout update takes it in. Answers whether the
     // round flies.
     bool let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker);
+    void hand_svg_root_natural_size_to_container(Layout::BegunRead const&);
     // Takes in the layout round that flew, as the frame it flew in left the document, and answers whether that laid the
     // document out: no other round runs, so what was written since the round flew is the next layout update's.
     bool take_flown_layout_in();
@@ -658,6 +664,12 @@ public:
     void update_layout(UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_style_and_layout_once(Layout::BegunRead const&, UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_layout_if_needed_for_node(Node const&, UpdateLayoutReason);
+    // The box of the element, where the committed layout answers a read of its size for the reason. Otherwise null,
+    // with layout brought up to date for the read.
+    Layout::NodeWithStyle const* box_whose_committed_size_answers_read(Element const&, UpdateLayoutReason, Layout::BegunRead const&);
+    // The box of the element, where the committed layout answers a read of its client rects. Otherwise null, with
+    // layout brought up to date for the read.
+    Layout::NodeWithStyle const* box_whose_committed_rect_answers_read(Element const&, Layout::BegunRead const&, CSSPixelPoint& viewport_scroll_offset_to_take_off);
     [[nodiscard]] bool layout_is_up_to_date() const;
     // Whether anything the document's style depends on may have moved since its last style update.
     [[nodiscard]] bool has_style_work(Layout::BegunRead const&) const;
@@ -940,6 +952,7 @@ public:
     ReadonlySpan<GC::Ref<Range>> text_fragment_ranges() const { return m_text_fragment_ranges; }
     void dismiss_text_fragment_indication();
     bool pending_text_directive_scroll_allowed() const { return m_pending_text_directive_scroll_allowed; }
+    void scroll_to_the_element_fragment_again_if_nothing_scrolled_since();
     bool check_if_a_text_directive_can_be_scrolled(Optional<URL::Origin> const&, Optional<HTML::UserNavigationInvolvement>);
     bool text_directive_user_activation() const { return m_text_directive_user_activation; }
     void set_text_directive_user_activation(bool value) { m_text_directive_user_activation = value; }
@@ -1022,6 +1035,12 @@ public:
 
     u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
     void run_the_video_frame_request_callbacks(double now);
+
+    // Has the next rendering update of the document take frame `generation` of the animation of `marquee`.
+    void schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation);
+    void cancel_marquee_frame(Element const& marquee);
+    bool has_pending_marquee_frames() const { return !m_pending_marquee_frames.is_empty(); }
+    void run_marquee_frames(double now);
     void release_video_frames_held_for_callbacks();
 
     void evaluate_media_queries_and_report_changes();
@@ -1503,6 +1522,9 @@ public:
     void set_image_map_areas_need_publication() { m_image_map_areas_need_publication = true; }
     [[nodiscard]] bool take_image_map_areas_need_publication() { return exchange(m_image_map_areas_need_publication, false); }
     void note_svg_paint_resources_changed();
+    // Whether the DOM's SVG paint resources are as the frame being painted saw them: as they were when its layout flew,
+    // for a frame that flew.
+    bool svg_paint_resources_are_as_painted_frame_saw_them() const;
     void register_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void unregister_svg_pattern_element(Badge<SVG::SVGPatternElement>, SVG::SVGPatternElement&);
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id);
@@ -1831,10 +1853,6 @@ public:
     // Whether this document gave the pointer up itself, which lets it take it back without a gesture.
     bool may_lock_pointer_without_activation() const { return m_may_lock_pointer_without_activation; }
     void set_may_lock_pointer_without_activation(bool value) { m_may_lock_pointer_without_activation = value; }
-    [[nodiscard]] WebIDL::CallbackType* onpointerlockchange();
-    void set_onpointerlockchange(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onpointerlockerror();
-    void set_onpointerlockerror(WebIDL::CallbackType*);
 
     RefPtr<SelectorQuery const> selector_query_for(Utf16String const&) const;
     QuerySelectorResultCache& query_selector_result_cache();
@@ -1894,9 +1912,11 @@ private:
     // Whether the first round of a rendering update's layout may be sealed: list items that wait to be renumbered and top
     // layer work are the layout update's to do first.
     Layout::RustFFI::FfiLayoutUpdateInputs first_layout_round_inputs() const;
-    // Whether nothing this document has pending could change layout geometry: style, layout and every input
-    // that feeds them are settled.
-    [[nodiscard]] bool is_clean_for_layout_geometry_read(Layout::BegunRead const& read) const;
+    [[nodiscard]] GeometryReadConcern pending_work_concerns(Layout::BegunRead const&) const;
+    [[nodiscard]] GeometryReadConcern geometry_read_concerns(Layout::BegunRead const&) const;
+    [[nodiscard]] bool settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const&, GeometryReadConcern);
+    [[nodiscard]] LayoutForGeometryRead prepare_geometry_read(Element const&, Layout::BegunRead const&);
+    [[nodiscard]] Layout::NodeWithStyle const* committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
 
     void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
@@ -2043,6 +2063,12 @@ private:
 
     // https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
     u32 m_video_frame_request_callback_identifier { 0 };
+
+    struct PendingMarqueeFrame {
+        GC::Ref<Element> marquee;
+        u64 generation { 0 };
+    };
+    Vector<PendingMarqueeFrame> m_pending_marquee_frames;
     bool m_active_parser_was_aborted { false };
 
     bool m_has_been_destroyed { false };
@@ -2225,6 +2251,8 @@ private:
     bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };
     bool m_reads_layout_as_it_flew { false };
+    u64 m_svg_paint_resource_changes { 0 };
+    u64 m_svg_paint_resource_changes_when_layout_flew { 0 };
     bool m_is_updating_animated_style { false };
     bool m_has_throttled_animation_style_update { false };
     bool m_needs_throttled_animation_style_update_check { false };
@@ -2515,6 +2543,11 @@ private:
 
     u64 m_form_controls_version { 0 };
     mutable Vector<GC::Weak<HTML::HTMLLabelElement>> m_label_elements;
+
+    // The element the fragment last scrolled into view while the document loaded, and the viewport's scroll offset that
+    // scroll left, so that the load can correct a layout shift above the element.
+    GC::Weak<Element> m_element_fragment_scrolled_to_while_loading;
+    Optional<CSSPixelPoint> m_viewport_scroll_offset_after_element_fragment_scroll;
     mutable u64 m_label_elements_dom_tree_version { NumericLimits<u64>::max() };
     u64 m_option_selectedness_version { 0 };
 

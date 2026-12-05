@@ -22,6 +22,9 @@ pub(crate) mod instance;
 pub(crate) mod memory;
 pub(crate) mod module;
 pub(crate) mod module_record;
+// idl_files.cmake leaves Suspending.idl out for Windows, see WebAssembly::initialize().
+#[cfg(not(windows))]
+pub(crate) mod suspending;
 pub(crate) mod table;
 pub(crate) mod tag;
 #[allow(
@@ -31,9 +34,10 @@ pub(crate) mod tag;
 pub(crate) mod web_assembly;
 
 mod builtins;
-mod errors;
+pub(crate) mod errors;
 mod exported_function;
 mod gc_object;
+mod promise_integration;
 mod values;
 
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
@@ -44,8 +48,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcWeak, Realm, Throw, ThrowCompletionOr,
-    Trace, Value, Visitor, Vm,
+    CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcWeak, Realm, Throw,
+    ThrowCompletionOr, Trace, Value, Visitor, Vm,
 };
 use libwasm_engine::Module as CoreModule;
 use libwasm_engine::runtime::entity::{Entity, Handle};
@@ -56,9 +60,11 @@ use smallvec::SmallVec;
 
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::interface::{Interface, Ref, Wrapped, implementation_if_wrapper};
+use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_wasm_byte_compilation;
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exception::Exception;
 use crate::web_assembly::memory::{Memory, refresh_the_memory_buffer};
+use crate::web_assembly::promise_integration::PromisingCall;
 use crate::web_assembly::values::{EXTERNREF, ExternValueBox, to_js_value};
 
 // https://webassembly.github.io/spec/js-api/#page-size
@@ -82,6 +88,7 @@ unsafe extern "C" {
     fn gc_root_create(cell: *mut c_void) -> *mut c_void;
     fn gc_root_destroy(root: *mut c_void);
     pub(crate) fn gc_visitor_visit_cell(visitor: *mut c_void, cell: *mut c_void);
+    fn gc_visitor_visit_conservatively(visitor: *mut c_void, heap: *const c_void, words: *const usize, count: usize);
     fn gc_primitive_storage_reserve(
         size: usize,
         capacity: usize,
@@ -114,6 +121,7 @@ fn gc_interface(heap: *mut c_void) -> GcInterface {
         gc_root_create,
         gc_root_destroy,
         gc_visitor_visit_cell,
+        gc_visitor_visit_conservatively,
         gc_primitive_storage_reserve,
         gc_primitive_storage_resize,
         gc_primitive_storage_free,
@@ -258,6 +266,8 @@ pub(crate) struct Agent {
     // NB: An entry whose box is gone is stale. Stale entries go once there are as many of them as live ones.
     extern_value_boxes: RefCell<HashMap<u64, GcWeak<EmbedderCell<ExternValueBox>>>>,
     live_extern_value_boxes_after_pruning: Cell<usize>,
+    // The calls of promising functions whose code runs, from the one that started or was resumed first.
+    running_promising_calls: RefCell<Vec<CellRoot<EmbedderCell<PromisingCall>>>>,
 }
 
 thread_local! {
@@ -311,6 +321,7 @@ impl Agent {
             builtin_types_module: OnceCell::new(),
             extern_value_boxes: RefCell::default(),
             live_extern_value_boxes_after_pruning: Cell::new(0),
+            running_promising_calls: RefCell::default(),
         }));
         AGENT.set(Some(agent));
         agent
@@ -355,6 +366,20 @@ impl Agent {
 
     pub(crate) fn js_tag(&self) -> TagAddress {
         self.js_tag
+    }
+
+    /// Runs `run`, which starts or resumes the call of a promising function, as the code of that call. Nothing collects
+    /// garbage between what `run` returns and what this returns.
+    pub(crate) fn run_promising_call<R>(&self, call: Gc<EmbedderCell<PromisingCall>>, run: impl FnOnce() -> R) -> R {
+        self.running_promising_calls.borrow_mut().push(CellRoot::new(call));
+        let result = run();
+        self.running_promising_calls.borrow_mut().pop();
+        result
+    }
+
+    /// The call of a promising function whose code runs: of those that do, the one that started or was resumed last.
+    pub(crate) fn running_promising_call(&self) -> Option<Gc<EmbedderCell<PromisingCall>>> {
+        self.running_promising_calls.borrow().last().map(CellRoot::cell)
     }
 
     pub(crate) fn builtin_types_module(&self) -> &CompiledModule {
@@ -421,7 +446,7 @@ pub(crate) fn compile_a_webassembly_module(
     realm: Gc<Realm>,
     bytes: &[u8],
 ) -> ThrowCompletionOr<CompiledModule> {
-    host_ensure_can_compile_wasm_bytes(realm)?;
+    host_ensure_can_compile_wasm_bytes(vm, realm)?;
 
     match libwasm_engine::compile(bytes) {
         Ok(module) => Ok(Arc::new(module)),
@@ -434,22 +459,12 @@ pub(crate) fn compile_a_webassembly_module(
     }
 }
 
-unsafe extern "C" {
-    /// EnsureCSPDoesNotBlockWasmByteCompilation(realm), which completes with nothing, or throws a CompileError.
-    fn web_bindings_ensure_csp_does_not_block_wasm_byte_compilation(
-        realm: *mut c_void,
-    ) -> libjs_rust::api::RawNativeFunctionResult;
-}
-
 // https://webassembly.github.io/content-security-policy/js-api/#abstract-opdef-hostensurecancompilewasmbytes
-pub(crate) fn host_ensure_can_compile_wasm_bytes(realm: Gc<Realm>) -> ThrowCompletionOr<()> {
+pub(crate) fn host_ensure_can_compile_wasm_bytes(vm: &Vm, realm: Gc<Realm>) -> ThrowCompletionOr<()> {
     // 2. Perform EnsureCSPDoesNotBlockWasmByteCompilation(realm)
     // This algorithm does not return a value, but raises a CompileError exception if the operation cannot complete
     // successfully.
-    // SAFETY: The realm is live.
-    unsafe { web_bindings_ensure_csp_does_not_block_wasm_byte_compilation(realm.as_ptr().cast()) }
-        .into_completion()
-        .map(|_| ())
+    ensure_csp_does_not_block_wasm_byte_compilation(vm, realm)
 }
 
 /// How instantiating a module or calling a function of the store failed, as the exception it throws,
