@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<body>
+<script>
+    const blankURL = "../../data/blank.html";
+
+    // Begins navigating a new iframe to a file, then lets `then` follow a javascript: URL there. A loaded file's
+    // document is cross-origin here.
+    function navigate(then) {
+        return new Promise(resolve => {
+            const iframe = document.createElement("iframe");
+            iframe.onload = () => {
+                iframe.onload = () => {
+                    const body = iframe.contentDocument?.body.textContent;
+                    iframe.remove();
+                    resolve(body === undefined ? "the file" : `the document "${body}"`);
+                };
+                then(iframe.contentDocument, () => {
+                    iframe.src = blankURL;
+                });
+            };
+            document.body.appendChild(iframe);
+        });
+    }
+
+    function clickLink(frameDocument, onclick) {
+        const link = frameDocument.createElement("a");
+        link.href = "javascript:void(0)";
+        link.onclick = onclick;
+        frameDocument.body.appendChild(link);
+        link.click();
+    }
+
+    asyncTest(async done => {
+        println(`A link's click handler navigating: ${await navigate(clickLink)}`);
+        println(
+            `javascript: URL with no result: ${await navigate((frameDocument, begin) => {
+                begin();
+                frameDocument.defaultView.location = "javascript:void(0)";
+            })}`
+        );
+        println(
+            `javascript: URL making a document: ${await navigate((frameDocument, begin) => {
+                begin();
+                frameDocument.defaultView.location = "javascript:'newer'";
+            })}`
+        );
+        done();
+    });
+</script>

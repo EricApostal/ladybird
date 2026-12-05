@@ -2099,13 +2099,28 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
         return;
     }
 
+    // AD-HOC: A javascript: URL does not end a navigation that is still going on unless it makes a document, as in other
+    //         browsers; see https://github.com/whatwg/html/issues/12120. A link with href="javascript:void(0)" whose
+    //         click handler navigates relies on it: the link is followed after the handler has begun its navigation.
+    Optional<Utf16String> navigation_left_ongoing;
+    if (url.scheme() == "javascript"sv) {
+        auto ongoing = ongoing_navigation();
+        if (auto const* ongoing_id = ongoing.get_pointer<Utf16String>(); ongoing_id && !m_queued_javascript_url_navigations.contains_slow(*ongoing_id))
+            navigation_left_ongoing = *ongoing_id;
+    }
+
     // 19. Set the ongoing navigation for navigable to navigationId.
-    set_ongoing_navigation(navigation_id);
+    if (!navigation_left_ongoing.has_value())
+        set_ongoing_navigation(navigation_id);
 
     // 20. If url's scheme is "javascript", then:
     if (url.scheme() == "javascript"sv) {
-        auto target = is_top_level_traversable() ? NavigationTarget::TopLevel : NavigationTarget::IFrame;
-        active_browsing_context()->page().client().request_navigation_start(*this, target, url, navigation_id, {});
+        // NB: The UI process ends the ongoing navigation once it hears of this one, so for one left ongoing it hears of
+        //     it only if the script makes a document.
+        if (!navigation_left_ongoing.has_value()) {
+            auto target = is_top_level_traversable() ? NavigationTarget::TopLevel : NavigationTarget::IFrame;
+            active_browsing_context()->page().client().request_navigation_start(*this, target, url, navigation_id, {});
+        }
 
         // 1. Let request be a new request, with
         //    URL: url
@@ -2123,8 +2138,8 @@ void LocalNavigable::begin_navigation(PreparedNavigation navigation)
         // NB: The task holds request's client until it runs.
         VERIFY(active_window());
         m_queued_javascript_url_navigations.append(navigation_id);
-        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id) {
-            self.navigate_to_a_javascript_url(request, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id);
+        queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function(heap(), GC::captures(*this, request, source_snapshot_params->fetch_client, history_handling, initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id, move(navigation_left_ongoing)), [](auto& self, auto& request, auto&, auto& history_handling, auto& initiator_origin_snapshot, auto& user_involvement, auto& csp_navigation_type, auto& initial_insertion, auto& navigation_id, auto& navigation_left_ongoing) {
+            self.navigate_to_a_javascript_url(request, to_history_handling_behavior(history_handling), initiator_origin_snapshot, user_involvement, csp_navigation_type, initial_insertion, navigation_id, navigation_left_ongoing);
         }));
 
         // 3. Return.
@@ -2452,7 +2467,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
-GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id)
+GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id, Optional<Utf16String> const& navigation_left_ongoing)
 {
     auto& vm = this->vm();
     VERIFY(active_window());
@@ -2489,6 +2504,14 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     } else {
         // 10. Otherwise, return null.
         return nullptr;
+    }
+
+    // AD-HOC: A navigation that was left ongoing when this one began ends now that there is a document to take its place.
+    //         The UI process has yet to hear of this one.
+    if (navigation_left_ongoing.has_value() && (ongoing_navigation().has<Empty>() || ongoing_navigation() == *navigation_left_ongoing)) {
+        set_ongoing_navigation({});
+        auto target = is_top_level_traversable() ? NavigationTarget::TopLevel : NavigationTarget::IFrame;
+        active_browsing_context()->page().client().request_navigation_start(*this, target, url, navigation_id, {});
     }
 
     // AD-HOC: As navigate_to_a_javascript_url() goes on for a navigation that a later one superseded, that one can be the
@@ -2595,7 +2618,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
-void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request> request, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion initial_insertion, Utf16String navigation_id)
+void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request> request, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion initial_insertion, Utf16String navigation_id, Optional<Utf16String> navigation_left_ongoing)
 {
     // AD-HOC: These return paths do not run finalize_a_cross_document_navigation(). Clear a child navigable's
     //         load-event delay and tell the UI that the admitted navigation produced no document.
@@ -2637,7 +2660,7 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     }
 
     // 6. Let newDocument be the result of evaluating a javascript: URL given targetNavigable, request's URL, initiatorOrigin, userInvolvement, and navigationId.
-    auto new_document = evaluate_javascript_url(request->url(), initiator_origin, navigation_id);
+    auto new_document = evaluate_javascript_url(request->url(), initiator_origin, navigation_id, navigation_left_ongoing);
 
     // 7. If newDocument is null:
     if (!new_document) {
