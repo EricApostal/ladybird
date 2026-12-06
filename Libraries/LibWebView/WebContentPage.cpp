@@ -3857,7 +3857,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
     // AD-HOC: Like other browsers, close a window that a page opened for what turned out to be a download. It would
     //         be left showing nothing.
-    auto close_window_opened_for_the_download = [this] {
+    Function<void()> close_window_opened_for_the_download = [this] {
         auto view = view_if_exists();
         if (!view || !traversable().is_created_by_web_content() || !traversable().active_document().is_initial_about_blank())
             return;

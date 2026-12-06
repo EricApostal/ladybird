@@ -73,10 +73,8 @@ void ExtensionWorld::visit_edges(Visitor& visitor)
 
 void ExtensionWorld::detach()
 {
+    // NB: The wrappers of the world are kept by the data of its realm, which the world's other holders release with it.
     m_receiver = nullptr;
-    // NB: An extension page runs in the document's own world, which is not ours to detach.
-    if (m_world)
-        m_world->detach();
 }
 
 // MARK: Content script rules
@@ -383,7 +381,6 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     if (!m_connection.strong_ref())
         return;
 
-    auto& vm = Web::Bindings::main_thread_vm();
     auto window = GC::Ref { *document.window() };
     auto browsing_context = GC::Ref { *document.browsing_context() };
 
@@ -403,23 +400,13 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     // The extension's world is a second global over the same window: same DOM, separate JavaScript objects, so the
     // page cannot see or tamper with what the extension's scripts define.
     auto extension_world = GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
-    auto execution_context = Web::Bindings::create_a_new_javascript_realm(
-        vm,
-        Web::HTML::CrossOriginIsolationMode::None,
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            return Web::Bindings::create_global_object_wrapper(realm, window);
-        },
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            // The document is not the browsing context's active one yet, so the world's proxy would still point at the
-            // window of the document before it, which is another origin to the proxy's access checks.
-            auto* proxy = browsing_context->window_proxy_for(*extension_world, realm);
-            proxy->set_window(window);
-            return proxy->object();
-        });
+    auto execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, window, browsing_context, extension_world);
 
     auto& realm = *execution_context->realm();
-    auto intrinsics = realm.create<Web::Bindings::Intrinsics>(realm);
-    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(intrinsics, *extension_world, window->principal_realm()));
+    // The document is not the browsing context's active one yet, so the world's proxy would still point at the window
+    // of the document before it, which is another origin to the proxy's access checks.
+    browsing_context->window_proxy_for(*extension_world, realm)->set_window(window);
+    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*extension_world, window->principal_realm()));
     Web::Bindings::cache_global_object_wrapper(realm);
 
     // Firefox gives a content script the page's own window, with the page's own objects rather than the script's view
@@ -429,7 +416,6 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
 
     if (Web::Bindings::initialize_window_web_interfaces(*window, realm).is_error()) {
         dbgln("ExtensionRuntime: could not set up a world for {}", extension.uuid);
-        extension_world->detach();
         return;
     }
 
