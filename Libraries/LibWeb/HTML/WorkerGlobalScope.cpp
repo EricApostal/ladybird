@@ -132,7 +132,7 @@ void WorkerGlobalScope::terminate_a_worker()
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#importing-scripts-and-libraries
-WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook perform_fetch)
+WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook perform_fetch)
 {
     // The algorithm may optionally be customized by supplying custom perform the fetch hooks,
     // which if provided will be used when invoking fetch a classic worker-imported script.
@@ -177,7 +177,8 @@ WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> 
         //       or gets prematurely aborted by the terminate a worker algorithm defined above.
         // If an exception was thrown or if the script was prematurely aborted, then abort all these steps,
         // letting the exception or aborting continue to be processed by the calling script.
-        TRY(classic_script->run(ClassicScript::RethrowErrors::Yes));
+        if (!run_classic_script(*classic_script))
+            return {};
     }
 
     return {};
@@ -329,9 +330,7 @@ ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global
 
 JS::Realm& main_world_realm(HTML::WorkerGlobalScope const& worker_global_scope)
 {
-    auto wrapper = worker_global_scope.cached_main_world_wrapper();
-    VERIFY(wrapper);
-    return wrapper->shape().realm();
+    return *web_bindings_main_world_wrapper_realm(&worker_global_scope);
 }
 
 void initialize_worker_web_interfaces(HTML::WorkerGlobalScope& worker_global_scope)

@@ -47,12 +47,12 @@ namespace Web::HTML {
 // NB: The Rust bindings implement calling scripts and the entry and incumbent concepts, in
 //     Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
 extern "C" {
-void web_html_prepare_to_run_script(JS::VM&, EnvironmentSettingsObject&);
-void web_html_clean_up_after_running_script(JS::VM&, EnvironmentSettingsObject&);
-void web_html_prepare_to_run_a_callback(JS::VM&, EnvironmentSettingsObject&);
-void web_html_clean_up_after_running_a_callback(JS::VM&, EnvironmentSettingsObject&);
-void* web_html_incumbent_settings_object(JS::VM&);
-void* web_html_entry_realm(JS::VM&);
+void web_html_prepare_to_run_script(EnvironmentSettingsObject&);
+void web_html_clean_up_after_running_script(EnvironmentSettingsObject&);
+void web_html_prepare_to_run_a_callback(EnvironmentSettingsObject&);
+void web_html_clean_up_after_running_a_callback(EnvironmentSettingsObject&);
+void* web_html_incumbent_settings_object();
+void* web_html_entry_realm();
 
 // NB: What the Rust bindings read of an environment settings object.
 extern size_t const web_html_environment_settings_object_realm_execution_context_offset;
@@ -223,17 +223,17 @@ RunScriptDecision can_run_script(EnvironmentSettingsObject const& settings)
 
 void prepare_to_run_script(EnvironmentSettingsObject& settings)
 {
-    web_html_prepare_to_run_script(settings.vm(), settings);
+    web_html_prepare_to_run_script(settings);
 }
 
 void clean_up_after_running_script(EnvironmentSettingsObject const& settings)
 {
-    web_html_clean_up_after_running_script(settings.vm(), const_cast<EnvironmentSettingsObject&>(settings));
+    web_html_clean_up_after_running_script(const_cast<EnvironmentSettingsObject&>(settings));
 }
 
 void prepare_to_run_callback(EnvironmentSettingsObject& settings)
 {
-    web_html_prepare_to_run_a_callback(settings.vm(), settings);
+    web_html_prepare_to_run_a_callback(settings);
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
@@ -266,23 +266,9 @@ Optional<URL::URL> EnvironmentSettingsObject::encoding_parse_url(Utf16View url)
     return DOMURL::parse(url, base_url, encoding.utf16_view());
 }
 
-// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-and-serializing-a-url
-Optional<Utf16String> EnvironmentSettingsObject::encoding_parse_and_serialize_url(Utf16View url)
-{
-    // 1. Let url be the result of encoding-parsing a URL given url, relative to environment.
-    auto parsed_url = encoding_parse_url(url);
-
-    // 2. If url is failure, then return failure.
-    if (!parsed_url.has_value())
-        return {};
-
-    // 3. Return the result of applying the URL serializer to url.
-    return utf16_string_from_url_ascii(parsed_url->serialize());
-}
-
 void clean_up_after_running_callback(EnvironmentSettingsObject const& settings)
 {
-    web_html_clean_up_after_running_a_callback(settings.vm(), const_cast<EnvironmentSettingsObject&>(settings));
+    web_html_clean_up_after_running_a_callback(const_cast<EnvironmentSettingsObject&>(settings));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-script
@@ -358,13 +344,6 @@ void add_module_to_resolved_module_set(EnvironmentSettingsObject& settings_objec
     window->append_resolved_module(move(resolution));
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#concept-incumbent-realm
-JS::Realm& incumbent_realm()
-{
-    // Then, the incumbent realm is the realm of the incumbent settings object.
-    return incumbent_settings_object().realm();
-}
-
 GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress address)
 {
     return current_event_loop().environment_settings_object_at(address);
@@ -377,19 +356,14 @@ GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(Environme
 
 EnvironmentSettingsObject& incumbent_settings_object()
 {
-    return *static_cast<EnvironmentSettingsObject*>(web_html_incumbent_settings_object(JS::VM::the()));
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#concept-incumbent-global
-JS::Object& incumbent_global_object()
-{
-    // Similarly, the incumbent global object is the global object of the incumbent settings object.
-    return incumbent_settings_object().global_object();
+    return *static_cast<EnvironmentSettingsObject*>(web_html_incumbent_settings_object());
 }
 
 Window& incumbent_window()
 {
-    auto* window = window_from_global_object(incumbent_global_object());
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-incumbent-global
+    // Similarly, the incumbent global object is the global object of the incumbent settings object.
+    auto* window = window_from_global_object(incumbent_settings_object().global_object());
     VERIFY(window);
     return *window;
 }
@@ -552,11 +526,6 @@ Window& relevant_window(DOM::Node const& node)
     return *window;
 }
 
-Window& relevant_window(Window const& window)
-{
-    return const_cast<Window&>(window);
-}
-
 WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(JS::Object const& object)
 {
     auto* global_scope = window_or_worker_global_scope_from_global_object(relevant_global_object(object));
@@ -581,14 +550,9 @@ WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Even
     return *worker_global_scope;
 }
 
-WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(Window const& window)
-{
-    return const_cast<Window&>(window);
-}
-
 JS::Realm& entry_realm()
 {
-    return *static_cast<JS::Realm*>(web_html_entry_realm(JS::VM::the()));
+    return *static_cast<JS::Realm*>(web_html_entry_realm());
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#entry-settings-object
@@ -708,7 +672,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
 GC::Ref<StorageAPI::StorageManager> EnvironmentSettingsObject::storage_manager()
 {
     if (!m_storage_manager)
-        m_storage_manager = StorageAPI::StorageManager::create(realm());
+        m_storage_manager = StorageAPI::StorageManager::create(*this);
     return *m_storage_manager;
 }
 

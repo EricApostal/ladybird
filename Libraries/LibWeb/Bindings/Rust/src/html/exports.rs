@@ -32,6 +32,7 @@ use super::window::{PostedMessage, queue_posted_message};
 use crate::bindings::CallContext;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, allocate, cell_from_abi, cell_into_abi, wrap};
@@ -53,12 +54,13 @@ use crate::storage_api::storage_key::StorageKey;
 /// its cell, or throws what initializing an ImageData throws.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_image_data_create(
-    vm: &Vm,
     realm: Gc<Realm>,
     width: u32,
     height: u32,
     out_image_data: &mut *mut c_void,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     let mut cx = CallContext::new(vm, realm);
     let result = ImageData::create(&mut cx, width, height, None, None).map(|image_data| {
         *out_image_data = cell_into_abi(image_data);
@@ -103,7 +105,8 @@ pub extern "C" fn web_image_data_pixels(image_data: &InterfaceCell) -> *mut u8 {
 ///
 /// `frame` must be a live frame or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_image_bitmap_create(vm: &Vm, frame: *const c_void) -> *mut c_void {
+pub unsafe extern "C" fn web_image_bitmap_create(frame: *const c_void) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live frame.
     let frame = (!frame.is_null()).then(|| unsafe { ImageFrameHandle::retain(frame) });
     cell_into_abi(ImageBitmap::create(vm, frame))
@@ -148,13 +151,16 @@ pub extern "C" fn web_image_bitmap_frame(image_bitmap: &InterfaceCell) -> *const
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_create(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub extern "C" fn web_rust_message_port_create(realm: Gc<Realm>) -> *mut c_void {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     cell_into_abi(MessagePort::create(vm, realm))
 }
 
 /// Entangles the two ports, https://html.spec.whatwg.org/multipage/web-messaging.html#entangle
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_entangle(vm: &Vm, port: &InterfaceCell, remote_port: &InterfaceCell) {
+pub extern "C" fn web_rust_message_port_entangle(port: &InterfaceCell, remote_port: &InterfaceCell) {
+    let vm = port.vm();
     let (port, remote_port) = (port.object::<MessagePort>(), remote_port.object::<MessagePort>());
     MessagePort::entangle(vm, port, remote_port);
 }
@@ -176,7 +182,8 @@ pub extern "C" fn web_rust_message_port_set_message_event_target(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_enable(vm: &Vm, port: &InterfaceCell) {
+pub extern "C" fn web_rust_message_port_enable(port: &InterfaceCell) {
+    let vm = port.vm();
     let port = port.object::<MessagePort>();
     MessagePort::enable(port, vm);
 }
@@ -197,13 +204,14 @@ pub extern "C" fn web_rust_message_port_fail_next_transfer_for_testing(port: &In
 /// goes through the browser process, and the token in `out_parked_end_token` is for settling what became of it.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_transfer_steps(
-    vm: &Vm,
     realm: Gc<Realm>,
     port: &InterfaceCell,
     may_leave_process: bool,
     out_data_holder: &mut *mut c_void,
     out_parked_end_token: &mut u64,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     let port = port.object::<MessagePort>();
     let mut cx = CallContext::new(vm, realm);
     let data_holder = TransferDataHolder::new();
@@ -252,13 +260,14 @@ pub extern "C" fn web_rust_message_port_transport_is_closed_for_testing(port: &I
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, `realm` a live realm, and `data_holder` an HTML::TransferDataEncoder that C++ hands over.
+/// `realm` must be a live realm, and `data_holder` an HTML::TransferDataEncoder that C++ hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
-    vm: &Vm,
     realm: Gc<Realm>,
     data_holder: *mut c_void,
 ) -> RawNativeFunctionResult {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     // SAFETY: The caller hands over the data holder.
     let mut payload = unsafe { TransferPayload::from_cpp(data_holder) };
     let mut cx = CallContext::new(vm, realm);
@@ -272,13 +281,18 @@ pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_disentangle_ports_of_realm(vm: &Vm, realm: Gc<Realm>) {
+pub extern "C" fn web_rust_message_port_disentangle_ports_of_environment(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) {
+    let vm = settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
     MessagePort::disentangle_ports_of_realm(vm, realm);
 }
 
 /// Releases what the thread's agent keeps outside its heap, for an agent that goes away.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_shut_down_agent(vm: &Vm) {
+pub extern "C" fn web_rust_shut_down_agent() {
+    let vm = Vm::of_this_thread();
     MessagePort::shut_down_ports_of_agent(vm);
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
@@ -295,17 +309,17 @@ pub extern "C" fn web_rust_shut_down_agent(vm: &Vm) {
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, the origins and the bytes lent, `channel_name` an owned AK::Utf16String, and
+/// the origins and the bytes lent, `channel_name` an owned AK::Utf16String, and
 /// `shared_store_lifeline` a descriptor that is open for the call, or NO_DESCRIPTOR.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
-    vm: &Vm,
     storage_key_origin: *const FfiOrigin,
     channel_name: Utf16String,
     source_origin: *const FfiOrigin,
     serialized_message: ak::Span<'_, u8>,
     shared_store_lifeline: RawDescriptor,
 ) {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller lends the origins.
     let (storage_key, source_origin) = unsafe {
         (
@@ -331,7 +345,9 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
 /// storage proxy map over the bottle for the realm's settings object: steps 2 to 4 of the localStorage and
 /// sessionStorage getters. Null when obtaining the bottle map fails.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage(vm: &Vm, realm: Gc<Realm>, storage_type: u8) -> *mut c_void {
+pub extern "C" fn web_rust_html_create_storage(realm: Gc<Realm>, storage_type: u8) -> *mut c_void {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     let storage_type = StorageType::from_abi(storage_type);
     let environment = relevant_settings_object(realm.global_object());
     let map = match storage_type {
@@ -371,10 +387,11 @@ pub unsafe extern "C" fn web_rust_html_storage_for_each_item(
     }
 }
 
-/// The Event of a new StorageEvent in the realm whose type is the empty string and whose attributes are their
-/// defaults, for createEvent().
+/// The Event of a new StorageEvent whose type is the empty string and whose attributes are their defaults, for
+/// createEvent().
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage_event(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub extern "C" fn web_rust_html_create_storage_event(time_stamp: f64) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let event_init = StorageEventInit {
         parent: EventInit {
             bubbles: false,
@@ -387,23 +404,22 @@ pub extern "C" fn web_rust_html_create_storage_event(vm: &Vm, realm: Gc<Realm>) 
         url: UsvString::from_utf8(""),
         storage_area: None,
     };
-    StorageEvent::create(vm, realm, &Utf16String::from_utf8(""), event_init)
+    StorageEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)
         .event()
         .as_ptr()
 }
 
-/// The Event of a new trusted MessageEvent in the realm, for C++ to fire. Its origin is the origin if there is one,
-/// and the empty string otherwise.
+/// The Event of a new trusted MessageEvent whose time stamp is the given one, for C++ to fire. Its origin is the
+/// origin if there is one, and the empty string otherwise.
 ///
 /// # Safety
 ///
-/// The VM, the realm, the data and each port must be live, and so must the source if it is not null. The type, the
-/// port array and the origin are lent for the call.
+/// The data and each port must be live, and so must the source if it is not null. The type, the port array and the
+/// origin are lent for the call.
 #[allow(clippy::too_many_arguments, reason = "C++ passes each member of the dictionary")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_html_create_message_event(
-    vm: &Vm,
-    realm: Gc<Realm>,
+    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     data: Value,
     ports: *const *mut c_void,
@@ -411,6 +427,7 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     source: Option<&InterfaceCell>,
     origin: *const FfiOrigin,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let mut event_init = MessageEventInit::new(vm);
     event_init.data = data;
     // SAFETY: The caller lends the ports for the call.
@@ -424,14 +441,16 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     // SAFETY: An origin that is not null is lent for the call.
     let origin = (!origin.is_null()).then(|| unsafe { (*origin).to_origin() });
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = MessageEvent::create(vm, realm, &r#type, event_init, origin);
+    let event = MessageEvent::create_at(vm, time_stamp, &r#type, event_init, origin);
     event.event().as_ptr()
 }
 
-/// The Event of a new MessageEvent in the realm whose type is the empty string, for createEvent().
+/// The Event of a new MessageEvent whose time stamp is the given one and whose type is the empty string, for
+/// createEvent().
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_message_event_for_create_event(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
-    MessageEvent::create_for_create_event(vm, realm).event().as_ptr()
+pub extern "C" fn web_rust_html_create_message_event_for_create_event(time_stamp: f64) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    MessageEvent::create_for_create_event(vm, time_stamp).event().as_ptr()
 }
 
 /// # Safety
@@ -439,14 +458,14 @@ pub extern "C" fn web_rust_html_create_message_event_for_create_event(vm: &Vm, r
 /// The VM, the Window and the source, if any, must be live, and the record and the origins are lent for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_window_queue_posted_message(
-    vm: &Vm,
     target_window: &LentCppCell<cpp_class::Window>,
     record: *mut c_void,
     target_origin: *const FfiOrigin,
     origin: *const FfiOrigin,
     source: *mut c_void,
 ) {
-    // SAFETY: The caller passes the live VM, and lends the Window, the source, the record and the origins.
+    let vm = target_window.vm();
+    // SAFETY: The caller lends the Window, the source, the record and the origins.
     unsafe {
         let posted_message = PostedMessage {
             target_window: CppCell::from_lent(target_window),
@@ -467,11 +486,11 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
 /// `canvas` must be the live cell of the canvas, and `canvas_host` the same object as a Web::HTML::CanvasHost.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_image_bitmap_rendering_context_create(
-    vm: &Vm,
     canvas: *mut c_void,
     canvas_host: *mut c_void,
     alpha: bool,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let canvas = Canvas {
         cell: NonNull::new(canvas).expect("C++ passes the canvas"),
         host: NonNull::new(canvas_host).expect("C++ passes the canvas"),
@@ -507,10 +526,10 @@ pub extern "C" fn web_image_bitmap_rendering_context_alpha(context: &InterfaceCe
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_source_process_response(
-    vm: &Vm,
     event_source: &InterfaceCell,
     response: &LentCppCell<cpp_class::ResponseView>,
 ) {
+    let vm = event_source.vm();
     let (event_source, response) = (
         event_source.object::<EventSource>(),
         CppResponseView::from_lent(response),
@@ -521,10 +540,10 @@ pub extern "C" fn web_rust_event_source_process_response(
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_source_process_response_end_of_body(
-    vm: &Vm,
     event_source: &InterfaceCell,
     response: &LentCppCell<cpp_class::ResponseView>,
 ) {
+    let vm = event_source.vm();
     let (event_source, response) = (
         event_source.object::<EventSource>(),
         CppResponseView::from_lent(response),
@@ -534,17 +553,16 @@ pub extern "C" fn web_rust_event_source_process_response_end_of_body(
 
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_process_body_chunk(
-    vm: &Vm,
-    event_source: &InterfaceCell,
-    bytes: ak::Span<'_, u8>,
-) {
+pub extern "C" fn web_rust_event_source_process_body_chunk(event_source: &InterfaceCell, bytes: ak::Span<'_, u8>) {
+    let vm = event_source.vm();
     let event_source = event_source.object::<EventSource>();
     EventSource::process_body_chunk(event_source, vm, bytes.as_slice());
 }
 
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#concept-eventsource-forcibly-close
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_forcibly_close_all(vm: &Vm, realm: Gc<Realm>) {
+pub extern "C" fn web_rust_event_source_forcibly_close_all(realm: Gc<Realm>) {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     EventSource::forcibly_close_all(vm, realm);
 }

@@ -91,7 +91,6 @@
 namespace WebContent {
 
 static bool s_is_headless { false };
-static constexpr size_t s_max_download_data_ipc_chunk_size = 16 * MiB;
 
 GC_DEFINE_ALLOCATOR(PageClient);
 
@@ -249,10 +248,6 @@ void PageClient::visit_edges(JS::Cell::Visitor& visitor)
         visitor.visit(promise.value);
     for (auto& check : m_pending_unload_checks)
         visitor.visit(check.value);
-    for (auto& controller : m_download_controllers)
-        visitor.visit(controller.value);
-    for (auto& reader : m_download_readers)
-        visitor.visit(reader.value);
     m_pending_dom_mutations.for_each([&](auto& pending_mutation) {
         visitor.visit(pending_mutation.target);
     });
@@ -405,7 +400,7 @@ void PageClient::report_navigation_response_violation(Web::HTML::CrossProcessId 
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr());
     if (!navigable || navigable->has_been_destroyed() || !navigable->active_window())
         return;
-    Web::ContentSecurityPolicy::report_a_navigation_response_violation(Web::HTML::relevant_realm(*navigable->active_window()), policy, directive, move(resource));
+    Web::ContentSecurityPolicy::report_a_navigation_response_violation(navigable->active_window()->relevant_settings_object(), policy, directive, move(resource));
 }
 
 void PageClient::changing_navigable_history_job_reached_population(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationSourceSnapshot active_document_source_snapshot_params)
@@ -1208,72 +1203,9 @@ void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id,
     client().async_did_finish_loading(m_id, navigable_id, document_id);
 }
 
-Optional<u64> PageClient::page_did_start_download(URL::URL const& url, ByteString const& suggested_filename, Optional<u64> total_size)
+void PageClient::page_did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client, URL::URL const& url, Optional<ByteString> const& proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy)
 {
-    auto response = client().send_sync<Messages::WebContentClient::DidStartDownloadWithoutRequest>(m_id, url, suggested_filename, total_size);
-    return response->download_id();
-}
-
-void PageClient::page_did_receive_download_data(u64 download_id, ByteBuffer data)
-{
-    if (m_canceled_downloads.contains(download_id))
-        return;
-
-    auto bytes = data.bytes();
-    for (size_t offset = 0; offset < bytes.size(); offset += s_max_download_data_ipc_chunk_size) {
-        auto chunk_size = min(bytes.size() - offset, s_max_download_data_ipc_chunk_size);
-        client().async_did_receive_download_data(m_id, download_id, bytes.slice(offset, chunk_size));
-    }
-}
-
-void PageClient::page_did_finish_download(u64 download_id)
-{
-    page_did_unregister_download(download_id);
-    client().async_did_finish_download(m_id, download_id);
-}
-
-void PageClient::page_did_fail_download(u64 download_id, String const& error)
-{
-    page_did_unregister_download(download_id);
-    client().async_did_fail_download(m_id, download_id, error);
-}
-
-void PageClient::page_did_register_download_controller(u64 download_id, GC::Ref<Web::Fetch::Infrastructure::FetchController> controller)
-{
-    m_download_controllers.set(download_id, controller);
-}
-
-void PageClient::page_did_register_download_reader(u64 download_id, GC::Ref<Web::Streams::ReadableStreamDefaultReader> reader)
-{
-    m_download_readers.set(download_id, reader);
-}
-
-void PageClient::page_did_unregister_download(u64 download_id)
-{
-    m_download_controllers.remove(download_id);
-    m_download_readers.remove(download_id);
-    m_canceled_downloads.remove(download_id);
-}
-
-bool PageClient::page_is_download_canceled(u64 download_id) const
-{
-    return m_canceled_downloads.contains(download_id);
-}
-
-void PageClient::cancel_download(u64 download_id)
-{
-    auto controller = m_download_controllers.take(download_id);
-    auto reader = m_download_readers.take(download_id);
-    if (!controller.has_value() && !reader.has_value())
-        return;
-
-    m_canceled_downloads.set(download_id);
-
-    if (controller.has_value())
-        controller.value()->stop_fetch();
-
-    if (reader.has_value())
-        Web::Fetch::Infrastructure::cancel_incremental_read(*reader.value());
+    client().async_did_request_hyperlink_download(m_id, fetch_client, url, proposed_filename, referrer_policy);
 }
 
 void PageClient::page_did_change_accessibility_focus(Web::UniqueNodeID node_id)
@@ -1911,7 +1843,7 @@ void PageClient::did_delete_all_cookies(u64 request_id)
     auto promise = maybe_promise.release_value();
     auto& realm = promise->promise()->shape().realm();
     Web::HTML::TemporaryExecutionContext execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    Web::WebIDL::resolve_promise(realm, promise);
+    Web::WebIDL::resolve_promise(promise);
 }
 
 void PageClient::page_did_lose_request_server_connection(Optional<Utf16String> const& top_level_site)
@@ -2818,10 +2750,10 @@ ErrorOr<void> PageClient::connect_to_web_ui(IPC::TransportHandle handle)
     return {};
 }
 
-void PageClient::received_message_from_web_ui(Utf16String const& name, JS::Value data)
+void PageClient::received_message_from_web_ui(Utf16String const& name, JsonValue data)
 {
     if (m_web_ui)
-        m_web_ui->received_message_from_web_ui(name, data);
+        m_web_ui->received_message_from_web_ui(name, move(data));
 }
 
 void PageClient::page_did_block_resource(URL::URL const& url, StringView kind)
@@ -2991,9 +2923,9 @@ void PageClient::run_javascript(StringView js_source)
     auto script = Web::HTML::ClassicScript::create("(client connection run_javascript)", script_source, settings, move(base_url));
 
     // Let evaluationStatus be the result of running the classic script script.
-    auto evaluation_status = script->run();
+    auto completed_normally = script->run();
 
-    if (evaluation_status.is_error())
+    if (!completed_normally)
         dbgln("Exception :(");
 }
 

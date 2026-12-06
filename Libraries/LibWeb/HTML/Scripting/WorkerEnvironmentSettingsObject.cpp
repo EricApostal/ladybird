@@ -7,7 +7,6 @@
 
 #include <AK/Random.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
@@ -70,8 +69,7 @@ GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(
     }
 
     // 8. Set realm's [[HostDefined]] field to settings object.
-    auto intrinsics = realm->create<Bindings::Intrinsics>(*realm);
-    realm->set_host_defined(Bindings::create_principal_host_defined(settings_object, intrinsics, page));
+    realm->set_host_defined(Bindings::create_principal_host_defined(settings_object, page));
     Bindings::cache_global_object_wrapper(*realm);
 
     // Non-Standard: We cannot fully initialize worker object until *after* the we set up
@@ -132,7 +130,7 @@ double WorkerEnvironmentSettingsObject::time_origin() const
     return HighResolutionTime::coarsen_time(m_unsafe_worker_creation_time, cross_origin_isolated_capability());
 }
 
-void WorkerEnvironmentSettingsObject::visit_edges(JS::Cell::Visitor& visitor)
+void WorkerEnvironmentSettingsObject::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_global_scope);

@@ -6,7 +6,6 @@
 
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/ModuleRequest.h>
 #include <LibJS/ScriptCompilation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -21,7 +20,7 @@ namespace Web::HTML {
 
 extern "C" {
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-void web_html_run_a_module_script(JS::VM&, ModuleScript&, bool prevent_error_reporting);
+void web_html_run_a_module_script(ModuleScript&, bool prevent_error_reporting);
 
 // Called by Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
 bool web_html_module_script_for_running(ModuleScript&, EnvironmentSettingsObject** settings_object, JSValue* error_to_rethrow, void** record);
@@ -73,8 +72,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_javascript_mod
     // NB: Callers set the script's fetch options once it has been created.
 
     // 6. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // 7. Let result be ParseModule(source, realm, script).
     auto result = JS::SourceTextModule::parse(source, realm, script->filename(), script->display_filename(), script.ptr(), source_line_number);
@@ -104,9 +102,6 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_from_pre_parsed(
     auto& realm = settings.realm();
     auto script = create_internal(move(base_url), filename, settings);
 
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
-
     auto result = JS::create_module(move(parsed), move(source_code), realm, script->filename(), script.ptr());
 
     if (result.is_error()) {
@@ -125,9 +120,6 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_from_pre_compile
 {
     auto& realm = settings.realm();
     auto script = create_internal(move(base_url), filename, settings);
-
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
 
     auto result = JS::create_module(move(compiled), move(source_code), realm, script->filename(), script.ptr());
 
@@ -154,8 +146,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_css_module_scr
     auto script = create_internal(Optional<URL::URL> {}, filename, settings);
 
     // 4. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // 5. Let sheet be the result of running the steps to create a constructed CSSStyleSheet with an empty dictionary as
     //    the argument.
@@ -185,8 +176,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_json_module_sc
     auto script = create_internal(Optional<URL::URL> {}, filename, settings);
 
     // 4. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // 5. Let result be ParseJSONModule(source).
     //    If this throws an exception, catch it, and set script's parse error to that exception, and return script.
@@ -215,8 +205,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_text_module_sc
     auto script = create_internal(Optional<URL::URL> {}, filename, settings);
 
     // 4. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // 5. Let result be CreateTextModule(text).
     auto result = JS::create_text_module(realm, text, filename);
@@ -249,8 +238,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_webassembly_mo
     auto script = create_internal(move(base_url), filename, settings);
 
     // 6. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // 7. Let result be the result of parsing a web assembly module given bodyBytes, realm, and script.
     // NOTE: Passing script as the last parameter here ensures result.[[HostDefined]] will be script.
@@ -277,7 +265,7 @@ WebIDL::ExceptionOr<GC::Ptr<ModuleScript>> ModuleScript::create_a_webassembly_mo
 // NB: The Rust bindings run the script, in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
 void ModuleScript::run(PreventErrorReporting prevent_error_reporting)
 {
-    web_html_run_a_module_script(vm(), *this, prevent_error_reporting == PreventErrorReporting::Yes);
+    web_html_run_a_module_script(*this, prevent_error_reporting == PreventErrorReporting::Yes);
 }
 
 // Step 2 of https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script, which checks if we can run

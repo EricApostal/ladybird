@@ -22,12 +22,8 @@ unsafe extern "C" {
     pub(crate) fn web_bindings_ensure_web_iterator_prototype(realm: *mut c_void, interface_name: u16) -> *mut c_void;
 
     /// The wrapper world of the realm, a cell that the realm keeps alive, and whether it is the main world of its
-    /// agent.
+    /// agent, or null while the realm has no host defined data yet.
     pub(crate) fn web_bindings_wrapper_world(realm: *mut c_void, is_main_world: *mut bool) -> *mut c_void;
-
-    /// The wrapper that the world of the realm, which is not a main world, holds for the cell of an object of an
-    /// interface implemented in Rust, or null.
-    pub(crate) fn web_bindings_rust_wrapper_for(realm: *mut c_void, cell: *mut c_void) -> *mut c_void;
 
     /// Defines the unforgeable attributes of the interface implemented in C++ on the wrapper.
     pub(crate) fn web_bindings_define_unforgeable_attributes(
@@ -35,9 +31,6 @@ unsafe extern "C" {
         wrapper: *mut c_void,
         interface_name: u16,
     );
-
-    /// Makes `wrapper` the wrapper that the world of its realm, which is not a main world, holds for the cell.
-    pub(crate) fn web_bindings_set_rust_wrapper(realm: *mut c_void, cell: *mut c_void, wrapper: *mut c_void);
 
     /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread, and answers
     /// that stack, an HTML::CustomElementReactionsStack, which lives as long as the agent.
@@ -47,44 +40,24 @@ unsafe extern "C" {
     /// element reactions in it.
     pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack: *mut c_void);
 
-    /// Whether the global object of the realm is a Window.
-    pub(crate) fn web_bindings_realm_is_window(realm: *mut c_void) -> bool;
-    pub(crate) fn web_bindings_realm_is_secure_context(realm: *mut c_void) -> bool;
-    /// Whether the realm exposes the [Experimental] member with the name, which is ASCII.
-    pub(crate) fn web_bindings_realm_exposes_experimental_member(realm: *mut c_void, name: ak::Span<'_, u8>) -> bool;
+    /// Whether the settings object exposes the [Experimental] member with the name, which is ASCII.
+    pub(crate) fn web_bindings_settings_object_exposes_experimental_member(
+        settings_object: *mut c_void,
+        name: ak::Span<'_, u8>,
+    ) -> bool;
 
-    /// Runs the steps with the context while an execution context of the realm is on the stack, as an
-    /// HTML::TemporaryExecutionContext puts it there, with callbacks enabled if `callbacks_enabled`.
+    /// Runs the steps with the context while an execution context of the settings object's realm is on the stack, as
+    /// an HTML::TemporaryExecutionContext puts it there, with callbacks enabled if `callbacks_enabled`.
     pub(crate) fn web_bindings_with_temporary_execution_context(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         callbacks_enabled: bool,
         context: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
 
-    /// Whether the object is a wrapper of an object that implements the interface, a Web::Bindings::InterfaceName of
-    /// an interface that LibWeb implements in C++.
-    pub(crate) fn web_bindings_object_implements_interface(object: *mut c_void, interface_name: u16) -> bool;
-
-    /// The cell of the C++ object that the wrapper wraps.
-    pub(crate) fn web_bindings_cell_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
-
-    /// The wrapper of the Bindings::GCAllocatedWrappable in the wrapper world of the realm, as Web::Bindings::wrap()
-    /// finds or creates it.
-    pub(crate) fn web_bindings_wrap_wrappable(realm: *mut c_void, wrappable: *mut c_void) -> *mut c_void;
-
-    /// The associated Document of the Window that is the global object of the realm, as the start of its cell.
-    pub(crate) fn web_css_realm_document(realm: *mut c_void) -> *mut c_void;
-
-    /// The wrapper in the wrapper world of the realm of the new Bindings::GCAllocatedWrappable of a constructor whose
-    /// steps are Rust, with the prototype as its [[Prototype]], as the C++ bindings of a constructor create it. The
-    /// interface name is the Web::Bindings::InterfaceName of the interface.
-    pub(crate) fn web_bindings_wrap_constructed_object(
-        realm: *mut c_void,
-        wrappable: *mut c_void,
-        prototype: *mut c_void,
-        interface_name: u16,
-    ) -> *mut c_void;
+    /// Whether the Bindings::Wrappable implements the interface, a Web::Bindings::InterfaceName of an interface that
+    /// LibWeb implements in C++.
+    pub(crate) fn web_bindings_wrappable_implements_interface(wrappable: *mut c_void, interface_name: u16) -> bool;
 
     /// Whether a "require-trusted-types-for" Content Security Policy directive was ever made in this process.
     pub(crate) fn web_bindings_a_require_trusted_types_for_directive_was_made() -> bool;
@@ -115,20 +88,12 @@ unsafe extern "C" {
     /// its own object if it has none.
     pub(crate) fn web_bindings_window_proxy_in_realm(window_proxy: *mut c_void, realm: *mut c_void) -> *mut c_void;
 
-    /// Runs the extract an origin operation of the object, https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin,
-    /// if it is a platform object of an interface implemented in C++ or a WindowProxy, and calls `on_origin` with the
+    /// Runs the extract an origin operation, https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin, of
+    /// an implementation object of LibWeb's C++, given as its Bindings::Wrappable, and calls `on_origin` with the
     /// origin, which it lends for the call, if that is not null. Returns whether it called `on_origin`.
     pub(crate) fn web_bindings_extract_an_origin(
-        object: *mut c_void,
+        wrappable: *mut c_void,
         ctx: *mut c_void,
         on_origin: unsafe extern "C" fn(*mut c_void, *const liburl_rust::FfiOrigin),
     ) -> bool;
-
-    /// The wrapper in the realm of a new DOMException with the name, which is ASCII, and the message, a borrowed
-    /// AK::Utf16String.
-    pub(crate) fn web_bindings_create_dom_exception(
-        realm: *mut c_void,
-        name: ak::Span<'_, u8>,
-        message: usize,
-    ) -> *mut c_void;
 }

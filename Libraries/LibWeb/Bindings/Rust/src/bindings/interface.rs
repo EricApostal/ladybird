@@ -22,21 +22,25 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{
-    Attribute, DeferGc, DirectGetterConfiguration, DirectGetterFunction, EmbedderCell, EmbedderClass, EmbedderValue,
-    ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject, JS_HOST_OBJECT_WRAPPABLE_OFFSET,
-    JSHostClass, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer,
-    Realm, ThrowCompletionOr, Trace, Value, Vm, get_function_realm, host_class_of, host_data_of, is_host_instance_of,
+    Attribute, CellHeader, DeferGc, DirectGetterConfiguration, DirectGetterFunction, EmbedderCell, EmbedderClass,
+    EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
+    JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSCompletion, JSHostClass, JSObject, Object, PrimitiveString, PropertyAttributes,
+    PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Trace, Value, Vm,
+    completion_into_abi, get_function_realm, host_class_of, host_data_of, is_host_instance_of, object_from_abi,
 };
 
 use crate::bindings::CallContext;
 use crate::bindings::conversions::implements_cpp_interface;
-use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::global_object::global_object_is_window;
+use crate::bindings::platform_object::preserve_identity_of_wrapper;
+use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::services::{
     web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
-    web_bindings_realm_exposes_experimental_member, web_bindings_realm_is_secure_context, web_bindings_realm_is_window,
-    web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper, web_bindings_with_temporary_execution_context,
-    web_bindings_wrap_constructed_object,
+    web_bindings_settings_object_exposes_experimental_member, web_bindings_with_temporary_execution_context,
 };
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::{cross_origin, exception_reporting};
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
@@ -384,7 +388,7 @@ pub(crate) fn this_implementation<'vm, T: Interface>(
 }
 
 /// The wrapper of the object in the wrapper world of the realm of the call context, which the first call for that
-/// world creates, as Web::Bindings::wrap() does for a C++ implementation object.
+/// world creates, as wrap_wrappable_in_realm() does for a C++ implementation object.
 pub(crate) fn wrap<T: Interface>(cx: &CallContext, object: Ref<T>) -> Gc<Object> {
     let vm = cx.vm();
     let realm = cx.realm();
@@ -414,14 +418,11 @@ pub(crate) fn wrap<T: Interface>(cx: &CallContext, object: Ref<T>) -> Gc<Object>
         return wrapper.upcast();
     }
 
-    // SAFETY: The realm and the cell are live.
-    let wrapper = unsafe { web_bindings_rust_wrapper_for(realm.as_ptr().cast(), object.as_ptr().cast()) };
-    if let Some(wrapper) = NonNull::new(wrapper.cast::<Object>()) {
-        // SAFETY: LibWeb returns a live wrapper.
-        return unsafe { Gc::from_non_null(wrapper) };
+    if let Some(wrapper) = realm_data(vm, realm).world_wrappers.wrapper_for(cell_header_of(object)) {
+        return wrapper;
     }
     let wrapper = create_wrapper(vm, realm, object);
-    register_wrapper_outside_main_world(realm, object, wrapper);
+    register_wrapper_outside_main_world(vm, realm, object, wrapper);
     wrapper.upcast()
 }
 
@@ -453,7 +454,7 @@ pub(crate) fn construct_wrapper<T: Interface>(
     if wrapper_world_of(vm, realm).is_main_world() {
         object.main_world_wrapper.set(Some(wrapper));
     } else {
-        register_wrapper_outside_main_world(realm, object, wrapper);
+        register_wrapper_outside_main_world(vm, realm, object, wrapper);
     }
     wrapper
 }
@@ -473,25 +474,96 @@ pub(crate) fn construct_cpp_wrapper(
     object: impl ConstructedCppObject,
     interface_name: u16,
 ) -> Gc<Object> {
-    // SAFETY: The realm, the object and the prototype are live, and the object implements the interface.
-    let wrapper = unsafe {
-        web_bindings_wrap_constructed_object(
-            realm.as_ptr().cast(),
-            object.wrappable().as_ptr(),
-            prototype.as_ptr().cast(),
-            interface_name,
-        )
-    };
-    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the new object");
-    // SAFETY: LibWeb returns a live wrapper.
-    unsafe { Gc::from_non_null(wrapper) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { vm_of_cell(realm.as_ptr().cast()) };
+    // SAFETY: The realm is live, and the object is a live Bindings::Wrappable.
+    let wrapper = unsafe { wrap_wrappable_in_realm(vm, realm, object.wrappable()) };
+    let result = set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name);
+    assert!(result.is_ok(), "setting the prototype of a new wrapper does not throw");
+    wrapper
 }
 
-fn register_wrapper_outside_main_world<T: Interface>(realm: Gc<Realm>, object: Ref<T>, wrapper: Gc<HostObject>) {
-    // SAFETY: The realm, the cell and the wrapper are live, and the wrapper is in the realm.
-    unsafe {
-        web_bindings_set_rust_wrapper(realm.as_ptr().cast(), object.as_ptr().cast(), wrapper.as_ptr().cast());
+/// Gives the new wrapper of an object of an interface implemented in C++, which the Web::Bindings::InterfaceName
+/// `interface_name` names, the prototype that the new target of its construction decides.
+fn set_prototype_of_new_cpp_wrapper(
+    vm: &Vm,
+    wrapper: Gc<Object>,
+    prototype: Gc<Object>,
+    interface_name: u16,
+) -> ThrowCompletionOr<()> {
+    // 9. Set instance.[[Prototype]] to prototype.
+    wrapper.internal_set_prototype_of(vm, Some(prototype))?;
+
+    // NB: A wrapper whose prototype is not the interface prototype object of its realm carries identity that must stay
+    //     stable for the lifetime of the object. This covers a subclass constructor installing a custom prototype (and
+    //     private elements), and also the cross-realm case where the new target resolves to a different realm than
+    //     the wrapper's own (e.g. Reflect.construct with a bound function from another realm).
+    if prototype != interface_prototype_object(wrapper.shape().realm(), interface_name) {
+        preserve_identity_of_wrapper(wrapper);
     }
+    Ok(())
+}
+
+/// Step 9 of internally creating a new object implementing the interface, for the C++ steps of a constructor of an
+/// interface implemented in C++, which have the prototype of the new object from the Rust bindings,
+/// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+///
+/// # Safety
+///
+/// `wrapper` must be the live new wrapper of an object of the interface that `interface_name` names, and `prototype` a
+/// live object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_set_prototype_of_constructed_wrapper(
+    wrapper: *mut JSObject,
+    prototype: *mut JSObject,
+    interface_name: u16,
+) -> JSCompletion {
+    // SAFETY: Guaranteed by the caller.
+    let (wrapper, prototype) = unsafe { (object_from_abi(wrapper), object_from_abi(prototype)) };
+    // SAFETY: The wrapper is live.
+    let vm = unsafe { vm_of_cell(wrapper.as_ptr().cast()) };
+    completion_into_abi(set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name))
+}
+
+/// Steps 3.2, 3.3 and 9 of internally creating a new object implementing the interface, for the [HTMLConstructor]
+/// steps of an interface implemented in C++,
+/// https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
+///
+/// # Safety
+///
+/// `wrapper` must be the live new wrapper of an object of the interface that `interface_name` names, and `new_target`
+/// a live constructor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_set_prototype_from_new_target(
+    wrapper: *mut JSObject,
+    new_target: *mut JSObject,
+    interface_name: u16,
+) -> JSCompletion {
+    // SAFETY: Guaranteed by the caller.
+    let (wrapper, new_target) = unsafe { (object_from_abi(wrapper), object_from_abi(new_target)) };
+    // SAFETY: The wrapper is live.
+    let vm = unsafe { vm_of_cell(wrapper.as_ptr().cast()) };
+    completion_into_abi(
+        prototype_from_new_target(vm, new_target, interface_name)
+            .and_then(|prototype| set_prototype_of_new_cpp_wrapper(vm, wrapper, prototype, interface_name)),
+    )
+}
+
+/// The cell of the object, as the map of a wrapper world keys it.
+fn cell_header_of<T: Interface>(object: Ref<T>) -> Gc<CellHeader> {
+    // SAFETY: The object is a live cell.
+    unsafe { Gc::from_non_null(object.as_non_null().cast()) }
+}
+
+fn register_wrapper_outside_main_world<T: Interface>(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Ref<T>,
+    wrapper: Gc<HostObject>,
+) {
+    realm_data(vm, realm)
+        .world_wrappers
+        .set_wrapper(vm, cell_header_of(object), wrapper.upcast());
 }
 
 /// A new wrapper of the object, which always starts from the interface's own prototype. Shapes do not know the class of
@@ -609,8 +681,7 @@ pub(crate) unsafe fn cell_if_abi<T: Interface>(cell: *mut c_void) -> Option<Ref<
 /// Whether the global object of the realm is a Window, which the members that only a Window has, [Exposed=Window] on
 /// an interface exposed elsewhere as well, are defined for.
 pub(crate) fn realm_is_window(realm: Gc<Realm>) -> bool {
-    // SAFETY: The realm is live.
-    unsafe { web_bindings_realm_is_window(realm.as_ptr().cast()) }
+    global_object_is_window(realm.global_object())
 }
 
 /// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
@@ -639,14 +710,19 @@ pub(crate) fn navigator_compatibility_mode_is(mode: NavigatorCompatibilityMode) 
 
 /// Whether the realm is a secure context, which the [SecureContext] members are defined for.
 pub(crate) fn realm_is_secure_context(realm: Gc<Realm>) -> bool {
-    // SAFETY: The realm is live.
-    unsafe { web_bindings_realm_is_secure_context(realm.as_ptr().cast()) }
+    settings_object_of_realm(Vm::of_this_thread(), realm).is_secure_context()
 }
 
 /// Whether the realm exposes the [Experimental] member with the name, "Interface.member".
 pub(crate) fn realm_exposes_experimental_member(realm: Gc<Realm>, name: &str) -> bool {
-    // SAFETY: The realm is live, and the name is lent for the call.
-    unsafe { web_bindings_realm_exposes_experimental_member(realm.as_ptr().cast(), ak::Span::new(name.as_bytes())) }
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live, and the name is lent for the call.
+    unsafe {
+        web_bindings_settings_object_exposes_experimental_member(
+            settings_object.as_ptr(),
+            ak::Span::new(name.as_bytes()),
+        )
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#report-the-exception
@@ -690,11 +766,12 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
         *result = Some(steps.take().expect("LibWeb runs the steps once")());
     }
 
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
     let mut context = (Some(steps), None);
-    // SAFETY: The realm is live, and the context outlives the call, which runs the steps once.
+    // SAFETY: The settings object is live, and the context outlives the call, which runs the steps once.
     unsafe {
         web_bindings_with_temporary_execution_context(
-            realm.as_ptr().cast(),
+            settings_object.as_ptr(),
             callbacks_enabled,
             (&raw mut context).cast(),
             run_steps::<F, R>,
@@ -736,21 +813,39 @@ pub(crate) fn prototype_from_new_target(
 }
 
 /// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry points that initialize the interface object and
-/// the interface prototype object, which run before any binding of the interface. The C++ bindings pass the runtime's
-/// VM and cells, as JS::HostABI::vm_to_abi() and object_to_abi() do.
+/// the interface prototype object, which run before any binding of the interface, along with the VM whose heap the
+/// realm lives in. The C++ bindings pass the runtime's cells, as JS::HostABI::object_to_abi() does.
 ///
 /// # Safety
 ///
-/// The pointers must be the live VM, a live realm and a live object.
+/// The pointers must be a live realm and a live object.
 pub(crate) unsafe fn entry_point_arguments<'vm>(
-    vm: *mut c_void,
     realm: *mut c_void,
     object: *mut c_void,
 ) -> (&'vm Vm, Gc<Realm>, Gc<Object>) {
-    let realm = NonNull::new(realm.cast::<Realm>()).expect("C++ passes a realm");
+    // SAFETY: The caller guarantees that the realm is live.
+    let (vm, realm) = unsafe { realm_argument(realm) };
     let object = NonNull::new(object.cast::<Object>()).expect("C++ passes an object");
-    // SAFETY: The caller guarantees that the pointers are live.
-    unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(realm), Gc::from_non_null(object)) }
+    // SAFETY: The caller guarantees that the object is live.
+    (vm, realm, unsafe { Gc::from_non_null(object) })
+}
+
+/// Unwraps the wrapper that the internal methods of a legacy platform object pass the entry points of its special
+/// operations, with the VM whose heap it lives in and its realm.
+///
+/// # Safety
+///
+/// The pointer must be a live wrapper.
+pub(crate) unsafe fn wrapper_entry_point_arguments<'vm>(wrapper: *mut c_void) -> (&'vm Vm, Gc<Realm>, Gc<Object>) {
+    let object = NonNull::new(wrapper.cast::<Object>()).expect("the caller passes a wrapper");
+    // SAFETY: The caller guarantees that the wrapper is live.
+    let (vm, object) = unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(wrapper.cast_const()),
+            Gc::from_non_null(object),
+        )
+    };
+    (vm, object.shape().realm(), object)
 }
 
 /// Unwraps the VM and the realm that LibWeb's C++ bindings pass an entry point.
@@ -764,15 +859,37 @@ pub(crate) unsafe fn realm_arguments<'vm>(vm: *mut c_void, realm: *mut c_void) -
     unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(realm)) }
 }
 
-/// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry point that constructs an object.
+/// Unwraps the realm that LibWeb's C++ bindings pass an entry point, along with the VM whose heap it lives in.
 ///
 /// # Safety
 ///
-/// The pointers must be the live VM and the live new target of a construction.
-pub(crate) unsafe fn construct_arguments<'vm>(vm: *mut c_void, new_target: *mut c_void) -> (&'vm Vm, Gc<Object>) {
+/// The pointer must be a live realm.
+pub(crate) unsafe fn realm_argument<'vm>(realm: *mut c_void) -> (&'vm Vm, Gc<Realm>) {
+    let realm = NonNull::new(realm.cast::<Realm>()).expect("C++ passes a realm");
+    // SAFETY: The caller guarantees that the realm is live.
+    unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()),
+            Gc::from_non_null(realm),
+        )
+    }
+}
+
+/// Unwraps the raw arguments that LibWeb's C++ bindings pass the entry point that constructs an object, along with the
+/// VM whose heap the new target lives in.
+///
+/// # Safety
+///
+/// The pointer must be the live new target of a construction.
+pub(crate) unsafe fn construct_arguments<'vm>(new_target: *mut c_void) -> (&'vm Vm, Gc<Object>) {
     let new_target = NonNull::new(new_target.cast::<Object>()).expect("a construction has a new target");
-    // SAFETY: The caller guarantees that the pointers are live.
-    unsafe { (&*vm.cast::<Vm>(), Gc::from_non_null(new_target)) }
+    // SAFETY: The caller guarantees that the new target is live.
+    unsafe {
+        (
+            crate::bindings::cpp_cell::vm_of_cell(new_target.as_ptr().cast()),
+            Gc::from_non_null(new_target),
+        )
+    }
 }
 
 /// Gives the interface prototype object its [[Prototype]]: the interface prototype object of the interface that the

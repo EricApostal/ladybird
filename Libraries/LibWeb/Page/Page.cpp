@@ -8,6 +8,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/SourceLocation.h>
+#include <AK/Tuple.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
@@ -18,8 +19,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibJS/HostClassBuilder.h>
-#include <AK/Tuple.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -77,8 +76,8 @@
 extern "C" {
 
 // Defined in Bindings/Rust/src/web_gl/exports.rs.
-void web_webgl_lose_contexts_of_this_thread(JSVM*);
-void web_webgl_restore_contexts_of_this_thread(JSVM*);
+void web_webgl_lose_contexts_of_this_thread();
+void web_webgl_restore_contexts_of_this_thread();
 }
 
 namespace Web {
@@ -161,7 +160,7 @@ Compositor::CompositorHost const& Page::compositor_host() const
     return *compositor_host;
 }
 
-void Page::visit_edges(JS::Cell::Visitor& visitor)
+void Page::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     if (m_context_menu_request.has_value())
@@ -2218,7 +2217,7 @@ void Page::prepare_canvas_contexts_for_compositing()
 
 void Page::notify_all_canvas_elements_of_lost_backing_storage()
 {
-    web_webgl_restore_contexts_of_this_thread(JS::HostABI::vm_to_abi(JS::VM::the()));
+    web_webgl_restore_contexts_of_this_thread();
     for_each_canvas_element([](auto& canvas_element) {
         canvas_element.notify_compositor_backing_storage_lost();
     });
@@ -2226,7 +2225,7 @@ void Page::notify_all_canvas_elements_of_lost_backing_storage()
 
 void Page::notify_all_webgl_contexts_lost()
 {
-    web_webgl_lose_contexts_of_this_thread(JS::HostABI::vm_to_abi(JS::VM::the()));
+    web_webgl_lose_contexts_of_this_thread();
 }
 
 void Page::record_context_menu_request(Badge<EventHandler>, ContextMenuRequest request)
@@ -2293,6 +2292,15 @@ void Page::toggle_media_statistics_state()
         return;
 
     media_element->set_showing_statistics(!media_element->is_showing_statistics());
+}
+
+void Page::set_media_playback_rate(double playback_rate)
+{
+    auto media_element = media_context_menu_element();
+    if (!media_element)
+        return;
+
+    media_element->set_playback_rate_from_user(playback_rate);
 }
 
 void Page::toggle_media_fullscreen_state()
@@ -3064,7 +3072,7 @@ void Page::process_pending_fullscreen_operations()
 
                         // 2. Reject promise with a TypeError exception and terminate these steps.
                         if (enter.promise)
-                            WebIDL::reject_promise(*enter.promise, JS::TypeError::create(realm, DOM::request_fullscreen_error_to_string(enter.error)));
+                            WebIDL::reject_promise(realm, *enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
                         return true;
                     }
 

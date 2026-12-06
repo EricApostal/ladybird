@@ -124,6 +124,7 @@ private:
     virtual void did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) override;
     virtual void connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) override;
     virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
+    virtual void media_server_connection_ready(Optional<IPC::TransportHandle> handle) override;
     virtual void connect_to_test_endpoint(IPC::TransportHandle handle) override;
     virtual void disconnect_from_image_decoder() override;
     virtual void connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) override;
@@ -134,7 +135,6 @@ private:
     virtual void update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect>, Vector<Web::DevicePixelRect>, u32) override;
     virtual void populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation) override;
     virtual void stop_loading(Web::PageId page_id) override;
-    virtual void cancel_download(Web::PageId page_id, u64 download_id) override;
     virtual void set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id) override;
     virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
@@ -222,9 +222,6 @@ private:
     virtual void inspect_accessibility_tree(Web::PageId page_id) override;
     virtual void request_accessibility_tree(Web::PageId page_id) override;
     virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) override;
-    virtual void perform_accessibility_text_action(Web::PageId page_id, i64 node_id, String action, i32 offset_start,
-        i32 offset_end, String text) override;
-    virtual void get_hovered_node_id(Web::PageId page_id) override;
     virtual void get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) override;
 
     virtual void list_style_sheets(Web::PageId page_id) override;
@@ -258,7 +255,6 @@ private:
     virtual void add_dom_node_attributes(Web::PageId page_id, Web::UniqueNodeID node_id, Vector<WebView::Attribute> attributes) override;
     virtual void replace_dom_node_attribute(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name, Vector<WebView::Attribute> replacement_attributes) override;
     virtual void create_child_element(Web::PageId page_id, Web::UniqueNodeID node_id) override;
-    virtual void create_child_text_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void insert_dom_node_before(Web::PageId page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id) override;
     virtual void clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
@@ -340,6 +336,7 @@ private:
     virtual void toggle_media_mute_state(Web::PageId page_id) override;
     virtual void toggle_media_loop_state(Web::PageId page_id) override;
     virtual void toggle_media_statistics_state(Web::PageId page_id) override;
+    virtual void set_media_playback_rate(Web::PageId page_id, double playback_rate) override;
     virtual void toggle_media_fullscreen_state(Web::PageId page_id) override;
     virtual void toggle_media_picture_in_picture_state(Web::PageId page_id) override;
     virtual void toggle_picture_in_picture_from_browser(Web::PageId page_id) override;

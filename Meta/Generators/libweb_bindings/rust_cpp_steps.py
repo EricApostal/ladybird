@@ -747,7 +747,7 @@ def cpp_core_slot_value(
         return f"static_cast<float>({double})" if FLOATING_POINT_TYPES[name] == "f32" else double
     if name == "ByteString":
         includes.add("AK/StringBuilder.h")
-        # NB: An IDL ByteString is a String of the code points of its bytes in C++, see WebIDL::to_byte_string().
+        # NB: An IDL ByteString is a String of the code points of its bytes in C++.
         return f"""[&] {{
                 StringBuilder builder;
                 for (auto byte : ReadonlyBytes {{ reinterpret_cast<u8 const*>({slot}), static_cast<size_t>(slots[{plus(offset, 1)}]) }})
@@ -972,7 +972,7 @@ def write_cpp_steps_export(
                 else to_javascript_value(member.type, "R", includes, context, realm_argument)
             )
             lines.append(
-                f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+                f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
             )
             lines.append(f"return {result};")
         elif entry.kind == "setter":
@@ -989,7 +989,7 @@ def write_cpp_steps_export(
             if "ImplementedInBindings" in member.extended_attributes:
                 includes.add(bindings_glue_header_for_interface(interface))
                 call = bindings_attribute_setter_call(context, member, realm_argument)
-            lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));")
+            lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));")
             lines.append("return JS::js_undefined();")
         else:
             assert isinstance(member, (Operation, Constructor))
@@ -1027,7 +1027,7 @@ def write_cpp_steps_export(
                 assert isinstance(member, Operation)
                 call = static_operation_call(interface, member, arguments, includes)
                 lines.append(
-                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
                 )
                 lines.append(
                     f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"
@@ -1039,7 +1039,7 @@ def write_cpp_steps_export(
                     interface, member, arguments, realm_argument, extra_argument="promise"
                 )
                 lines.append(f"auto promise = WebIDL::create_promise({realm_argument});")
-                lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));")
+                lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));")
                 lines.append("return promise->promise();")
             else:
                 assert isinstance(member, Operation)
@@ -1050,7 +1050,7 @@ def write_cpp_steps_export(
                         member, arguments, has_this_object=True, realm_argument=realm_argument
                     )
                 lines.append(
-                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
                 )
                 lines.append(
                     f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"

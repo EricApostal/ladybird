@@ -811,12 +811,7 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     if (had_user_edits())
         blockers |= DiscardBlockers::UserEdits;
 
-    // A download that a page of the tab makes itself, such as one of a blob, fails when the page's process exits. And
-    // a permission prompt would go away unanswered.
-    traversable().for_each_hosting_page([&](WebContentPage& page) {
-        if (page.has_renderer_owned_downloads())
-            blockers |= DiscardBlockers::Downloading;
-    });
+    // A permission prompt would go away unanswered.
     if (!m_pending_permission_prompts.is_empty())
         blockers |= DiscardBlockers::AwaitingPermissionPrompt;
 
@@ -2584,17 +2579,6 @@ void ViewImplementation::perform_accessibility_action(i64 node_id, String action
     page().async_perform_accessibility_action(node_id, move(action), value);
 }
 
-void ViewImplementation::perform_accessibility_text_action(i64 node_id, String action, i32 offset_start,
-    i32 offset_end, String text)
-{
-    page().async_perform_accessibility_text_action(node_id, move(action), offset_start, offset_end, move(text));
-}
-
-void ViewImplementation::get_hovered_node_id()
-{
-    page().async_get_hovered_node_id();
-}
-
 void ViewImplementation::start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent on_node_picker_event)
 {
     m_node_picker_active = true;
@@ -3416,11 +3400,6 @@ void ViewImplementation::replace_dom_node_attribute(Web::UniqueNodeID node_id, U
 void ViewImplementation::create_child_element(Web::UniqueNodeID node_id)
 {
     page().async_create_child_element(node_id);
-}
-
-void ViewImplementation::create_child_text_node(Web::UniqueNodeID node_id)
-{
-    page().async_create_child_text_node(node_id);
 }
 
 void ViewImplementation::insert_dom_node_before(Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id)
@@ -4318,17 +4297,6 @@ void ViewImplementation::run_webdriver_bidi_content_command(u64 command_id, Web:
     run_webdriver_content_command(command_id, navigable_id, method, move(params), {}, WebDriverProtocol::BiDi);
 }
 
-// NB: An intercepted request resumes in the page that paused it, even during a document handoff.
-void ViewImplementation::run_webdriver_bidi_content_command(WebContentPage& target, u64 command_id, Web::HTML::CrossProcessId navigable_id, String const& method, JsonValue params)
-{
-    if (!target.is_open()) {
-        complete_webdriver_input_command(command_id, Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchRequest, "Blocked request's page is closed"sv));
-        return;
-    }
-    m_pending_webdriver_commands.set(command_id, { target, method, navigable_id, WebDriverProtocol::BiDi, true });
-    target.async_run_webdriver_bidi_command(command_id, navigable_id, method, move(params));
-}
-
 void ViewImplementation::run_webdriver_content_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, WebDriverProtocol protocol)
 {
     if (Web::WebDriver::is_input_state_command(name)) {
@@ -4462,7 +4430,7 @@ void ViewImplementation::dispatch_webdriver_content_command(u64 command_id, Opti
         Optional<URL::URL> cookie_document_url;
         if (is_webdriver_cookie_command(name))
             cookie_document_url = navigable->active_document_url();
-        m_pending_webdriver_commands.set(command_id, { *target, name, navigable_id, protocol, false, files_named_by_element_send_keys(name, payload), false, move(cookie_document_url) });
+        m_pending_webdriver_commands.set(command_id, { *target, name, navigable_id, protocol, files_named_by_element_send_keys(name, payload), false, move(cookie_document_url) });
     }
     target->async_run_webdriver_command(command_id, navigable_id, name, move(payload), move(arguments));
 }
@@ -4602,18 +4570,6 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
 
         auto pending_webdriver_commands = move(m_pending_webdriver_commands);
         auto pending_webdriver_crash_commands = move(m_pending_webdriver_crash_commands);
-        // NB: Restore commands that resume intercepted requests before any completion callback can reenter.
-        //     Their original page can still answer while a navigation replaces the displayed page.
-        auto retain_commands_on_open_pages = [&](auto& commands) {
-            commands.remove_all_matching([&](u64 command_id, PendingWebDriverCommand const& command) {
-                if (!command.stays_on_page || !command.page->is_open())
-                    return false;
-                m_pending_webdriver_commands.set(command_id, command);
-                return true;
-            });
-        };
-        retain_commands_on_open_pages(pending_webdriver_commands);
-        retain_commands_on_open_pages(pending_webdriver_crash_commands);
         complete_webdriver_content_commands_after_process_replacement(pending_webdriver_commands);
         complete_webdriver_content_commands_after_process_replacement(pending_webdriver_crash_commands);
     }
@@ -6121,6 +6077,12 @@ void ViewImplementation::do_context_menu_media_action(ContextMenuMediaAction act
         page.async_toggle_media_fullscreen_state();
         break;
     }
+}
+
+void ViewImplementation::set_context_menu_media_playback_rate(double playback_rate)
+{
+    if (m_media_context_menu_page && m_media_context_menu_page->is_open())
+        m_media_context_menu_page->async_set_media_playback_rate(playback_rate);
 }
 
 void ViewImplementation::request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete)

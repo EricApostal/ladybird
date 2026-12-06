@@ -32,7 +32,7 @@ use super::xml_http_request_event_target::XMLHttpRequestEventTarget;
 use super::xml_http_request_upload::XMLHttpRequestUpload;
 use crate::bindings::conversions::{BufferSource, ByteString, CppInterface, UsvString};
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{current_settings_object, relevant_settings_object};
 use crate::bindings::event_target::{CppEvent, CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
@@ -77,7 +77,7 @@ unsafe extern "C" {
     );
     fn web_xhr_document_is_html_document(document: *mut c_void) -> bool;
     fn web_xhr_document_as_body(realm: *mut c_void, document: *mut c_void) -> *mut c_void;
-    fn web_xhr_create_request(realm: *mut c_void, request: *const RequestAbi<'_>) -> *mut c_void;
+    fn web_xhr_create_request(settings_object: *mut c_void, request: *const RequestAbi<'_>) -> *mut c_void;
     fn web_xhr_fetch(
         realm: *mut c_void,
         request: *mut c_void,
@@ -1421,14 +1421,10 @@ impl XMLHttpRequest {
                 include_credentials: this.cross_origin_credentials.get(),
                 use_url_credentials: request_url.includes_credentials(),
             };
-            // SAFETY: The realm is live, the fields are lent for the call, and LibWeb hands over a reference to the
-            //         request.
-            unsafe {
-                CppRequest::adopt(web_xhr_create_request(
-                    associated_realm.as_ptr().cast(),
-                    &raw const request,
-                ))
-            }
+            let settings_object = relevant_settings_object(associated_realm.global_object());
+            // SAFETY: The settings object is live, the fields are lent for the call, and LibWeb hands over a reference
+            //         to the request.
+            unsafe { CppRequest::adopt(web_xhr_create_request(settings_object.as_ptr(), &raw const request)) }
         };
 
         // 7. Unset this’s upload complete flag.
@@ -1577,8 +1573,7 @@ impl XMLHttpRequest {
             // AD-HOC: A request that timed out before its fetch set up the report timing steps has no timing to report.
             //         Spec issue: https://github.com/whatwg/xhr/issues/412
             if !this.timed_out.get() || fetch_controller.has_report_timing_steps() {
-                let current_realm = vm.current_realm().expect("send() runs in a realm");
-                fetch_controller.report_timing(current_realm.global_object());
+                fetch_controller.report_timing(&current_settings_object(vm));
             }
 
             // 8. Run handle response end-of-body for this.

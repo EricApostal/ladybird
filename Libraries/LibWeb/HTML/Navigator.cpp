@@ -143,7 +143,7 @@ GC::Ref<PluginArray> Navigator::plugins()
 GC::Ref<Clipboard::Clipboard> Navigator::clipboard()
 {
     if (!m_clipboard)
-        m_clipboard = Clipboard::Clipboard::create(relevant_realm(*m_window));
+        m_clipboard = Clipboard::Clipboard::create(m_window->relevant_settings_object());
     return *m_clipboard;
 }
 
@@ -220,14 +220,14 @@ void Navigator::webkit_get_user_media(MediaCapture::MediaStreamConstraints const
     // 5. Upon fulfillment of p with value stream, run the following step:
     auto on_fulfilled = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(success_callback), [](WebIDL::CallbackType& success_callback, JS::Value stream) -> WebIDL::ExceptionOr<JS::Value> {
         // 1. Invoke successCallback with stream as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(success_callback.vm(), success_callback, JS::js_special_empty_value(), &stream, 1);
+        WebIDL::web_webidl_invoke_callback_and_report(success_callback, JS::js_special_empty_value(), &stream, 1);
         return JS::js_undefined();
     });
 
     // 6. Upon rejection of p with reason r, run the following step:
     auto on_rejected = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(error_callback), [](WebIDL::CallbackType& error_callback, JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
         // 1. Invoke errorCallback with r as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(error_callback.vm(), error_callback, JS::js_special_empty_value(), &reason, 1);
+        WebIDL::web_webidl_invoke_callback_and_report(error_callback, JS::js_special_empty_value(), &reason, 1);
         return JS::js_undefined();
     });
 

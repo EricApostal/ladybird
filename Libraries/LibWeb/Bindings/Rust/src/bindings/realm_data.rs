@@ -19,8 +19,10 @@ use libjs_rust::api::{
 
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::Ref;
+use crate::bindings::intrinsics::Intrinsics;
 
 use crate::bindings::services::web_bindings_wrapper_world;
+use crate::bindings::wrapper::WorldWrappers;
 use crate::event_timing::event_timing::WindowEventTimingStateRef;
 use crate::file_system::file_system_handle::HeldPaths;
 use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
@@ -40,12 +42,22 @@ impl WrapperWorld {
     pub(crate) fn is_main_world(self) -> bool {
         self.is_main_world
     }
+
+    /// The Web::Bindings::WrapperWorld, as LibWeb's C++ exports take it.
+    pub(crate) fn as_ptr(self) -> *mut c_void {
+        self.world.as_ptr()
+    }
 }
 
 #[derive(Default, Trace)]
 pub(crate) struct RealmData {
     #[gc(untraced)]
     wrapper_world: Cell<Option<WrapperWorld>>,
+    /// The wrappers that the wrapper world of the realm remembers and preserves, if it is no main world, which has one
+    /// realm.
+    pub(crate) world_wrappers: WorldWrappers,
+    /// The objects that the bindings created in the realm on first use.
+    pub(crate) intrinsics: Intrinsics,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
     settings_object: ForeignCellSlot,
     /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function
@@ -120,17 +132,23 @@ pub(crate) fn realm_data(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell<RealmData
 
 /// The wrapper world of the realm, which LibWeb is asked for once per realm.
 pub(crate) fn wrapper_world_of(vm: &Vm, realm: Gc<Realm>) -> WrapperWorld {
+    // NB: LibWeb sets the host defined data of a realm up before any binding runs in it.
+    wrapper_world_if_set_up(vm, realm).expect("a realm of LibWeb has a wrapper world")
+}
+
+/// The wrapper world of the realm, or none while LibWeb has yet to set the host defined data of the realm up.
+pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<WrapperWorld> {
     let data = realm_data(vm, realm);
     if let Some(wrapper_world) = data.wrapper_world.get() {
-        return wrapper_world;
+        return Some(wrapper_world);
     }
     let mut is_main_world = false;
-    // SAFETY: The realm is live, and LibWeb set its host defined data up before any binding runs in it.
+    // SAFETY: The realm is live.
     let world = unsafe { web_bindings_wrapper_world(realm.as_ptr().cast(), &raw mut is_main_world) };
     let wrapper_world = WrapperWorld {
-        world: NonNull::new(world).expect("a realm of LibWeb has a wrapper world"),
+        world: NonNull::new(world)?,
         is_main_world,
     };
     data.wrapper_world.set(Some(wrapper_world));
-    wrapper_world
+    Some(wrapper_world)
 }

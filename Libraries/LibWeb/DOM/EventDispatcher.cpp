@@ -29,7 +29,12 @@ namespace Web::DOM {
 
 // NB: Step 13 of inner invoke, which the Rust bindings implement in
 //     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
-extern "C" bool web_dom_invoke_event_listener(JS::VM&, WebIDL::CallbackType&, Event&);
+extern "C" bool web_dom_invoke_event_listener(WebIDL::CallbackType&, Event&);
+
+// NB: targetGlobal of inner invoke for an event whose currentTarget is not a node, if it is a Window: the
+//     currentTarget's relevant global object. The Rust bindings find it in
+//     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
+extern "C" EventTarget* web_dom_current_target_global(WebIDL::CallbackType&, Event&);
 
 // https://dom.spec.whatwg.org/#concept-event-listener-invoke
 static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString const& event_type)
@@ -61,7 +66,7 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
     auto* current_target_node = as_if<Node>(event.current_target().ptr());
     auto* target_global = current_target_node
         ? current_target_node->document().relevant_global_event_target().ptr()
-        : Bindings::current_target_global(callback, event);
+        : web_dom_current_target_global(callback, event);
 
     // 7. Let listenerGlobal be listener callback's associated realm's global object.
     auto* listener_window = Bindings::window_from_callback(callback);
@@ -99,7 +104,7 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
     // If this throws an exception, then:
     //     1. Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
     // NB: The Rust bindings do these steps, and answer whether the callback threw.
-    if (web_dom_invoke_event_listener(event.vm(), callback, event)) {
+    if (web_dom_invoke_event_listener(callback, event)) {
         // 2. Set legacyOutputDidListenersThrowFlag if given. (Only used by IndexedDB currently)
         legacy_output_did_listeners_throw = true;
     }

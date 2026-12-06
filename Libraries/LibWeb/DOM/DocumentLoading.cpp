@@ -17,7 +17,6 @@
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -42,6 +41,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -54,18 +54,13 @@ namespace Web {
 
 static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch::Infrastructure::ResponseView> response)
 {
-    auto& realm = document.relevant_settings_object().realm();
     auto js_response = Fetch::Response::create(response, Fetch::Headers::Guard::Response);
 
-    auto listener_function = JS::NativeFunction::create(
-        realm, GC::create_function(GC::Heap::the(), GC::captures(document, js_response), [](DOM::Document& document, GC::Ref<Fetch::Response>& js_response, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-            auto& realm = document.relevant_settings_object().realm();
-            auto detail = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { js_response });
-            document.dispatch_event(*DOM::create_custom_event(realm, "ladybirdpdf"_utf16_fly_string, detail));
-            return JS::js_undefined();
-        }),
-        0, Utf16FlyString {}, &realm);
-    auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*listener_function, realm);
+    auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document, js_response), [](DOM::Document& document, GC::Ref<Fetch::Response>& js_response, DOM::Event*) {
+        auto& realm = document.relevant_settings_object().realm();
+        auto* detail = Bindings::web_rust_bindings_wrap(&realm, to_underlying(Fetch::Response::s_interface_name), js_response.ptr());
+        document.dispatch_event(*DOM::create_custom_event(HighResolutionTime::current_high_resolution_time(realm.global_object()), "ladybirdpdf"_utf16_fly_string, detail));
+    }));
     document.add_event_listener("ladybirdviewerready"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
 }
 
@@ -255,12 +250,12 @@ static WebIDL::ExceptionOr<void> load_xml_document(GC::Ref<DOM::Document> docume
         }
     });
 
-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) {
         dbgln("FIXME: Load html page with an error if read of body failed.");
     });
 
     auto& realm = document->relevant_settings_object().realm();
-    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
 
     return {};
 }
@@ -350,12 +345,12 @@ static WebIDL::ExceptionOr<void> load_text_document(GC::Ref<DOM::Document> docum
         }
     });
 
-    auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) {
         dbgln("FIXME: Load html page with an error if read of body failed.");
     });
 
     auto& realm = document->relevant_settings_object().realm();
-    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
 
     // 6. Return document.
     return {};
@@ -450,8 +445,8 @@ static WebIDL::ExceptionOr<void> load_media_document(GC::Ref<DOM::Document> docu
         navigation_params.response->body()->fully_read(
             realm,
             GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, ByteBuffer) { stop_parsing->function()(); }),
-            GC::create_function(GC::Heap::the(), [](JS::Value) { }),
-            GC::Ref { realm.global_object() });
+            GC::create_function(GC::Heap::the(), [](Streams::StreamError) { }),
+            GC::Ref { document->relevant_settings_object() });
     }
 
     // 9. Return document.

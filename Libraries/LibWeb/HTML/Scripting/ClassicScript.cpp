@@ -15,7 +15,11 @@
 namespace Web::HTML {
 
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-extern "C" JSCompletion web_html_run_a_classic_script(JS::VM&, ClassicScript&, bool rethrow_errors, JS::Environment* lexical_environment_override);
+extern "C" {
+bool web_html_run_a_classic_script(ClassicScript&);
+bool web_html_run_a_classic_script_for_string_result(ClassicScript&, FlatPtr* result);
+JSCompletion web_html_run_a_classic_script_with_lexical_environment_override(ClassicScript&, JS::Environment&);
+}
 
 GC_DEFINE_ALLOCATOR(ClassicScript);
 
@@ -55,8 +59,7 @@ GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16String so
     script->m_muted_errors = muted_errors;
 
     // 8. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // FIXME: 9. Record classic script creation time given script and sourceURLForWindowScripts.
 
@@ -99,8 +102,6 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_parsed(ByteString filename
     auto script = GC::Heap::the().allocate<ClassicScript>(move(base_url), move(filename), settings);
 
     script->m_muted_errors = muted_errors;
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
 
     auto parse_timer = Core::ElapsedTimer::start_new();
     auto result = JS::create_script(move(parsed), move(source_code), realm, script->filename(), script.ptr());
@@ -132,8 +133,6 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_compiled(ByteString filena
     auto script = GC::Heap::the().allocate<ClassicScript>(move(base_url), move(filename), settings);
 
     script->m_muted_errors = muted_errors;
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
 
     auto parse_timer = Core::ElapsedTimer::start_new();
     auto result = JS::create_script(move(compiled), move(source_code), realm, script->filename(), script.ptr());
@@ -157,9 +156,22 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_compiled(ByteString filena
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
 // NB: The Rust bindings run the script, in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
-JS::Completion ClassicScript::run(RethrowErrors rethrow_errors, GC::Ptr<JS::Environment> lexical_environment_override)
+bool ClassicScript::run()
 {
-    return JS::HostABI::completion_from_abi<JS::Value>(web_html_run_a_classic_script(vm(), *this, rethrow_errors == RethrowErrors::Yes, lexical_environment_override.ptr()));
+    return web_html_run_a_classic_script(*this);
+}
+
+Optional<Utf16String> ClassicScript::run_for_string_result()
+{
+    FlatPtr result = 0;
+    if (!web_html_run_a_classic_script_for_string_result(*this, &result))
+        return {};
+    return Utf16String::adopt_raw(result);
+}
+
+JS::Completion ClassicScript::run_with_lexical_environment_override(JS::Environment& lexical_environment_override)
+{
+    return JS::HostABI::completion_from_abi<JS::Value>(web_html_run_a_classic_script_with_lexical_environment_override(*this, lexical_environment_override));
 }
 
 ClassicScript::ClassicScript(URL::URL base_url, ByteString filename, EnvironmentSettingsObject& settings)

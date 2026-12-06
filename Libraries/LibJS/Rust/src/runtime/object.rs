@@ -297,6 +297,27 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     preserve_identity: None,
 };
 
+/// The this value to call an accessor function with, for a Get or a Set whose receiver is receiver.
+/// AD-HOC: Script must never see a global object, only its global this value, so only an accessor that the host
+///         defined on a global object is called with one. See https://github.com/tc39/ecma262/issues/907.
+#[inline(always)]
+pub fn accessor_this_value(function: &FunctionObject, receiver: Value) -> Value {
+    if !receiver.is_object() {
+        return receiver;
+    }
+    let object = receiver.as_object();
+    if !object.has_global_object_flag() || function.is_global_object_accessor() {
+        return receiver;
+    }
+    global_this_value_of(object)
+}
+
+#[cold]
+#[inline(never)]
+fn global_this_value_of(global_object: Gc<Object>) -> Value {
+    Value::from_object(global_object.shape().realm().global_environment().global_this_value())
+}
+
 define_cell!(Object, Object, methods: ORDINARY_OBJECT_METHODS);
 
 // SAFETY: Visits the shape, the named properties the shape describes and the indexed properties, which are all the
@@ -2460,7 +2481,7 @@ impl Object {
         }
 
         // 7. Return ? Call(getter, Receiver).
-        let result = call_function_object(vm, getter, receiver, &[])?;
+        let result = call_function_object(vm, getter, accessor_this_value(&getter, receiver), &[])?;
 
         if let Some(accessor) = accessor
             && let Some(cache_object) = cache_object
@@ -2740,7 +2761,7 @@ impl Object {
         update_inline_cache_for_property_change(cacheable_metadata, false);
 
         // 6. Perform ? Call(setter, Receiver, « V »).
-        call_function_object(vm, setter, receiver, &[value])?;
+        call_function_object(vm, setter, accessor_this_value(&setter, receiver), &[value])?;
 
         // 7. Return true.
         Ok(true)
@@ -3272,6 +3293,11 @@ impl Object {
         setter: Option<Gc<FunctionObject>>,
         attributes: PropertyAttributes,
     ) {
+        if self.has_global_object_flag() {
+            for function in [&getter, &setter].into_iter().flatten() {
+                function.set_is_global_object_accessor();
+            }
+        }
         let existing_property = self.storage_get(vm, property_key).unwrap_or_default().value;
         if existing_property.is_accessor() {
             let accessor = existing_property.as_accessor();
@@ -3620,6 +3646,14 @@ impl Object {
 
     pub fn set_global_object_flag(&self) {
         self.set_flag(object_flag::IS_GLOBAL_OBJECT);
+    }
+
+    pub fn is_global_object_accessor(&self) -> bool {
+        self.has_flag(object_flag::IS_GLOBAL_OBJECT_ACCESSOR)
+    }
+
+    pub fn set_is_global_object_accessor(&self) {
+        self.set_flag(object_flag::IS_GLOBAL_OBJECT_ACCESSOR);
     }
 
     pub fn is_ecmascript_function_object(&self) -> bool {

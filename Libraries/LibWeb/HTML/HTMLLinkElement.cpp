@@ -53,12 +53,16 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLLinkElement) == 448);
+static_assert(sizeof(HTMLLinkElement) == 336);
 #endif
 
+// https://html.spec.whatwg.org/multipage/images.html#select-an-image-source-from-a-source-set
 static double device_pixel_ratio_of(EnvironmentSettingsObject& environment)
 {
-    if (auto const* window = window_from_global_object(environment.global_object()))
+    // 5. Let devicePixelRatio be 1.0.
+    // 6. If document is fully active, then set devicePixelRatio to the result of determining the device pixel ratio for
+    //    document.
+    if (auto const* window = window_from_global_object(environment.global_object()); window && window->associated_document().is_fully_active())
         return window->device_pixel_ratio();
     return 1.0;
 }
@@ -477,20 +481,18 @@ void HTMLLinkElement::default_fetch_and_process_linked_resource(u64 fetch_genera
         return;
     }
 
-    // FIXME: 4. Set request's synchronous flag.
-
-    // 5. Run the linked resource fetch setup steps, given el and request. If the result is false, then return.
+    // 4. Run the linked resource fetch setup steps, given el and request. If the result is false, then return.
     if (!linked_resource_fetch_setup_steps(*request))
         return;
 
-    // 6. Set request's initiator type to "css" if el's rel attribute contains the keyword stylesheet; "link" otherwise.
+    // 5. Set request's initiator type to "css" if el's rel attribute contains the keyword stylesheet; "link" otherwise.
     if (m_relationship & Relationship::Stylesheet) {
         request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::CSS);
     } else {
         request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Link);
     }
 
-    // 7. Fetch request with processResponseConsumeBody set to the following steps given response response and null, failure, or a byte sequence bodyBytes:
+    // 6. Fetch request with processResponseConsumeBody set to the following steps given response response and null, failure, or a byte sequence bodyBytes:
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
     fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(*this, fetch_generation), [](auto& self, auto& fetch_generation, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
         // "if, since the resource in question was fetched, it has become appropriate to fetch it again"
@@ -717,7 +719,7 @@ void HTMLLinkElement::fetch_and_process_linked_modulepreload_resource()
         // 2. Fire an event named load at el.
         link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::load));
     });
-    fetch_modulepreload_module_script_graph(relevant_realm(*this), *url, *destination, settings_object, options, on_complete);
+    fetch_modulepreload_module_script_graph(*url, *destination, settings_object, options, on_complete);
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch:fetch-and-process-the-linked-resource-2
@@ -851,7 +853,7 @@ void HTMLLinkElement::preconnect(LinkProcessingOptions const& options)
     // FIXME: 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin,
     //           then set useCredentials to false.
 
-    // 8. The user agent should obtain a connection given partitionKey, url's origin, and useCredentials.
+    // 8. The user agent should obtain a connection given partitionKey, url, and useCredentials.
     // FIXME: This should go through Fetch: https://fetch.spec.whatwg.org/#concept-connection-obtain
     if (!ResourceLoader::is_initialized())
         return;
@@ -924,8 +926,12 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
     if (!type_matches_destination(options.type, options.destination))
         return;
 
-    // 2. If options's destination is "image" and options's source set is not null, then set options's href to the
-    //    result of selecting an image source from options's source set.
+    // 2. If options's destination is "image" and options's source set is not null:
+    //    1. Assert: options's document is not null.
+    //    2. Let selected be the result of selecting an image source from a source set given options's source set and
+    //       options's document.
+    //    3. If selected is null, then return.
+    //    4. Set options's href to selected[0].
     // NB: A link with neither an href nor an imagesrcset has an empty source set, with no image source to select.
     if (options.destination == Fetch::Infrastructure::Request::Destination::Image && options.image_source_from_source_set.has_value())
         options.href = *options.image_source_from_source_set;
@@ -962,7 +968,7 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
 
     // 10. Let reportTiming given a Document document be to report timing for controller given document's relevant global object.
     auto report_timing = GC::create_function(GC::Heap::the(), GC::captures(controller_holder), [](auto& controller_holder, DOM::Document const& document) {
-        controller_holder->controller()->report_timing(relevant_global_object(document));
+        controller_holder->controller()->report_timing(relevant_settings_object(document));
     });
 
     // 11. Set controller to the result of fetching request, with processResponseConsumeBody set to the following steps
@@ -1061,7 +1067,7 @@ void HTMLLinkElement::modulepreload(LinkProcessingOptions const& options)
     };
 
     auto on_complete = GC::create_function(GC::Heap::the(), [](GC::Ptr<Script>) { });
-    fetch_modulepreload_module_script_graph(settings_object.realm(), *url, *options.destination, settings_object, script_fetch_options, on_complete);
+    fetch_modulepreload_module_script_graph(*url, *options.destination, settings_object, script_fetch_options, on_complete);
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#extract-links-from-headers
@@ -1613,8 +1619,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
 
     // 1. Let request be a new request whose URL is the URL record obtained by resolving the URL "/favicon.ico" against
     //    the Document object's URL, client is the Document object's relevant settings object, destination is "image",
-    //    synchronous flag is set, credentials mode is "include", and whose use-URL-credentials flag is set.
-    // NOTE: Fetch requests no longer have a synchronous flag, see https://github.com/whatwg/fetch/pull/1165
+    //    credentials mode is "include", and whose use-URL-credentials flag is set.
     auto favicon_url = document->encoding_parse_url("/favicon.ico"_utf16);
 
     // It is possible for the URL parser to fail if the document's base URL is invalid.
@@ -1628,11 +1633,10 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
     request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
     request->set_use_url_credentials(true);
 
-    // 2. Let response be the result of fetching request.
+    // 2. Fetch request, with processResponse set to the following steps given response response:
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
     fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(document, request), [](auto& document, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         auto& realm = document->relevant_settings_object().realm();
-        auto global = GC::Ref { realm.global_object() };
 
         auto mime_type = Fetch::Infrastructure::extract_mime_type(response->header_list());
 
@@ -1644,7 +1648,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
                         navigable->page().client().page_did_change_favicon(*favicon);
                 }));
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) {
         });
 
         // Check for failed favicon response
@@ -1652,9 +1656,9 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
             return;
         }
 
-        // 3. Use response's unsafe response as an icon as if it had been declared using the icon keyword.
+        // 1. Use response's unsafe response as an icon as if it had been declared using the icon keyword.
         if (auto body = response->unsafe_response()->body())
-            body->fully_read(realm, process_body, process_body_error, global);
+            body->fully_read(realm, process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
     });
 
     Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));

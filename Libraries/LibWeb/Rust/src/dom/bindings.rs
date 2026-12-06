@@ -47,6 +47,7 @@ use super::collection::COLLECTION_LENGTH_UNKNOWN;
 use super::collection::CollectionCell;
 pub use super::collection::CollectionFilter;
 use super::collection::cached_collection;
+use super::dispatch::event_composed_path as dispatch_event_composed_path;
 pub use super::event::EventCell;
 use super::event::EventRef;
 use super::event_listeners::callback_object_identity;
@@ -367,6 +368,38 @@ pub unsafe fn event_phase(this: &EventCell) -> u16 {
     u16::from(event.core().event_phase())
 }
 
+/// https://dom.spec.whatwg.org/#dom-event-target
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_target_attribute(this: &EventCell) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    // SAFETY: The event is live, and keeps its target alive.
+    let target = unsafe { event.core().target() }?;
+    NonNull::new(target.as_ptr().cast_mut())
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-composedpath
+///
+/// The event keeps the targets alive until it is dispatched anew, which no step that does not run script does.
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+pub unsafe fn event_composed_path(this: &EventCell) -> Vec<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let composed_path = unsafe { dispatch_event_composed_path(this) };
+    composed_path
+        .into_iter()
+        .filter_map(|target| NonNull::new(target.as_ptr().cast_mut()))
+        .collect()
+}
+
 /// https://dom.spec.whatwg.org/#dom-event-currenttarget
 ///
 /// # Safety
@@ -550,6 +583,49 @@ pub unsafe fn nonnull_member_at(cell: NonNull<c_void>, offset: usize) -> NonNull
 pub unsafe fn wrappable_main_world_wrapper(wrappable: NonNull<c_void>) -> Option<NonNull<c_void>> {
     // SAFETY: Every wrappable starts with a WrappablePrefix, which Node.h asserts, and it is live.
     unsafe { prefix_of::<WrappablePrefix, _>(wrappable.as_ptr()).main_world_wrapper() }
+}
+
+/// Makes the Bindings::Wrappable whose cell starts at `wrappable` remember `wrapper` as its wrapper in the main world,
+/// weakly, or forget the wrapper it has there.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable, `wrapper` the start of a live cell, and the
+/// call made on the thread that owns their heap.
+#[inline]
+pub unsafe fn set_wrappable_main_world_wrapper(wrappable: NonNull<c_void>, wrapper: Option<NonNull<c_void>>) {
+    // SAFETY: As in wrappable_main_world_wrapper(), and guaranteed by the caller.
+    unsafe { prefix_of::<WrappablePrefix, _>(wrappable.as_ptr()).set_main_world_wrapper(wrapper) }
+}
+
+/// Whether the Bindings::GCAllocatedWrappable whose cell starts at `wrappable` keeps its wrapper in the main world alive.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable.
+#[inline(always)]
+pub unsafe fn wrappable_main_world_wrapper_is_preserved(wrappable: NonNull<c_void>) -> bool {
+    // SAFETY: As in wrappable_main_world_wrapper().
+    unsafe {
+        prefix_of::<WrappablePrefix, _>(wrappable.as_ptr())
+            .has_preservation_flag(crate::dom::event_target::WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED)
+    }
+}
+
+/// Makes the Bindings::GCAllocatedWrappable whose cell starts at `wrappable` keep its wrapper in the main world alive,
+/// which its visit_edges() visits from now on.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::GCAllocatedWrappable that has a wrapper in the main
+/// world, and the call made on the thread that owns its heap.
+#[inline]
+pub unsafe fn preserve_wrappable_main_world_wrapper(wrappable: NonNull<c_void>) {
+    // SAFETY: As in wrappable_main_world_wrapper(), and guaranteed by the caller.
+    unsafe {
+        prefix_of::<WrappablePrefix, _>(wrappable.as_ptr())
+            .set_preservation_flag(crate::dom::event_target::WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED);
+    }
 }
 
 /// The node, as the steps of a member of an interface it implements hold it.
@@ -945,10 +1021,10 @@ pub unsafe fn base_element_href(this: &NodeCell) -> ak::Utf16String {
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
 
-    // 1. Let document be element's node document.
+    // 1. Let document be this's node document.
     let document = element.document();
 
-    // 2. Let url be the value of the href attribute of this element, if it has one, and the empty string otherwise.
+    // 2. Let url be the value of this's href content attribute, if present, or the empty string otherwise.
     let href = ReflectedAttribute::short("href").expect("href is a short string");
     let url = get_the_content_attribute(&mut main_thread, element, href)
         .map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index));
@@ -2082,6 +2158,20 @@ pub unsafe fn option_form(this: &NodeCell) -> Option<&NodeCell> {
     let option = unsafe { NodeRef::from_cell(this, &main_thread) };
     let form = option::form(option)?;
     Some(cell_of(this, form))
+}
+
+/// The legacy factory function's step that sets the selectedness of `this`, a new option element, to `selected`.
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option
+///
+/// # Safety
+///
+/// The node must be a live option element, and the call must be made on the main thread.
+pub unsafe fn option_set_selectedness(this: &NodeCell, selected: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let option = unsafe { NodeRef::from_cell(this, &main_thread) };
+    option::set_selectedness(&mut main_thread, option, selected);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex

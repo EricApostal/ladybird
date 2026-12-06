@@ -12,6 +12,7 @@
 #include <AK/Utf16View.h>
 #include <LibFetch/Fetch/Infrastructure/KeepaliveQuotaAccountant.h>
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
@@ -32,8 +33,8 @@ namespace Web::HTML {
 class WindowOrWorkerGlobalScopeMixin;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#environment
-struct WEB_API Environment : public JS::Cell {
-    GC_CELL(Environment, JS::Cell);
+struct WEB_API Environment : public GC::Cell {
+    GC_CELL(Environment, GC::Cell);
     GC_DECLARE_ALLOCATOR(Environment);
 
 public:
@@ -131,7 +132,6 @@ public:
 
     Optional<URL::URL> parse_url(Utf16View);
     Optional<URL::URL> encoding_parse_url(Utf16View);
-    Optional<Utf16String> encoding_parse_and_serialize_url(Utf16View);
 
     JS::Realm& realm();
     JS::Realm const& realm() const;
@@ -241,9 +241,6 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(Enviro
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&);
 
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
-WEB_API JS::Realm& incumbent_realm();
-
-JS::Object& incumbent_global_object();
 WEB_API Window& incumbent_window();
 
 WEB_API EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm&);
@@ -275,11 +272,9 @@ WEB_API WindowOrWorkerGlobalScopeMixin* window_or_worker_global_scope_from_globa
 WEB_API WindowOrWorkerGlobalScopeMixin const* window_or_worker_global_scope_from_global_object(JS::Object const&);
 WEB_API Window& relevant_window(JS::Object const&);
 WEB_API Window& relevant_window(DOM::Node const&);
-WEB_API Window& relevant_window(Window const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(JS::Object const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::Node const&);
 WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(DOM::EventTarget const&);
-WEB_API WindowOrWorkerGlobalScopeMixin& relevant_window_or_worker_global_scope(Window const&);
 
 JS::Realm& entry_realm();
 EnvironmentSettingsObject& entry_settings_object();

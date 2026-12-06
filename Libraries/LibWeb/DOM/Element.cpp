@@ -23,7 +23,6 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
@@ -84,10 +83,6 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/SpellCheckController.h>
-#include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
-#include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/Geometry/DOMRectList.h>
@@ -179,7 +174,7 @@
 namespace Web::DOM {
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
-static_assert(sizeof(Element) == 296);
+static_assert(sizeof(Element) == 208);
 #endif
 
 Element::RareData::~RareData() = default;
@@ -236,11 +231,6 @@ OwnPtr<Node::RareData> Element::create_rare_data() const
 }
 
 SlottableMixin::RareData* Element::slottable_rare_data()
-{
-    return element_rare_data();
-}
-
-SlottableMixin::RareData const* Element::slottable_rare_data() const
 {
     return element_rare_data();
 }
@@ -341,20 +331,19 @@ Element::Element(VtableProbe probe)
 }
 
 // NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
-//     values libweb_rust gave them, which for an element of a class with a payload include the custom element state
-//     "undefined".
+//     values libweb_rust gave them, and the custom element state is the one the prefix says libweb_rust gave it.
 Element::Element(RustMadePrefix prefix)
     : ParentNode(prefix)
+    , m_custom_element_state(static_cast<CustomElementState>(prefix.custom_element_state))
 {
     // NB: libweb_rust reads an element as the ElementPrefix it starts with.
     static_assert(sizeof(Element) == sizeof(RustFFI::ElementPrefix));
     static_assert(offsetof(Element, m_element_core) == offsetof(RustFFI::ElementPrefix, core));
     static_assert(offsetof(Element, m_inline_declarations) == offsetof(RustFFI::ElementPrefix, inline_declarations));
     static_assert(offsetof(Element, m_installed_style) == offsetof(RustFFI::ElementPrefix, installed_style));
-    static_assert(offsetof(Element, m_animation_style_generation) == offsetof(RustFFI::ElementPrefix, animation_style_generation));
     static_assert(offsetof(Element, m_animation_subtree_style_generation) == offsetof(RustFFI::ElementPrefix, animation_subtree_style_generation));
-    static_assert(offsetof(Element, m_published_presentational_hint_properties) == offsetof(RustFFI::ElementPrefix, published_presentational_hint_properties));
     static_assert(offsetof(Element, m_custom_element_state) == offsetof(RustFFI::ElementPrefix, custom_element_state));
+    static_assert(offsetof(Element, m_html_element_state) == offsetof(RustFFI::ElementPrefix, html_element_state));
     static_assert(offsetof(Element, m_inline_style) == offsetof(RustFFI::ElementPrefix, inline_style));
     static_assert(offsetof(Element, m_lang_value) == offsetof(RustFFI::ElementPrefix, lang_value));
 
@@ -779,41 +768,16 @@ void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTM
 
     // NB: Firing the navigate event above runs script, which may have detached this element's document from its
     //     navigable.
-    auto navigable = document().navigable();
-    if (!navigable)
+    if (!document().navigable())
         return;
 
     auto proposed_filename = download_attribute.map([](auto const& filename) {
         return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
     });
 
-    // 8. Run these steps in parallel:
-    //    1. Optionally, the user agent may abort these steps, if it believes doing so would safeguard the user
-    //       from a potentially hostile download.
-    //    2. Let request be a new request whose URL is urlString, client is entry settings object, initiator is
-    //       "download", destination is the empty string, referrer policy is referrerPolicy, and whose synchronous
-    //       flag and use-URL-credentials flag are set.
-    // AD-HOC: The entry settings object may be empty when a hyperlink is activated by the user, so the node
-    //         document's relevant settings object is used as the request client instead.
-    auto request = Fetch::Infrastructure::Request::create();
-    request->set_url(url);
-    request->set_client(document().relevant_settings_object().address());
-    request->set_initiator(Fetch::Infrastructure::Request::Initiator::Download);
-    request->set_referrer_policy(referrer_policy);
-    request->set_use_url_credentials(true);
-    // NB: The synchronous flag is not set; the response is instead processed asynchronously on the main thread.
-
-    //    3. Let response be the result of fetching request.
-    //    4. Handle as a download response with subject's node navigable and null.
-    auto controller_holder = Fetch::Infrastructure::FetchControllerHolder::create();
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
-    fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }, url, move(proposed_filename), document().origin(), controller_holder), [](auto& navigable, auto& url, auto& proposed_filename, auto& interface_origin, auto& controller_holder, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
-        if (response->is_network_error())
-            return;
-        navigable->handle_as_a_download(response->unsafe_response(), url, controller_holder->controller(), proposed_filename, interface_origin);
-    });
-    auto& relevant_realm = document().relevant_settings_object().realm();
-    controller_holder->set_controller(Fetch::Fetching::fetch(relevant_realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input))));
+    // NB: The UI process runs the remaining steps.
+    auto& settings = document().relevant_settings_object();
+    document().page().client().page_did_request_hyperlink_download(settings.serialize(), url, proposed_filename, referrer_policy);
 }
 
 // https://dom.spec.whatwg.org/#validate-and-extract
@@ -1070,10 +1034,12 @@ void Element::append_presentational_hints(Vector<CSS::PresentationalHint>& hints
 
 bool Element::presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint> properties) const
 {
-    if (m_published_presentational_hint_properties.size() == properties.size()) {
+    auto const* rare_data = element_rare_data();
+    auto published = rare_data ? rare_data->published_presentational_hint_properties.span() : ReadonlySpan<CSS::PresentationalHint> {};
+    if (published.size() == properties.size()) {
         bool properties_are_unchanged = true;
         for (size_t index = 0; index < properties.size(); ++index)
-            properties_are_unchanged &= m_published_presentational_hint_properties[index] == properties[index];
+            properties_are_unchanged &= published[index] == properties[index];
         if (properties_are_unchanged)
             return false;
     }
@@ -1083,10 +1049,23 @@ bool Element::presentational_hint_properties_need_publication(ReadonlySpan<CSS::
 
 void Element::did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint> properties)
 {
-    m_published_presentational_hint_properties.clear();
-    m_published_presentational_hint_properties.ensure_capacity(properties.size());
+    // NB: An element without rare data published no hints.
+    if (properties.is_empty()) {
+        if (auto* rare_data = element_rare_data())
+            rare_data->published_presentational_hint_properties.clear();
+        return;
+    }
+    auto& published = ensure_element_rare_data().published_presentational_hint_properties;
+    published.clear();
+    published.ensure_capacity(properties.size());
     for (auto const& property : properties)
-        m_published_presentational_hint_properties.unchecked_append(property);
+        published.unchecked_append(property);
+}
+
+size_t Element::published_presentational_hint_properties_heap_size() const
+{
+    auto const* rare_data = element_rare_data();
+    return rare_data ? rare_data->published_presentational_hint_properties.capacity() * sizeof(CSS::PresentationalHint) : 0;
 }
 
 void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged value_changed)
@@ -1451,6 +1430,27 @@ static void record_engine_container_query_effects(Layout::BegunRead const& read,
         element.set_style_depends_on_style_container_query();
 }
 
+// OPTIMIZATION: Only an element whose style generation something read keeps one, in its rare data, so that every element
+//               is a smaller cell. An element that nothing read the generation of needs none, as no reader holds an
+//               earlier one to compare with. A generation is a stamp that no other element and no other moment takes,
+//               so a stamp read before equals one read later exactly where the element's style did not move in between.
+// NB: Only the main thread installs styles and reads the generations.
+static u64 s_last_animation_style_generation = 0;
+
+u64 Element::animation_style_generation() const
+{
+    auto& rare_data = ensure_element_rare_data();
+    if (rare_data.animation_style_generation == 0)
+        rare_data.animation_style_generation = ++s_last_animation_style_generation;
+    return rare_data.animation_style_generation;
+}
+
+void Element::note_style_moved_for_animations()
+{
+    if (auto* rare_data = element_rare_data(); rare_data && rare_data->animation_style_generation != 0)
+        rare_data->animation_style_generation = ++s_last_animation_style_generation;
+}
+
 // NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
 //     where the installation cleared the element's styles before, which the render side learns after the swap. The
 //     generations of the element's ancestors move with its main-side effects, as only those move what an animation
@@ -1469,7 +1469,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         VERIFY(is_synthetic_pseudo_element(*pseudo_element));
         // NB: The compositor animations of a pseudo-element keep the values they took from its style for as long as
         //     the generation of its element stays the same.
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (record) {
             ensure_synthetic_pseudo_element(*pseudo_element).swap_in_style_record(read, record);
             return;
@@ -1485,7 +1485,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         cancel_css_animations_and_transitions_of(*pseudo_element);
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     VERIFY(record);
     m_installed_style = CSS::InstalledStyle { record };
     // A new style can change the states and the text formatting the accessibility tree reports for the element.
@@ -2437,6 +2437,9 @@ void Element::clone_inline_style_from(Element const& source)
 
 void Element::inserted()
 {
+    // NB: libweb_rust leaves out the call for some HTML elements where these steps have nothing to do for them, as
+    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
+    //     steps must keep in step.
     Base::inserted();
 
     if (m_style_attribute_awaits_content_security_policy_check && is_connected()) {
@@ -2458,7 +2461,8 @@ void Element::inserted()
         // the first such element to connect is what brings them into the document's user-agent
         // origin. Asking here rather than at style time keeps a page without either from ever
         // building their rules.
-        if (namespace_uri() == Namespace::MathML || namespace_uri() == Namespace::SVG)
+        // OPTIMIZATION: An HTMLElement is always in the HTML namespace, which its class tells without its name.
+        if (!is_html_element() && (namespace_uri() == Namespace::MathML || namespace_uri() == Namespace::SVG))
             document().set_needs_mathml_and_svg_user_agent_style_sheets();
         if (has_auto_directionality())
             document().set_has_element_with_auto_directionality();
@@ -2599,7 +2603,8 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
     if (m_core.style_node_id == style_node_id)
         return;
-    m_published_presentational_hint_properties.clear();
+    if (auto* rare_data = element_rare_data())
+        rare_data->published_presentational_hint_properties.clear();
     forget_published_effect_descriptions();
     auto old_style_node_id = m_core.style_node_id;
     m_core.style_node_id = style_node_id;
@@ -2767,7 +2772,7 @@ bool Element::matches_placeholder_shown_pseudo_class() const
     // - textarea elements that have a placeholder attribute whose value is currently being presented to the user.
     if (is<HTML::HTMLTextAreaElement>(*this) && has_attribute(HTML::AttributeNames::placeholder)) {
         auto const& textarea_element = static_cast<HTML::HTMLTextAreaElement const&>(*this);
-        return textarea_element.placeholder_element() && textarea_element.placeholder_value().has_value();
+        return textarea_element.placeholder_value().has_value();
     }
     return false;
 }
@@ -3476,8 +3481,7 @@ void Element::request_fullscreen(GC::Ptr<WebIDL::Promise> promise, FullscreenReq
     // 3. If pendingDoc is not fully active, then reject promise with a TypeError exception and return promise.
     if (!pending_doc->is_fully_active()) {
         if (promise) {
-            auto& realm = WebIDL::promise_realm(*promise);
-            WebIDL::reject_promise(*promise, JS::TypeError::create(realm, "Document not fully active."_utf16));
+            WebIDL::reject_promise(*promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Document not fully active."_utf16 });
         }
         return;
     }
@@ -3863,12 +3867,8 @@ void scroll_a_target_into_view(Layout::BegunRead const& read, ScrollIntoViewTarg
     if (promise) {
         auto& realm = WebIDL::promise_realm(*promise);
         auto all_promises = WebIDL::get_promise_for_wait_for_all(realm, ancestor_promises.span());
-        auto completion_promise = WebIDL::react_to_promise(*all_promises,
-            GC::create_function(GC::Heap::the(), [](JS::Value) -> WebIDL::ExceptionOr<JS::Value> {
-                return JS::js_undefined();
-            }),
-            nullptr);
-        WebIDL::resolve_promise(*promise, completion_promise->promise());
+        auto completion_promise = WebIDL::upon_fulfillment(*all_promises, nullptr);
+        WebIDL::resolve_promise(*promise, *completion_promise);
     }
 }
 
@@ -4534,9 +4534,13 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
         CSS::record_waiting_children_may_be_revealed(*this);
     // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
     // attributes for the layout tree build to resolve, so they follow every record the element takes.
-    auto const style_names_svg_resources = is<SVG::SVGGraphicsElement>(*this)
-        || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
-    if (style_names_svg_resources && !!style_record_identity) {
+    // OPTIMIZATION: An element that takes no record, as one that leaves the tree, publishes none, so the records it
+    //               held are not read for that.
+    auto const style_names_svg_resources = [&] {
+        return is<SVG::SVGGraphicsElement>(*this)
+            || (!is<SVG::SVGElement>(*this) && ((held_before && Layout::clip_path_is_url(held_before)) || Layout::clip_path_is_url(m_installed_style)));
+    };
+    if (!!style_record_identity && style_names_svg_resources()) {
         Layout::publish_svg_style_references(*this);
         if (held_before && Layout::svg_style_references_differ(*this, held_before, m_installed_style))
             set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
@@ -4572,14 +4576,14 @@ void Element::set_computed_style(Layout::BegunRead const& read, Optional<CSS::Ps
     if (pseudo_element_type.has_value()) {
         VERIFY(is_synthetic_pseudo_element(*pseudo_element_type));
         // NB: As for a pseudo-element's style record, see swap_in_style_record().
-        ++m_animation_style_generation;
+        note_style_moved_for_animations();
         if (style)
             ensure_synthetic_pseudo_element(*pseudo_element_type).set_computed_style(read, move(style));
         else if (auto existing_pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); existing_pseudo_element.has_value())
             existing_pseudo_element->set_computed_style(read, {});
         return;
     }
-    ++m_animation_style_generation;
+    note_style_moved_for_animations();
     replace_installed_style(read, move(style));
     computed_properties_changed();
 }
@@ -4933,7 +4937,7 @@ void Element::scroll(HTML::ScrollToOptions options, GC::Ptr<WebIDL::Promise> pro
     if (auto navigable = document.navigable()) {
         auto scroll_promise = navigable->perform_a_scroll_of_an_element(*this, scroll_offset, options.behavior, relative_displacement);
         if (promise)
-            WebIDL::resolve_promise(*promise, scroll_promise->promise());
+            WebIDL::resolve_promise(*promise, *scroll_promise);
         (void)scroll_promise;
     } else if (promise) {
         WebIDL::resolve_promise(*promise);
@@ -5145,13 +5149,13 @@ bool Element::skips_its_contents()
 
 void Element::schedule_list_item_renumber_for_list_owner()
 {
-    for_each_ancestor([&](GC::Ref<Node> node) {
-        if (node->is_html_ol_ul_menu_element()) {
-            document().schedule_list_item_renumber(static_cast<Element&>(*node));
-            return IterationDecision::Break;
+    // NB: A list item's list is a flat tree ancestor, as layout builds the list from the flat tree.
+    for (auto* ancestor = flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
+        if (ancestor->is_html_ol_ul_menu_element()) {
+            document().schedule_list_item_renumber(*ancestor);
+            return;
         }
-        return IterationDecision::Continue;
-    });
+    }
 }
 
 bool Element::after_pseudo_element_style_depends_on_list_item_counter() const
@@ -5172,40 +5176,62 @@ static bool style_record_groups_content_uses_list_item_counter(CSS::ComputedValu
     return (facts & CSS::ComputedValuesFFI::GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER) != 0;
 }
 
+// Visits the element children of `parent` in the flat tree, which layout builds lists from: those of its shadow root for
+// a shadow host, the assigned elements for a slot that has assigned nodes, and its own element children otherwise.
+template<typename Callback>
+static IterationDecision for_each_flat_tree_child_element(Element const& parent, Callback callback)
+{
+    auto visit_children_of = [&](ParentNode const& node) {
+        for (auto* child = node.first_child(); child; child = child->next_sibling()) {
+            if (auto const* element = as_if<Element>(*child); element && callback(*element) == IterationDecision::Break)
+                return IterationDecision::Break;
+        }
+        return IterationDecision::Continue;
+    };
+    if (auto shadow_root = parent.shadow_root())
+        return visit_children_of(*shadow_root);
+    if (auto const* slot = as_if<HTML::HTMLSlotElement>(parent); slot && !HTML::assigned_nodes_internal(*slot).is_empty()) {
+        for (auto const& assigned_node : HTML::assigned_nodes_internal(*slot)) {
+            if (auto const* element = as_if<Element>(*assigned_node); element && callback(*element) == IterationDecision::Break)
+                return IterationDecision::Break;
+        }
+        return IterationDecision::Continue;
+    }
+    return visit_children_of(parent);
+}
+
 static bool subtree_renders_list_item_counters(Element const& ancestor, bool items_renumber_with_walked_owner)
 {
-    for (auto* child = ancestor.first_child(); child; child = child->next_sibling()) {
-        auto* element = as_if<Element>(*child);
-        if (!element)
-            continue;
-        auto const* groups = element->style_record_groups();
+    auto decision = for_each_flat_tree_child_element(ancestor, [&](Element const& element) {
+        auto const* groups = element.style_record_groups();
         if (!groups)
-            continue;
+            return IterationDecision::Continue;
         auto display = CSS::display_from_ffi_display(CSS::style_record_group<CSS::ComputedValues::BoxValues>(groups).display);
         if (display.is_none())
-            continue;
+            return IterationDecision::Continue;
         if (style_record_groups_content_uses_list_item_counter(groups))
-            return true;
+            return IterationDecision::Break;
         CSS::ComputedValuesFFI::StyleRecordGroups const* marker_groups = nullptr;
         for (auto pseudo_element : { CSS::PseudoElement::Before, CSS::PseudoElement::After }) {
-            if (auto const* pseudo_groups = element->style_record_groups(pseudo_element); pseudo_groups && style_record_groups_content_uses_list_item_counter(pseudo_groups))
-                return true;
+            if (auto const* pseudo_groups = element.style_record_groups(pseudo_element); pseudo_groups && style_record_groups_content_uses_list_item_counter(pseudo_groups))
+                return IterationDecision::Break;
         }
-        marker_groups = element->style_record_groups(CSS::PseudoElement::Marker);
+        marker_groups = element.style_record_groups(CSS::PseudoElement::Marker);
         if (marker_groups && style_record_groups_content_uses_list_item_counter(marker_groups))
-            return true;
+            return IterationDecision::Break;
         if (items_renumber_with_walked_owner
             && display.is_list_item()
             && (!marker_groups || CSS::style_record_group<CSS::ComputedValues::ContentValues>(marker_groups).content_is_normal())) {
             auto const& list_table = CSS::style_record_group<CSS::ComputedValues::InheritedListTableValues>(groups);
             if (!list_table.list_style_image_value()
-                && element->style_scope().list_style_type_depends_on_counter_value(static_cast<CSS::StyleValueFFI::StyleValueData const*>(list_table.list_style_type.pointer)))
-                return true;
+                && element.style_scope().list_style_type_depends_on_counter_value(static_cast<CSS::StyleValueFFI::StyleValueData const*>(list_table.list_style_type.pointer)))
+                return IterationDecision::Break;
         }
-        if (subtree_renders_list_item_counters(*element, items_renumber_with_walked_owner && !element->is_html_ol_ul_menu_element()))
-            return true;
-    }
-    return false;
+        if (subtree_renders_list_item_counters(element, items_renumber_with_walked_owner && !element.is_html_ol_ul_menu_element()))
+            return IterationDecision::Break;
+        return IterationDecision::Continue;
+    });
+    return decision == IterationDecision::Break;
 }
 
 bool Element::list_item_renumber_affects_rendered_content() const
@@ -5305,7 +5331,10 @@ Element::TranslationMode Element::translation_mode() const
 
 bool Element::has_auto_directionality() const
 {
-    return dir() == Dir::Auto || (!dir().has_value() && local_name() == HTML::TagNames::bdi);
+    // OPTIMIZATION: The dir attribute state is in the rare data, which is looked up once.
+    if (auto dir = this->dir(); dir.has_value())
+        return dir == Dir::Auto;
+    return local_name() == HTML::TagNames::bdi;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-directionality
@@ -5913,12 +5942,13 @@ Utf16FlyString const& Element::html_uppercased_qualified_name() const
 
 void Element::play_or_cancel_animations_after_display_property_change()
 {
-    // OPTIMIZATION: We don't care about elements with no CSS animations or transitions.
-    if (!has_css_animations_or_transitions())
+    // OPTIMIZATION: We don't care about animations in disconnected subtrees. This is checked first, as it is a flag of
+    //               the node, while the check below asks the element's animations, which every removed element would.
+    if (!is_connected())
         return;
 
-    // OPTIMIZATION: We don't care about animations in disconnected subtrees.
-    if (!is_connected())
+    // OPTIMIZATION: We don't care about elements with no CSS animations or transitions.
+    if (!has_css_animations_or_transitions())
         return;
 
     // https://drafts.csswg.org/css-animations-2/#owning-element-section
@@ -6112,8 +6142,13 @@ bool Element::is_potentially_render_blocking()
 
 namespace Web::Bindings {
 
+extern "C" {
+// Defined in Bindings/Rust/src/bindings/reflection.rs.
+bool web_bindings_frozen_element_array_contains_same_elements(GC::ForeignCell&, DOM::Element* const* elements, size_t count);
+}
+
 struct PerElementReflectedArrayCache {
-    HashMap<Utf16FlyString, WrapperWorldWeakValueCache<JS::Array>> arrays_by_attribute;
+    HashMap<Utf16FlyString, WrapperWorldWeakValueCache<GC::ForeignCell>> arrays_by_attribute;
 };
 
 static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_element_array_caches()
@@ -6122,53 +6157,30 @@ static GC::WeakHashMap<DOM::Element, PerElementReflectedArrayCache>& reflected_e
     return *caches;
 }
 
-static WrapperWorldWeakValueCache<JS::Array>& reflected_element_array_cache_for(DOM::Element& element, Utf16FlyString const& reflected_attribute)
+static WrapperWorldWeakValueCache<GC::ForeignCell>& reflected_element_array_cache_for(DOM::Element& element, Utf16FlyString const& reflected_attribute)
 {
     auto& per_element = reflected_element_array_caches().ensure(element);
     return per_element.arrays_by_attribute.ensure(reflected_attribute);
 }
 
-GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
+GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute)
 {
     return reflected_element_array_cache_for(element, reflected_attribute).get(wrapper_world);
 }
 
-void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<JS::Array> array)
+void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld const& wrapper_world, Utf16FlyString const& reflected_attribute, GC::Ptr<GC::ForeignCell> array)
 {
     reflected_element_array_cache_for(element, reflected_attribute).set(wrapper_world, array);
 }
 
 // Used by the [SameObject]-like cache checks of the reflected FrozenArray<Element>? attributes.
-bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
+bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
 {
     if (!array || !elements.has_value())
         return !array && !elements.has_value();
 
-    bool is_equivalent = array->indexed_array_like_size() == elements->size();
-
-    for (size_t i = 0; is_equivalent && i < elements->size(); ++i) {
-        auto cached_value = array->get_without_side_effects(JS::PropertyKey { i });
-        auto const* cached_element = element_from_value(cached_value);
-        VERIFY(cached_element);
-
-        auto it = elements->find_if([&](auto const& element) { return element.ptr() == cached_element; });
-        if (it == elements->end())
-            is_equivalent = false;
-    }
-
-    return is_equivalent;
-}
-
-JS::Value element(JS::Realm& realm, GC::Ref<DOM::Element> element)
-{
-    return wrap(host_defined_wrapper_world(realm), realm, element);
-}
-
-DOM::Element* element_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<DOM::Element>(&value.as_object());
+    static_assert(sizeof(GC::Ref<DOM::Element>) == sizeof(DOM::Element*));
+    return web_bindings_frozen_element_array_contains_same_elements(*array, reinterpret_cast<DOM::Element* const*>(elements->data()), elements->size());
 }
 
 WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element& element)

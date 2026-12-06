@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -20,8 +19,6 @@
 #include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::HTML {
-
-GlobalEventHandlers::~GlobalEventHandlers() = default;
 
 // The event target whose event handler an event handler IDL attribute gets and sets, given the object it is on, as
 // Bindings/Rust/src/bindings/event_handlers.rs names them.
@@ -39,7 +36,7 @@ static GC::Ptr<DOM::EventTarget> event_handler_owner(DOM::EventTarget& object, U
     case EventHandlerOwner::DedicatedWorkerGlobalScopeMessage:
         return object;
     case EventHandlerOwner::HTMLElement:
-        return static_cast<GlobalEventHandlers&>(static_cast<HTMLElement&>(object)).global_event_handlers_to_event_target(event_type);
+        return static_cast<HTMLElement&>(object).global_event_handlers_to_event_target(event_type);
     case EventHandlerOwner::BodyOrFrameSet:
         // NB: The event handlers of WindowEventHandlers on a body or frameset element are those of the window of its
         //     node document.

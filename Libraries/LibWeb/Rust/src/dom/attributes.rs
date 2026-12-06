@@ -57,8 +57,8 @@ use super::strings::ascii_lowercase_short_raw;
 use super::strings::is_short_raw;
 use super::strings::raw_strings_equal;
 use super::strings::string_hash;
-use super::strings::units_are_empty;
 use super::strings::units_contain_ascii_uppercase;
+use super::strings::units_equal;
 use super::strings::units_equal_ascii;
 use super::strings::units_equal_ascii_lowercased;
 use super::strings::units_start_with_ascii;
@@ -66,6 +66,8 @@ use super::tree_version::bump_dom_tree_version;
 use super::tree_version::dom_tree_version;
 use crate::css::style::dom_inputs;
 use crate::html::reflected_token_lists;
+use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
+use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 
@@ -167,10 +169,26 @@ pub(super) fn synchronize_attribute(
 #[inline(always)]
 fn find_by_qualified_name(main_thread: &mut MainThread<'_>, element: NodeRef, name: LookupName) -> Option<usize> {
     synchronize_attribute(main_thread, element, || name.is_ascii("style"));
-    let core = element.element_core().expect("only an element has attributes");
-    core.attributes()
-        .iter()
-        .position(|attribute| name.matches(attribute.name().as_string().raw_identity()))
+    let attributes = element
+        .element_core()
+        .expect("only an element has attributes")
+        .attributes();
+    let LookupName::Exact(raw) = name else {
+        return attributes
+            .iter()
+            .position(|attribute| name.matches(attribute.name().as_string().raw_identity()));
+    };
+    // OPTIMIZATION: The name looked up is decoded once, rather than for each attribute it is compared with.
+    // SAFETY: The name looked up lives for the lookup.
+    let units = unsafe { ak::utf16_string_units(&raw) };
+    let raw_is_short = is_short_raw(raw);
+    attributes.iter().position(|attribute| {
+        let attribute_name = attribute.name().as_string();
+        let attribute_raw = attribute_name.raw_identity();
+        // NB: The names compare as raw_strings_equal() compares them.
+        attribute_raw == raw
+            || (!(raw_is_short && is_short_raw(attribute_raw)) && units_equal(attribute_name.units(), units))
+    })
 }
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
@@ -198,7 +216,7 @@ pub(super) fn get_an_attribute_by_namespace_and_local_name(
     local_name: BorrowedString,
 ) -> Option<usize> {
     // 1. If namespace is the empty string, then set it to null.
-    let namespace = namespace.filter(|namespace| !units_are_empty(namespace.units()));
+    let namespace = namespace.filter(|namespace| !namespace.units().is_empty());
 
     synchronize_attribute(main_thread, element, || {
         namespace.is_none() && units_equal_ascii(local_name.units(), "style")
@@ -335,13 +353,64 @@ fn append_an_attribute_named(
     handle_attribute_changes(main_thread, element, name, None, Some(new_value.raw_identity()));
 }
 
+/// Appends an attribute named `name`, which the caller holds a reference to, whose value is `value`, to `element`, an
+/// element that the fragment parser just made and has not inserted yet.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-append
+///
+/// NB: The element is new, has no parent, is not connected and has no style node, is not custom, as the fragment
+///     parser makes no custom element and takes no is attribute, and has no Attr nodes, and no script can run until
+///     the parser inserts the nodes it made. So handling the change does what handle_attribute_changes() does, with
+///     these steps left out, as they can do nothing for such an element:
+///     - Moving the element between the entries of its tree's map of elements by ID, which only a connected element
+///       is in, and telling the style engine of the change, which only hears of a connected or styled element.
+///     - Moving the versions of the attributes that the collections read. Those are versions of the node document, but
+///       no collection can be rooted at the new element, so one that could hold it is rooted at a node whose subtree
+///       the element only joins after the change, and then also finds that the children of a node changed: the element
+///       tree version of the document, the generation of the root's children or the node tree version move as the
+///       element joins them.
+///     - Moving the DOM tree version of the element's tree. The element is the root of its tree, which shares its
+///       versions with the other trees whose root is an element of its node document, see tree_version.rs. No one can
+///       have looked at the element's tree yet, and none of the others changed, so no cache needs to find them changed.
+///       Nor would the move change the document's version of its tree positions, which only ever equals a version of
+///       the document's own tree.
+///     The editing history, the mutation record, the custom element reaction and the attribute change steps of the
+///     element, in C++ and in Rust, still run as they do for every element, as do the steps of slots and slottables.
+///     Those of the element's id and classes then set its ID and its classes alone.
+fn append_an_attribute_to_new_element(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: NonNull<QualifiedNameImpl>,
+    value: ak::Utf16String,
+) {
+    debug_assert!(element.parent().is_none() && !element.is_connected());
+    debug_assert!(element.core().style_node_id().is_none());
+
+    // NB: The value is held for the steps, which can take the attribute out of the list.
+    let new_value = value.clone();
+
+    // 1. Append attribute to element's attribute list.
+    // NB: The list takes a reference to the name of its own.
+    // SAFETY: The caller holds a reference to the name's parts.
+    append_to_attribute_list(element, hold_qualified_name(unsafe { name.as_ref() }), value);
+
+    // 2. Set attribute's element to element.
+    // 3. Set attribute's node document to element's node document.
+    // 4. Handle attribute changes for attribute with element, null, and attribute's value.
+    handle_attribute_changes_of(
+        main_thread,
+        element,
+        name,
+        None,
+        Some(new_value.raw_identity()),
+        ChangedElement::NewFromParser,
+    );
+}
+
 /// Appends an attribute named `name` whose value is `value`, whose references pass to the list, to `element`'s attribute
 /// list, and adds its local name to the subtree name filters.
 pub(super) fn append_to_attribute_list(element: NodeRef, name: NonNull<QualifiedNameImpl>, value: ak::Utf16String) {
-    // SAFETY: The list's reference keeps the name's parts, and so its local name, alive.
-    add_to_subtree_name_filter(element, unsafe {
-        name_filter_bit(name.as_ref().local_name().raw_identity())
-    });
+    // SAFETY: The list's reference keeps the name's parts alive.
+    add_to_subtree_name_filter(element, unsafe { name.as_ref() }.local_name_filter_bit());
     let core = element.element_core().expect("only an element has attributes");
     // SAFETY: Nothing borrows an attribute of the list.
     unsafe { core.attribute_list().append(name, value) };
@@ -390,6 +459,30 @@ pub(super) fn handle_attribute_changes(
     old_value: Option<usize>,
     new_value: Option<usize>,
 ) {
+    handle_attribute_changes_of(main_thread, element, name, old_value, new_value, ChangedElement::Any);
+}
+
+/// The element whose attribute changes, which tells handle_attribute_changes_of() which of its steps can do anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangedElement {
+    /// Any element.
+    Any,
+    /// An element that the fragment parser just made and appends an attribute to, see
+    /// append_an_attribute_to_new_element().
+    NewFromParser,
+}
+
+/// https://dom.spec.whatwg.org/#handle-attribute-changes
+/// The caller holds a reference to the parts of the name, and to the values.
+#[inline(always)]
+fn handle_attribute_changes_of(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: NonNull<QualifiedNameImpl>,
+    old_value: Option<usize>,
+    new_value: Option<usize>,
+    changed_element: ChangedElement,
+) {
     let value_changed = match (old_value, new_value) {
         // SAFETY: The caller holds a reference to the values.
         (Some(old_value), Some(new_value)) => !unsafe { raw_strings_equal(old_value, new_value) },
@@ -412,6 +505,13 @@ pub(super) fn handle_attribute_changes(
 
     // SAFETY: The caller holds a reference to the name's parts.
     let parts = unsafe { name.as_ref() };
+    // OPTIMIZATION: The namespace is read and the local name decoded once, for every step below that acts on them.
+    let has_namespace = parts.namespace().is_some();
+    let local_name = parts.local_name().units();
+    let ascii_local_name_without_namespace = match local_name {
+        Utf16StringUnits::Ascii(ascii) if !has_namespace => Some(ascii),
+        _ => None,
+    };
 
     // 1. Queue a mutation record of "attributes" for element with attribute's local name, attribute's namespace,
     //    oldValue, « », « », null, and null.
@@ -432,7 +532,8 @@ pub(super) fn handle_attribute_changes(
 
     // NB: The style engine hears of a change to an attribute of an element that is connected or that it styles, which
     //     the attribute change steps tell it of where they run.
-    let style_engine_hears = element.is_connected() || element.core().style_node_id().is_some();
+    let style_engine_hears =
+        changed_element == ChangedElement::Any && (element.is_connected() || element.core().style_node_id().is_some());
 
     // 3. Run the attribute change steps with element, attribute's local name, oldValue, newValue, and attribute's
     //    namespace.
@@ -440,12 +541,9 @@ pub(super) fn handle_attribute_changes(
     //     connected element whose ID changes also moves between the entries of its tree's map of elements by ID, see
     //     id_map.rs, and the style engine hears of its new ID. All of these happen before C++ hears of the change,
     //     whose steps for the id only tell the other systems keyed by the ID.
-    if value_changed
-        && parts.namespace().is_none()
-        && matches!(parts.local_name().units(), Utf16StringUnits::Ascii(b"id"))
-    {
+    if value_changed && matches!(ascii_local_name_without_namespace, Some(b"id")) {
         let old_id = set_id(element, new_value);
-        if element.is_connected() {
+        if changed_element == ChangedElement::Any && element.is_connected() {
             id_map::element_id_changing(main_thread, element, old_value, new_value);
         }
         // NB: Setting the ID an element already has, as an empty value does where it had none, moves nothing.
@@ -464,15 +562,12 @@ pub(super) fn handle_attribute_changes(
     }
     // NB: So do those that keep the element's classes, see set_classes(), after which the style engine hears of each
     //     class that joined or left them.
-    if value_changed
-        && parts.namespace().is_none()
-        && matches!(parts.local_name().units(), Utf16StringUnits::Ascii(b"class"))
-    {
+    if value_changed && matches!(ascii_local_name_without_namespace, Some(b"class")) {
         if style_engine_hears {
             let core = element.element_core().expect("only an element has classes");
             // SAFETY: Nothing borrows the element's classes across the change.
             let old_classes = unsafe { core.class_names().take() };
-            set_classes(element, new_value);
+            set_classes(main_thread, element, new_value);
             let element_read = element
                 .read(main_thread)
                 .as_element()
@@ -483,21 +578,24 @@ pub(super) fn handle_attribute_changes(
                 hooks::style_engine_staged_first_input(main_thread, element.document());
             }
         } else {
-            set_classes(element, new_value);
+            set_classes(main_thread, element, new_value);
         }
     }
     let class_has_steps = element.class_id().steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0;
-    let has_own_steps = class_has_steps && has_own_cxx_attribute_change_steps(element);
+    let has_own_steps = class_has_steps
+        && has_own_cxx_attribute_change_steps(element, parts, ascii_local_name_without_namespace)
+        && !(changed_element == ChangedElement::NewFromParser
+            && ascii_local_name_without_namespace.is_some_and(|ascii| input_steps_are_left_to_reset(element, ascii)));
     if !style_engine_hears
         && !has_own_steps
-        && parts.namespace().is_none()
-        && run_core_attribute_change_steps(element, parts.local_name().units())
+        && ascii_local_name_without_namespace.is_some_and(|ascii| run_core_attribute_change_steps(element, ascii))
     {
         // NB: These were all the attribute change steps for the change.
     } else if has_attribute_change_steps(
         has_own_steps,
         element.class_id().is_a(NodeClassId::HTMLElement),
-        parts,
+        has_namespace,
+        local_name,
         value_changed,
     ) {
         steps |= ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
@@ -526,7 +624,7 @@ pub(super) fn handle_attribute_changes(
     }
     // NB: The DOMTokenLists of the reflected IDL attributes of an element that keeps them in its rarer extras follow
     //     the changes to the content attributes they reflect.
-    if parts.namespace().is_none()
+    if !has_namespace
         && element
             .element_core()
             .expect("only an element has attributes")
@@ -534,43 +632,53 @@ pub(super) fn handle_attribute_changes(
             & ELEMENT_EXTRA_HAS_REFLECTED_TOKEN_LISTS
             != 0
     {
-        reflected_token_lists::attribute_changed(main_thread, element, parts.local_name().units());
+        reflected_token_lists::attribute_changed(main_thread, element, local_name);
     }
 
     // NB: The attribute change steps of every element that C++ does not run: those of slots and slottables, which
     //     return early where the value stays the same, the collections whose filters read the attribute, and the DOM
     //     tree version.
     if value_changed {
-        let name_steps = match parts.namespace() {
-            None => match parts.local_name().units() {
-                Utf16StringUnits::Ascii(ascii) => local_name_steps(ascii),
-                _ => 0,
-            },
-            Some(_) => 0,
-        };
+        let name_steps = ascii_local_name_without_namespace.map_or(0, local_name_steps);
         if name_steps & LOCAL_NAME_IS_SLOT != 0 {
             slots::run_name_attribute_change_steps(main_thread, element, IsSlotName::No, old_value, new_value);
         } else if name_steps & LOCAL_NAME_IS_NAME != 0 && slots::is_slot(element) {
             slots::run_name_attribute_change_steps(main_thread, element, IsSlotName::Yes, old_value, new_value);
         }
-        let attribute_types = name_steps & LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES;
-        if attribute_types != 0 {
-            collection_attributes_changed(main_thread, element, attribute_types);
+        // NB: See append_an_attribute_to_new_element() for why no collection needs to hear of a change to a new element
+        //     from the parser, and why its tree version stays.
+        if changed_element == ChangedElement::Any {
+            let attribute_types = name_steps & LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES;
+            if attribute_types != 0 {
+                collection_attributes_changed(main_thread, element, attribute_types);
+            }
+            bump_dom_tree_version_for_attribute_change(main_thread, element);
         }
-        bump_dom_tree_version_for_attribute_change(main_thread, element);
     }
 }
 
-/// Answers whether the attribute change steps of every element for a change to its attribute without a namespace whose
-/// local name is `local_name` change only the element's core, which handle_attribute_changes() has already kept. They do
-/// for the element's id, and for its classes where no DOMTokenList reflects them.
+/// Answers whether `element`, a new element from the fragment parser, is an input element whose C++ attribute change
+/// steps for a change to its attribute without a namespace whose local name is the ASCII `local_name` do nothing, as it
+/// leaves them to the reset algorithm that the parser runs once it appended all of its attributes.
+///
+/// NB: While the parser appends the attributes of an input element, HTMLInputElement::attribute_changed() returns early
+///     for the checked and value attributes, and the attribute change steps of HTMLElement and DOM::Element act on
+///     neither name. The rest of DOM::Element::run_attribute_change_steps() tells the style engine of the change, which
+///     can do nothing for an element without a parent or a style node.
 #[inline(always)]
-fn run_core_attribute_change_steps(element: NodeRef, local_name: Utf16StringUnits<'_>) -> bool {
-    let Utf16StringUnits::Ascii(ascii) = local_name else {
-        return false;
-    };
+fn input_steps_are_left_to_reset(element: NodeRef, local_name: &[u8]) -> bool {
+    matches!(local_name, b"checked" | b"value")
+        && element.class_id() == NodeClassId::HTMLInputElement
+        && text_control_core(&element).has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES)
+}
+
+/// Answers whether the attribute change steps of every element for a change to its attribute without a namespace whose
+/// local name is the ASCII `local_name` change only the element's core, which handle_attribute_changes() has already
+/// kept. They do for the element's id, and for its classes where no DOMTokenList reflects them.
+#[inline(always)]
+fn run_core_attribute_change_steps(element: NodeRef, local_name: &[u8]) -> bool {
     let core = element.element_core().expect("only an element has attributes");
-    match ascii {
+    match local_name {
         b"id" => true,
         b"class" => core.extra_flags() & ELEMENT_EXTRA_HAS_CLASS_LIST == 0,
         _ => false,
@@ -595,7 +703,7 @@ fn set_id(element: NodeRef, value: Option<usize>) -> Option<ak::Utf16FlyString> 
     let value = value.map(|value| unsafe { BorrowedString::from_raw(value) });
     // An element's unique identifier (ID) is its id attribute's value, if it has one and its value is not the empty
     // string; otherwise the element has no ID.
-    let id = value.filter(|value| !units_are_empty(value.units())).map(fly_string_of);
+    let id = value.filter(|value| !value.units().is_empty()).map(fly_string_of);
     let core = element.element_core().expect("only an element has an ID");
     // SAFETY: Nothing borrows the element's ID across the change.
     unsafe { core.id_field().replace(id) }
@@ -604,7 +712,7 @@ fn set_id(element: NodeRef, value: Option<usize>) -> Option<ak::Utf16FlyString> 
 /// Sets the element's classes to the tokens of the value `value`, of its class attribute, and adds them to the subtree
 /// name filters.
 /// https://dom.spec.whatwg.org/#concept-class
-fn set_classes(element: NodeRef, value: Option<usize>) {
+fn set_classes(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option<usize>) {
     let classes = element
         .element_core()
         .expect("only an element has classes")
@@ -616,47 +724,203 @@ fn set_classes(element: NodeRef, value: Option<usize>) {
     };
     // SAFETY: The caller borrows the value for the call.
     let value = unsafe { BorrowedString::from_raw(value) };
+
+    // OPTIMIZATION: A value kept in place is a few ASCII code units, and its own interned string, so a value kept in
+    //               place without ASCII whitespace is the element's one class, and needs neither splitting nor a look
+    //               at the classes of the last few values.
+    if is_short_raw(value.raw())
+        && let Utf16StringUnits::Ascii(units) = value.units()
+        && !units.is_empty()
+        && !units
+            .iter()
+            .any(|&unit| matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
+    {
+        // SAFETY: A short string is its own interned string, and owns no storage.
+        let class = unsafe { ak::Utf16FlyString::from_raw_owned(value.raw()) };
+        // SAFETY: The class is a live string.
+        let filter_bit = unsafe { name_filter_bit(class.raw_identity()) };
+        // SAFETY: Nothing borrows the element's classes across the change.
+        unsafe { classes.append(class) };
+        add_to_subtree_name_filter(element, filter_bit);
+        return;
+    }
+
+    // OPTIMIZATION: Markup gives many elements the same class attribute value, so the classes of the last few values
+    //               are kept, and an element with one of those values gets its classes and their filter bits without
+    //               splitting the value, interning each class and hashing it.
+    let filter_bits = parsed_class_values::with(main_thread, |parsed_class_values| {
+        let parsed = parsed_class_values.find(value)?;
+        for class in &parsed.classes {
+            // SAFETY: Nothing borrows the element's classes across the change.
+            unsafe { classes.append(class.clone()) };
+        }
+        Some(parsed.filter_bits)
+    });
+    if let Some(filter_bits) = filter_bits {
+        add_to_subtree_name_filter(element, filter_bits);
+        return;
+    }
+
     let units = value.units();
     let length = match units {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
         Utf16StringUnits::Utf16(units) => units.len(),
     };
-    let unit_at = |index: usize| match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => u16::from(units[index]),
-        Utf16StringUnits::Utf16(units) => units[index],
-    };
-    // https://infra.spec.whatwg.org/#ascii-whitespace
-    let is_ascii_whitespace = |unit: u16| matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20);
 
+    let keeps_classes = length <= MAX_PARSED_CLASS_VALUE_LENGTH;
     let mut filter_bits = 0u64;
+    let mut parsed_classes = Vec::new();
+    let append_class = |start: usize, end: usize| {
+        let class = match units {
+            _ if start == 0 && end == length => fly_string_of(value),
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) if units[start..end].is_ascii() => {
+                // SAFETY: ASCII is UTF-8.
+                ak::Utf16FlyString::from_utf8(unsafe { core::str::from_utf8_unchecked(&units[start..end]) })
+            }
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+                let code_units: Vec<u16> = units[start..end].iter().map(|&unit| u16::from(unit)).collect();
+                ak::Utf16FlyString::from_utf16(&code_units)
+            }
+            Utf16StringUnits::Utf16(units) => ak::Utf16FlyString::from_utf16(&units[start..end]),
+        };
+        // SAFETY: The class is a live string.
+        filter_bits |= unsafe { name_filter_bit(class.raw_identity()) };
+        if keeps_classes {
+            parsed_classes.push(class.clone());
+        }
+        // SAFETY: Nothing borrows the element's classes across the change.
+        unsafe { classes.append(class) };
+    };
+    // OPTIMIZATION: Each storage is split in a loop of its own, rather than telling the storage apart for each code
+    //               unit.
+    match units {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            for_each_ascii_whitespace_separated_token(units, append_class);
+        }
+        Utf16StringUnits::Utf16(units) => for_each_ascii_whitespace_separated_token(units, append_class),
+    }
+    add_to_subtree_name_filter(element, filter_bits);
+    if !parsed_classes.is_empty() {
+        parsed_class_values::with(main_thread, |parsed_class_values| {
+            parsed_class_values.insert(ParsedClassValue {
+                value: value.to_utf16_string(),
+                classes: parsed_classes,
+                filter_bits,
+            });
+        });
+    }
+}
+
+/// The classes of a class attribute value, and their subtree name filter bits.
+struct ParsedClassValue {
+    /// The value, which this holds a reference to, so that no other string can take its raw word while it is kept.
+    value: ak::Utf16String,
+    classes: Vec<ak::Utf16FlyString>,
+    filter_bits: u64,
+}
+
+/// The number of class attribute values whose classes are kept. Markup that repeats a structure, such as the items of
+/// a list, often has a few class values in each repetition.
+const PARSED_CLASS_VALUE_COUNT: usize = 8;
+
+/// The length of the longest class attribute value whose classes are kept, so that the kept values cannot hold on to a
+/// large string after the elements and documents that had it are gone.
+const MAX_PARSED_CLASS_VALUE_LENGTH: usize = 256;
+
+/// The classes of the class attribute values that elements were given last.
+struct ParsedClassValues {
+    entries: [Option<ParsedClassValue>; PARSED_CLASS_VALUE_COUNT],
+    next_index: usize,
+}
+
+impl ParsedClassValues {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; PARSED_CLASS_VALUE_COUNT],
+            next_index: 0,
+        }
+    }
+
+    /// The classes of the value with the code units of `value`, if they are kept.
+    #[inline(always)]
+    fn find(&self, value: BorrowedString) -> Option<&ParsedClassValue> {
+        self.entries.iter().flatten().find(|parsed| {
+            // SAFETY: The entry holds a reference to its value, and the caller borrows `value` for the call.
+            unsafe { raw_strings_equal(parsed.value.raw_identity(), value.raw()) }
+        })
+    }
+
+    /// Keeps `parsed`, in place of the value that was kept the longest.
+    fn insert(&mut self, parsed: ParsedClassValue) {
+        self.entries[self.next_index] = Some(parsed);
+        self.next_index = (self.next_index + 1) % PARSED_CLASS_VALUE_COUNT;
+    }
+}
+
+#[cfg(not(test))]
+mod parsed_class_values {
+    use core::cell::UnsafeCell;
+
+    use super::ParsedClassValues;
+    use crate::stage::MainThread;
+
+    #[repr(transparent)]
+    struct KeptParsedClassValues(UnsafeCell<ParsedClassValues>);
+
+    // SAFETY: Only the main thread reads or writes the values, which every access proves with its token.
+    unsafe impl Sync for KeptParsedClassValues {}
+
+    // NB: A static is never dropped, so the strings it keeps are not released as the process exits, after AK's table
+    //     of interned strings may be gone.
+    static PARSED_CLASS_VALUES: KeptParsedClassValues =
+        KeptParsedClassValues(UnsafeCell::new(ParsedClassValues::new()));
+
+    #[inline(always)]
+    pub(super) fn with<R>(_main_thread: &mut MainThread<'_>, f: impl FnOnce(&mut ParsedClassValues) -> R) -> R {
+        // SAFETY: Only the main thread reaches the values, see KeptParsedClassValues, and nothing else borrows them
+        //         across `f`, which calls into no one who could.
+        f(unsafe { &mut *PARSED_CLASS_VALUES.0.get() })
+    }
+}
+
+// NB: Unit tests run on many threads, each of which stands in for the main thread of its own DOM.
+#[cfg(test)]
+mod parsed_class_values {
+    use core::cell::RefCell;
+
+    use super::ParsedClassValues;
+    use crate::stage::MainThread;
+
+    std::thread_local! {
+        static PARSED_CLASS_VALUES: RefCell<ParsedClassValues> = const { RefCell::new(ParsedClassValues::new()) };
+    }
+
+    pub(super) fn with<R>(_main_thread: &mut MainThread<'_>, f: impl FnOnce(&mut ParsedClassValues) -> R) -> R {
+        PARSED_CLASS_VALUES.with_borrow_mut(f)
+    }
+}
+
+/// Calls `each` with the start and the end of each token of `units` that ASCII whitespace separates, in order.
+/// https://infra.spec.whatwg.org/#split-on-ascii-whitespace
+#[inline(always)]
+fn for_each_ascii_whitespace_separated_token<T: Copy + Into<u16>>(units: &[T], mut each: impl FnMut(usize, usize)) {
+    // https://infra.spec.whatwg.org/#ascii-whitespace
+    let is_ascii_whitespace = |unit: T| {
+        let unit: u16 = unit.into();
+        matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
+    };
     let mut index = 0;
-    while index < length {
-        if is_ascii_whitespace(unit_at(index)) {
+    while index < units.len() {
+        if is_ascii_whitespace(units[index]) {
             index += 1;
             continue;
         }
         let start = index;
-        while index < length && !is_ascii_whitespace(unit_at(index)) {
+        while index < units.len() && !is_ascii_whitespace(units[index]) {
             index += 1;
         }
-        let class = match units {
-            _ if start == 0 && index == length => fly_string_of(value),
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) if units[start..index].is_ascii() => {
-                // SAFETY: ASCII is UTF-8.
-                ak::Utf16FlyString::from_utf8(unsafe { core::str::from_utf8_unchecked(&units[start..index]) })
-            }
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-                let code_units: Vec<u16> = units[start..index].iter().map(|&unit| u16::from(unit)).collect();
-                ak::Utf16FlyString::from_utf16(&code_units)
-            }
-            Utf16StringUnits::Utf16(units) => ak::Utf16FlyString::from_utf16(&units[start..index]),
-        };
-        // SAFETY: The class is a live string.
-        filter_bits |= unsafe { name_filter_bit(class.raw_identity()) };
-        // SAFETY: Nothing borrows the element's classes across the change.
-        unsafe { classes.append(class) };
+        each(start, index);
     }
-    add_to_subtree_name_filter(element, filter_bits);
 }
 
 /// The bit of the subtree name filters for the interned string whose raw word is `name`, as DOM::Element's
@@ -724,31 +988,56 @@ fn bump_dom_tree_version_for_attribute_change(main_thread: &mut MainThread<'_>, 
 }
 
 /// Whether `element`, whose class has attribute change steps, has some in C++ beyond those of every element and every
-/// HTML element: those of its C++ class, which overrides attribute_changed().
+/// HTML element for a change to its attribute named `name`: those of its C++ class, which overrides
+/// attribute_changed(), for every attribute in a namespace and for those whose local names the class may act on.
+/// `ascii_local_name_without_namespace` is the local name of an attribute without a namespace whose local name is ASCII.
 #[inline(always)]
-fn has_own_cxx_attribute_change_steps(element: NodeRef) -> bool {
-    element.class_id().cxx_steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS != 0
+fn has_own_cxx_attribute_change_steps(
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    ascii_local_name_without_namespace: Option<&[u8]>,
+) -> bool {
+    let class_id = element.class_id();
+    if class_id.cxx_steps() & NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS == 0 {
+        return false;
+    }
+    if name.namespace().is_some() {
+        return true;
+    }
+    // OPTIMIZATION: A class that lists the local names its steps act on has the subtree name filter bits of those
+    //               names, so a change to an attribute whose bit it lacks skips the steps of the class, which do
+    //               nothing for it. Those of every element and every HTML element still run for it where they act on
+    //               it.
+    let mask = class_id.cxx_attribute_change_name_mask();
+    if mask & name.local_name_filter_bit() == 0 {
+        return false;
+    }
+    // OPTIMIZATION: No class lists the id or class attribute, which NodeClassSteps.cpp asserts, so a class that lists
+    //               names, whose mask is not every bit, has no steps of its own for those, even where the bit of one
+    //               of its names is that of id or class, as the bit of type is that of class.
+    !(mask != u64::MAX && matches!(ascii_local_name_without_namespace, Some(b"id" | b"class")))
 }
 
-/// Whether the attribute change steps for a change to the attribute named `name` of an element, which changes its
-/// value where `value_changed` says so, do anything, which they do in C++: those of the element itself where
-/// `has_own_steps` says it has some, and those that every element, and every HTML element where `is_html_element` says
-/// it is one, has for the names they act on.
+/// Whether the attribute change steps for a change to the attribute of an element whose local name is `local_name`, in
+/// a namespace where `has_namespace` says so, which changes its value where `value_changed` says so, do anything, which
+/// they do in C++: those of the element itself where `has_own_steps` says it has some, and those that every element,
+/// and every HTML element where `is_html_element` says it is one, has for the names they act on.
 #[inline(always)]
 fn has_attribute_change_steps(
     has_own_steps: bool,
     is_html_element: bool,
-    name: &QualifiedNameImpl,
+    has_namespace: bool,
+    local_name: Utf16StringUnits<'_>,
     value_changed: bool,
 ) -> bool {
     if has_own_steps {
         return true;
     }
     // NB: Every namespaced attribute's change runs in C++, which xml:lang's needs.
-    if name.namespace().is_some() {
+    if has_namespace {
         return true;
     }
-    has_base_attribute_change_steps(name.local_name().units(), is_html_element, value_changed)
+    has_base_attribute_change_steps(local_name, is_html_element, value_changed)
 }
 
 /// Whether the attribute change steps of every element, or of every HTML element where `is_html_element` says so, do
@@ -1090,6 +1379,52 @@ pub unsafe extern "C" fn rust_dom_append_an_attribute(
     let name = hold_qualified_name(unsafe { name.as_ref() });
     append_an_attribute_named(&mut main_thread, element, name, value);
     release_qualified_name(&mut main_thread, name);
+}
+
+/// "Append an attribute" for each of the `count` attributes whose names are at `names` and whose values are the strings
+/// that the raw words at `values` give references to, which pass to the call, in order, and `element`, which the
+/// fragment parser just made and has not inserted yet, for the parser.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-append
+///
+/// # Safety
+///
+/// The element must be live, new, without a parent, not connected, without a style node, without attributes and not
+/// custom, `names` and `values` must each point to `count` entries, each name the parts of a live qualified name, which
+/// the caller holds a reference to for the call, and each value a reference to a string, and the call must be made on
+/// the main thread, where no script can run until the parser inserts the element.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_attributes_to_new_element(
+    element: &NodeCell,
+    names: *const *mut QualifiedNameImpl,
+    values: *const usize,
+    count: usize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // SAFETY: The caller passes `count` names and values.
+    let (names, values) = unsafe {
+        (
+            ak::slice_from_raw_parts(names, count),
+            ak::slice_from_raw_parts(values, count),
+        )
+    };
+    // OPTIMIZATION: The parser hands over all of the attributes of the element in one call, so its list is made with
+    //               room for them at once.
+    element
+        .element_core()
+        .expect("only an element has attributes")
+        .attribute_list()
+        .reserve(count);
+    for (&name, &value) in names.iter().zip(values) {
+        let name = NonNull::new(name).expect("a qualified name is never null");
+        // SAFETY: The caller passes its reference to the value.
+        let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+        // NB: Unlike rust_dom_append_an_attribute(), this takes no reference to the name for the steps, as no script
+        //     runs that could drop the caller's.
+        append_an_attribute_to_new_element(&mut main_thread, element, name, value);
+    }
 }
 
 /// Makes room in `element`'s attribute list for `capacity` attributes, for the C++ that creates elements with as many.

@@ -46,7 +46,7 @@ namespace Web::HTML {
 
 FormAssociatedElement::FACERareData& FormAssociatedElement::ensure_face_rare_data()
 {
-    auto& face_rare_data = ensure_form_associated_rare_data().face_rare_data;
+    auto& face_rare_data = form_associated_element_to_html_element().ensure_form_associated_rare_data().face_rare_data;
     if (!face_rare_data)
         face_rare_data = make<FACERareData>();
     return *face_rare_data;
@@ -55,7 +55,7 @@ FormAssociatedElement::FACERareData& FormAssociatedElement::ensure_face_rare_dat
 FormAssociatedElement::FACERareData const& FormAssociatedElement::face_rare_data() const
 {
     static NeverDestroyed<FACERareData> empty_data;
-    auto const* rare_data = form_associated_rare_data();
+    auto const* rare_data = form_associated_element_to_html_element().form_associated_rare_data();
     return rare_data && rare_data->face_rare_data ? *rare_data->face_rare_data : *empty_data;
 }
 
@@ -109,12 +109,29 @@ bool FormAssociatedElement::is_submit_button() const
     return DOM::RustFFI::rust_html_is_submit_button(&form_associated_element_to_html_element());
 }
 
-// https://w3c.github.io/webdriver/#dfn-clear-algorithm
-// NB: libweb_rust runs the clear algorithm of a class that has one in Rust, or else the reset algorithm, which the
-//     class defines in either language, see Rust/src/html/form_controls.rs.
+HTMLElement& FormAssociatedElement::form_associated_element_to_html_element()
+{
+    return static_cast<HTMLElement&>(*this);
+}
+
+Utf16String FormAssociatedElement::form_value() const
+{
+    return form_associated_element_to_html_element().form_value();
+}
+
+Optional<Utf16String> FormAssociatedElement::optional_value() const
+{
+    return form_associated_element_to_html_element().optional_value();
+}
+
 void FormAssociatedElement::clear_algorithm()
 {
-    DOM::RustFFI::rust_html_run_clear_algorithm(&form_associated_element_to_html_element());
+    form_associated_element_to_html_element().clear_algorithm();
+}
+
+bool FormAssociatedElement::is_mutable() const
+{
+    return form_associated_element_to_html_element().is_mutable();
 }
 
 bool FormAssociatedElement::is_candidate_for_constraint_validation() const
@@ -174,7 +191,7 @@ void FormAssociatedElement::set_face_state(Badge<ElementInternals>, FACESubmissi
     ensure_face_rare_data().state = value;
 }
 
-void FormAssociatedElement::RareData::visit_edges(JS::Cell::Visitor& visitor)
+void FormAssociatedElement::RareData::visit_edges(GC::Cell::Visitor& visitor)
 {
     if (!face_rare_data)
         return;
@@ -227,7 +244,7 @@ void FormAssociatedTextControlElement::relevant_value_was_changed()
     DOM::RustFFI::rust_html_text_control_relevant_value_was_changed(&text_control_to_html_element());
 }
 
-void FormAssociatedTextControlElement::visit_edges(JS::Cell::Visitor& visitor)
+void FormAssociatedTextControlElement::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_text_node);
 }
@@ -308,6 +325,38 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
         return;
     }
     VERIFY_NOT_REACHED();
+}
+
+void FormAssociatedTextControlElement::user_interacted_with_web_authentication_field()
+{
+    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, true);
+    if (!DOM::RustFFI::rust_html_autocomplete_credential_type_is_webauthn(&text_control_to_html_element()))
+        return;
+    auto& document = text_control_to_html_element().document();
+    document.page().client().page_did_focus_web_authentication_field(document.id());
+}
+
+void FormAssociatedTextControlElement::web_authentication_field_received_focus(FocusTrigger trigger)
+{
+    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, false);
+    // NB: Only on focus that the user gave with the pointer or the keyboard. A page can focus a control in many ways
+    //     without the user, such as with autofocus, with a fragment or with the activation of a label.
+    if (trigger == FocusTrigger::Click || trigger == FocusTrigger::Key)
+        user_interacted_with_web_authentication_field();
+}
+
+void FormAssociatedTextControlElement::conditional_web_authentication_request_started()
+{
+    // NB: A page can start its request when the user is already in the control, such as from the focus event. The
+    //     browser process heard of the focus before it had a request to offer credentials for, so it hears again.
+    if (has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS))
+        user_interacted_with_web_authentication_field();
+}
+
+void FormAssociatedTextControlElement::user_typed_in_web_authentication_field()
+{
+    if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS))
+        user_interacted_with_web_authentication_field();
 }
 
 Optional<CSSPixels> FormAssociatedTextControlElement::line_move_inline_coordinate() const
@@ -836,7 +885,7 @@ GC::Ptr<DOM::Position> FormAssociatedTextControlElement::cursor_position() const
     return DOM::Position::create(const_cast<DOM::Text&>(*node), m_text_control_core.selection_start, selection_end_affinity());
 }
 
-GC::Ref<JS::Cell> FormAssociatedTextControlElement::as_cell()
+GC::Ref<GC::Cell> FormAssociatedTextControlElement::as_cell()
 {
     return text_control_to_html_element();
 }

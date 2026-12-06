@@ -429,7 +429,6 @@ struct ParsingParams;
 
 namespace Web::DOM {
 
-class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
@@ -799,7 +798,6 @@ struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
 struct SourceSnapshotParams;
-struct ToggleTaskTracker;
 
 }
 
@@ -987,7 +985,6 @@ namespace Web::Streams {
 class ReadableStream;
 class ReadableStreamDefaultReader;
 class ReadRequest;
-class TransformStream;
 class WritableStream;
 
 }
@@ -1127,7 +1124,6 @@ namespace Web::WebIDL {
 
 class CallbackType;
 class DOMException;
-class ObservableArray;
 
 template<typename ValueType>
 class ExceptionOr;

@@ -54,8 +54,8 @@ use super::node_core::NodeCore;
 use super::node_core::NodeMember;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
-use super::node_core::ParentNodeCore;
 use super::node_core::ProcessingInstructionCore;
+use super::node_core::TreeVersions;
 use super::node_objects::DocumentTypeObject;
 use super::node_objects::ProcessingInstructionObject;
 use super::prefix::AttrPrefix;
@@ -64,9 +64,7 @@ use super::prefix::DocumentPrefix;
 use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
-use super::prefix::ParentNodePrefix;
 use super::prefix::ShadowRootPrefix;
-use super::prefix::TextPrefix;
 use super::prefix::prefix_of;
 use super::slots::ShadowRootCore;
 use super::slots::SlotCore;
@@ -387,18 +385,22 @@ impl NodeRef {
         })
     }
 
-    /// The core of a ParentNode, an element, a document or a DocumentFragment, read for as long as the reference is
-    /// borrowed, during which nothing may call into C++, or none for any other node.
+    /// The version counters of the tree a document or a DocumentFragment heads, read for as long as the reference is
+    /// borrowed, during which nothing may call into C++, or none for any other node, see tree_version.rs.
     #[inline(always)]
-    pub(super) fn parent_node_core(&self) -> Option<&ParentNodeCore> {
-        if !matches!(
-            self.node_type(),
-            NodeType::ELEMENT_NODE | NodeType::DOCUMENT_NODE | NodeType::DOCUMENT_FRAGMENT_NODE
-        ) {
-            return None;
+    pub(super) fn tree_versions(&self) -> Option<&TreeVersions> {
+        match self.node_type() {
+            NodeType::DOCUMENT_NODE => {
+                // SAFETY: Every document starts with a DocumentPrefix, which Document.cpp asserts.
+                Some(&unsafe { prefix_of::<DocumentPrefix, _>(self.pinned_cell()) }.tree_versions)
+            }
+            NodeType::DOCUMENT_FRAGMENT_NODE => {
+                // SAFETY: Every DocumentFragment starts with a DocumentFragmentPrefix, which DocumentFragment.cpp
+                //         asserts.
+                Some(&unsafe { prefix_of::<DocumentFragmentPrefix, _>(self.pinned_cell()) }.tree_versions)
+            }
+            _ => None,
         }
-        // SAFETY: Every ParentNode starts with a ParentNodePrefix, which ParentNode.cpp asserts.
-        Some(&unsafe { prefix_of::<ParentNodePrefix, _>(self.pinned_cell()) }.core)
     }
 
     /// The core of the node's node document, read for as long as the reference is borrowed, during which nothing may
@@ -426,20 +428,16 @@ impl NodeRef {
         Self::follow(self.element_core()?.shadow_root())
     }
 
-    /// The assigned slot of a slottable, an element or a Text node, which DOM::Element and DOM::Text keep in their
-    /// cores, or none for any other node.
+    /// The assigned slot of a slottable, an element or a Text node, which DOM::Element keeps in its core and DOM::Text in
+    /// the core in its rare data, or none for any other node.
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
     pub fn assigned_slot(self) -> Option<NodeRef> {
         match self.node_type() {
             NodeType::ELEMENT_NODE => Self::follow(self.element_core()?.assigned_slot()),
             NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE => {
-                // SAFETY: Every Text node starts with a TextPrefix, which Text.cpp asserts.
-                Self::follow(
-                    unsafe { prefix_of::<TextPrefix, _>(self.pinned_cell()) }
-                        .core
-                        .assigned_slot(),
-                )
+                // SAFETY: The node is a Text node.
+                Self::follow(unsafe { self.rare_data().text_core() }?.assigned_slot())
             }
             _ => None,
         }

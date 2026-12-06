@@ -24,13 +24,13 @@ use libweb_rust::dom::bindings::HookException;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, UsvString};
 use crate::bindings::conversions::{window_proxy_from_object, window_proxy_in_realm};
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::{DomEventTarget, WindowOrRemoteWindow};
-use crate::bindings::dom_node::{DomNode, hook_exception};
+use crate::bindings::dom_node::{DomNode, hook_exception, wrap_wrappable};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::cell_from_abi;
 use crate::bindings::interface::{Interface, Ref, implementation_of, with_temporary_execution_context_and_callbacks};
+use crate::bindings::interface::{cell_from_abi, report_an_exception, wrap};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
@@ -49,6 +49,7 @@ use crate::html::window_or_worker_global_scope::{
     GlobalScopeBoolean, GlobalScopeObject, GlobalScopeString, global_scope_boolean, global_scope_object,
     global_scope_string,
 };
+use crate::request_idle_callback::idle_deadline::IdleDeadline;
 use crate::request_idle_callback::idle_request::IdleRequestOptions;
 use crate::selection::selection::Selection;
 
@@ -863,8 +864,7 @@ pub(crate) struct WindowPostMessageOptions<'vm> {
     pub(crate) target_origin: UsvString,
 }
 
-/// The values of a Window, or of the RemoteWindow that stands for one, that web_html_window_cross_origin_value()
-/// reads, which cross-origin access allows.
+/// The values of a Window, or of the RemoteWindow that stands for one, that cross-origin access allows.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum WindowCrossOriginValue {
@@ -890,12 +890,18 @@ enum WindowCrossOriginSteps {
 }
 
 unsafe extern "C" {
-    fn web_html_window_cross_origin_value(
+    fn web_html_window_cross_origin_window_proxy(
         window: *mut c_void,
         remote_window: *mut c_void,
         realm: *mut c_void,
         which: WindowCrossOriginValue,
-    ) -> Value;
+    ) -> *mut JSObject;
+    fn web_html_window_cross_origin_location(window: *mut c_void, remote_window: *mut c_void) -> *mut c_void;
+    fn web_html_window_cross_origin_number(
+        window: *mut c_void,
+        remote_window: *mut c_void,
+        which: WindowCrossOriginValue,
+    ) -> u32;
     fn web_html_window_cross_origin_steps(
         window: *mut c_void,
         remote_window: *mut c_void,
@@ -919,8 +925,36 @@ fn cross_origin_value(
     which: WindowCrossOriginValue,
 ) -> WebIdlResult<Value> {
     let (window, remote_window) = this.to_abi();
-    // SAFETY: The Window or the RemoteWindow and the realm are live.
-    Ok(unsafe { web_html_window_cross_origin_value(window, remote_window, cx.realm().as_ptr().cast(), which) })
+    match which {
+        WindowCrossOriginValue::Location => {
+            // SAFETY: The Window or the RemoteWindow is live, and LibWeb returns the cell of its live Location, a
+            //         Bindings::GCAllocatedWrappable.
+            let location = unsafe { web_html_window_cross_origin_location(window, remote_window) };
+            let location = NonNull::new(location).expect("a Window has a Location");
+            // SAFETY: As above.
+            Ok(Value::from_object(unsafe { wrap_wrappable(cx, location) }))
+        }
+        WindowCrossOriginValue::Closed | WindowCrossOriginValue::Length => {
+            // SAFETY: The Window or the RemoteWindow is live.
+            let number = unsafe { web_html_window_cross_origin_number(window, remote_window, which) };
+            if matches!(which, WindowCrossOriginValue::Closed) {
+                return Ok(Value::from_bool(number != 0));
+            }
+            Ok(Value::from_f64(f64::from(number)))
+        }
+        _ => {
+            // SAFETY: The Window or the RemoteWindow and the realm are live, and LibWeb returns null or the live object
+            //         of a WindowProxy.
+            let object = unsafe {
+                web_html_window_cross_origin_window_proxy(window, remote_window, cx.realm().as_ptr().cast(), which)
+            };
+            if object.is_null() {
+                return Ok(Value::NULL);
+            }
+            // SAFETY: As above.
+            Ok(Value::from_object(unsafe { object_from_abi(object) }))
+        }
+    }
 }
 
 fn cross_origin_steps(this: &WindowOrRemoteWindow, which: WindowCrossOriginSteps) -> WebIdlResult<()> {
@@ -1095,4 +1129,27 @@ pub(crate) fn get_computed_style(
             pseudo_elt.as_ref().map_or(0, Utf16String::raw_identity),
         ))
     })
+}
+
+/// Invokes the idle request callback of requestIdleCallback() with the wrapper of the deadline in the realm of the
+/// callback function, and reports what it throws to the console of the relevant realm of the Window.
+///
+/// # Safety
+///
+/// `deadline` must be the live cell of an IdleDeadline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_invoke_idle_request_callback(
+    callback: &LentCppCell<cpp_class::CallbackType>,
+    deadline: NonNull<c_void>,
+    window: &LentCppCell<cpp_class::Window>,
+) {
+    let vm = Vm::of_this_thread();
+    let callback = CallbackFunction::from_lent(callback);
+    let callback_realm = callback.callback_realm();
+    // SAFETY: Guaranteed by the caller.
+    let deadline = unsafe { cell_from_abi::<IdleDeadline>(deadline.as_ptr()) };
+    let deadline = wrap(&CallContext::new(vm, callback_realm), deadline);
+    if let Err(error) = callback.invoke(vm, None, &[Value::from_object(deadline)]) {
+        report_an_exception(CppWindow::from_lent(window).realm(), error.value());
+    }
 }

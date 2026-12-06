@@ -9,13 +9,10 @@ set(SOURCES
     ARIA/AttributeNames.cpp
     ARIA/ReflectedElementsBindingsExports.cpp
     ARIA/Roles.cpp
-    Bindings/AudioConstructor.cpp
     Bindings/HostDefined.cpp
-    Bindings/ImageConstructor.cpp
     Bindings/InterfaceObject.cpp
     Bindings/Intrinsics.cpp
     Bindings/MainThreadVM.cpp
-    Bindings/OptionConstructor.cpp
     Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
@@ -32,7 +29,6 @@ set(SOURCES
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
-    ContentSecurityPolicy/Directives/WebRTCIntegration.cpp
     ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
     ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
@@ -144,7 +140,6 @@ set(SOURCES
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     CSS/VisualViewport.cpp
-    DOM/AbortController.cpp
     DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
@@ -283,7 +278,6 @@ set(SOURCES
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
-    HTML/AutocompleteElement.cpp
     HTML/AutoplaySettings.cpp
     HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
@@ -575,8 +569,6 @@ set(SOURCES
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
-    Streams/TransformStream.cpp
-    Streams/WritableStream.cpp
     SVG/AttributeNames.cpp
     SVG/AttributeParsing.cpp
     SVG/Path.cpp
@@ -716,7 +708,6 @@ set(SOURCES
     WebIDL/AbstractOperations.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
-    WebIDL/ObservableArray.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
     WebRTC/RTCCertificate.cpp

@@ -15,13 +15,14 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    ArrayBuffer, AsSharedMemory, Gc, NO_DESCRIPTOR, Object, RawDescriptor, Realm, Throw, Value, raw_descriptor,
+    ArrayBuffer, AsSharedMemory, Gc, NO_DESCRIPTOR, Object, RawDescriptor, Realm, Throw, Value, Vm, raw_descriptor,
     release_stores_of_lost_messages,
 };
 
 use crate::bindings::Exception;
-use crate::bindings::services::web_bindings_create_dom_exception;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::html::structured_serialize::message_record::SharedMemory;
+use crate::webidl::dom_exception::{self, DOMExceptionFields};
 
 unsafe extern "C" {
     fn web_structured_serialize_set_ipc_record(
@@ -40,7 +41,6 @@ unsafe extern "C" {
 
     fn web_structured_serialize_current_settings_object_agent_cluster(agent_cluster: &mut u64) -> bool;
     fn web_structured_serialize_current_settings_object_cross_origin_isolated_capability() -> bool;
-    fn web_structured_serialize_realm_agent_cluster(realm: *mut c_void, agent_cluster: &mut u64) -> bool;
 
     fn web_structured_serialize_cpp_interface_name(object: *mut c_void, interface_name: &mut u16) -> bool;
 
@@ -203,18 +203,11 @@ pub(crate) fn gather_image_bitmap_pixels(
 /// NB: `_reason` tells readers of the caller what is wrong with the record. Scripts see the same message for every
 ///     record that is rejected.
 pub(crate) fn data_clone_error_from_serialization_error(realm: Gc<Realm>, _reason: &str) -> Exception {
-    let message = ak::Utf16String::from_ascii(b"Unable to process structured serialized data");
-    // SAFETY: The realm is live, and the name and the message are lent for the call.
-    let exception = unsafe {
-        web_bindings_create_dom_exception(
-            realm.as_ptr().cast(),
-            ak::Span::new(b"DataCloneError"),
-            message.raw_identity(),
-        )
+    let fields = DOMExceptionFields {
+        name: ak::Utf16String::from_ascii(b"DataCloneError"),
+        message: ak::Utf16String::from_ascii(b"Unable to process structured serialized data"),
     };
-    let exception = NonNull::new(exception.cast::<Object>()).expect("LibWeb returns the DOMException");
-    // SAFETY: LibWeb returns a live wrapper.
-    Exception::Thrown(Throw::new(Value::from_object(unsafe { Gc::from_non_null(exception) })))
+    Exception::Thrown(Throw::new(Value::from_object(dom_exception::create(realm, &fields))))
 }
 
 /// The agent cluster of the current settings object, if it has one.
@@ -233,10 +226,7 @@ pub(crate) fn current_settings_object_cross_origin_isolated_capability() -> bool
 
 /// The agent cluster of the environment settings object of the realm, if it has one.
 pub(crate) fn realm_agent_cluster(realm: Gc<Realm>) -> Option<u64> {
-    let mut agent_cluster = 0;
-    // SAFETY: The realm is live.
-    unsafe { web_structured_serialize_realm_agent_cluster(realm.as_ptr().cast(), &mut agent_cluster) }
-        .then_some(agent_cluster)
+    settings_object_of_realm(Vm::of_this_thread(), realm).agent_cluster()
 }
 
 /// The primary interface of a C++ implementation object, if the object wraps one.

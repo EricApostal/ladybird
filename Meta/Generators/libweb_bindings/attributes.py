@@ -148,7 +148,7 @@ def define_the_attributes(
                 wrap_with_extended_attribute_exposure_checks(
                     includes,
                     attribute.extended_attributes,
-                    f"    {rust_member_definition_entry_point(interface, attribute)}(&vm, &realm, &object);\n",
+                    f"    {rust_member_definition_entry_point(interface, attribute)}(&realm, &object);\n",
                     f"{interface.name}.{attribute.name}",
                 )
             )
@@ -156,7 +156,7 @@ def define_the_attributes(
         if is_reflected_in_rust(interface, attribute, context):
             # NB: The Rust bindings reflect the content attribute, and define the attribute by its number.
             number = reflected_attribute_number(interface, attribute, context)
-            out.write(f"    {DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT}(&vm, &realm, &object, {number});\n")
+            out.write(f"    {DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT}(&realm, &object, {number});\n")
             continue
         if is_event_handler_in_rust(interface, attribute, context):
             # NB: The Rust bindings implement the event handler IDL attribute, and define it by its number.
@@ -199,7 +199,7 @@ def define_the_attributes(
         if "LegacyUnforgeable" in attribute.extended_attributes:
             includes.add("LibWeb/Bindings/Intrinsics.h")
             definition.write(
-                f"    auto {native_getter_name} = host_defined_intrinsics(realm).ensure_web_unforgeable_function(interface_name, {cpp_name}_id, {getter_name}, UnforgeableKey::Type::Getter);\n"
+                f"    auto {native_getter_name} = ensure_web_unforgeable_function(realm, interface_name, {cpp_name}_id, {getter_name}, UnforgeableFunctionType::Getter);\n"
             )
         elif "DirectGetter" in attribute.extended_attributes:
             direct_getter_field = attribute.extended_attributes.get("DirectGetter") or idl_identifier_cpp_name(
@@ -232,7 +232,7 @@ def define_the_attributes(
             if "LegacyUnforgeable" in attribute.extended_attributes:
                 includes.add("LibWeb/Bindings/Intrinsics.h")
                 definition.write(
-                    f"    auto {native_setter_name} = host_defined_intrinsics(realm).ensure_web_unforgeable_function(interface_name, {cpp_name}_id, {setter_name}, UnforgeableKey::Type::Setter);\n"
+                    f"    auto {native_setter_name} = ensure_web_unforgeable_function(realm, interface_name, {cpp_name}_id, {setter_name}, UnforgeableFunctionType::Setter);\n"
                 )
             else:
                 definition.write(

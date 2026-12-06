@@ -74,7 +74,6 @@
 #include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
-#include <LibWeb/Streams/TransformStream.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
@@ -84,61 +83,11 @@
 
 namespace Web::Fetch::Fetching {
 
-// AD-HOC: Reads one chunk of a response body's readable byte stream and forwards it into another readable byte stream,
-//         running processResponseEndOfBody once the stream has no more chunks. See finish_fetch_response_handover().
-class ResponseBodyForwardingReadRequest final : public Streams::ReadRequest {
-    GC_CELL(ResponseBodyForwardingReadRequest, Streams::ReadRequest);
-    GC_DECLARE_ALLOCATOR(ResponseBodyForwardingReadRequest);
+extern "C" {
 
-public:
-    ResponseBodyForwardingReadRequest(GC::Ref<Streams::ReadableStream> destination, GC::Ref<WebIDL::Promise> pull_promise, GC::Ref<GC::Function<void()>> process_response_end_of_body)
-        : m_destination(destination)
-        , m_pull_promise(pull_promise)
-        , m_process_response_end_of_body(process_response_end_of_body)
-    {
-    }
-
-    virtual void on_chunk(JS::Value chunk) override
-    {
-        if (m_destination->enqueue(chunk).is_error())
-            m_destination->error(JS::TypeError::create(WebIDL::promise_realm(*m_pull_promise), "Response body chunk could not be enqueued"sv));
-        WebIDL::resolve_promise(*m_pull_promise);
-    }
-
-    virtual void on_close() override
-    {
-        // NB: Canceling the destination cancels the source, which closes this read request. As with a TransformStream
-        //     whose readable side is canceled, processResponseEndOfBody does not run then.
-        if (m_destination->is_readable()) {
-            // NB: Like the flush algorithm of a TransformStream, run processResponseEndOfBody before the stream closes,
-            //     so that it runs before anything that waits for the stream to close.
-            m_process_response_end_of_body->function()();
-            m_destination->close();
-        }
-        WebIDL::resolve_promise(*m_pull_promise);
-    }
-
-    virtual void on_error(JS::Value error) override
-    {
-        m_destination->error(error);
-        WebIDL::resolve_promise(*m_pull_promise);
-    }
-
-private:
-    virtual void visit_edges(Visitor& visitor) override
-    {
-        Base::visit_edges(visitor);
-        visitor.visit(m_destination);
-        visitor.visit(m_pull_promise);
-        visitor.visit(m_process_response_end_of_body);
-    }
-
-    GC::Ref<Streams::ReadableStream> m_destination;
-    GC::Ref<WebIDL::Promise> m_pull_promise;
-    GC::Ref<GC::Function<void()>> m_process_response_end_of_body;
-};
-
-GC_DEFINE_ALLOCATOR(ResponseBodyForwardingReadRequest);
+// Defined in Bindings/Rust/src/fetch/fetching.rs.
+void* web_fetch_response_body_stream_for_consumer(void* realm, Streams::ReadableStream* stream, GC::Function<void()>* process_response_end_of_body);
+}
 
 // The view of the body of response, which takes the channel the body's bytes arrive through.
 static GC::Ptr<Infrastructure::Body> create_body_view(JS::Realm& realm, Infrastructure::Response& response)
@@ -187,8 +136,8 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
         // AD-HOC: A client another process hosts has its global object there, so the fetch's tasks run in the realm
         //         that started it.
         task_destination = client->visit(
-            [](GC::Ref<HTML::EnvironmentSettingsObject> const& settings_object) { return GC::Ref { settings_object->global_object() }; },
-            [&](NonnullRefPtr<HTML::RemoteEnvironmentSettings const> const&) { return GC::Ref { realm.global_object() }; });
+            [](GC::Ref<HTML::EnvironmentSettingsObject> const& settings_object) { return settings_object; },
+            [&](NonnullRefPtr<HTML::RemoteEnvironmentSettings const> const&) { return GC::Ref { HTML::principal_realm_settings_object(realm) }; });
 
         // 2. Set crossOriginIsolatedCapability to request’s client’s cross-origin isolated capability.
         cross_origin_isolated_capability = request.client_snapshot()->cross_origin_isolated_capability;
@@ -346,7 +295,7 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
         begin_rendering_pending_operation(controller.ptr(), client_window->associated_document(), RenderingPendingReason::ResourceFetchesInFlight);
 
     // 17. Run main fetch given fetchParams.
-    main_fetch(fetch_params, ContentSecurityPolicy::violation_reporter_for_request(realm, request), agent.fetch_executor->known_hsts_host_provider());
+    main_fetch(fetch_params, ContentSecurityPolicy::violation_reporter_for_request(HTML::principal_realm_settings_object(realm), request), agent.fetch_executor->known_hsts_host_provider());
 
     // 18. Return fetchParams’s controller.
     return controller;
@@ -522,7 +471,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
     auto setup_report_timing_steps = GC::create_function(GC::Heap::the(), GC::captures(response_view->record(), request, controller, agent_timing_info, timing_reported), [](auto& response, auto& request, auto& controller, auto& timing_info, auto& timing_reported, HighResolutionTime::DOMHighResTimeStamp unsafe_end_time) {
         // 2. Set fetchParams’s controller’s report timing steps to the following steps given a global object global:
         NonnullRefPtr control_block = controller->control_block();
-        controller->set_report_timing_steps(GC::create_function(GC::Heap::the(), GC::captures(response, request, control_block, timing_info, unsafe_end_time, timing_reported), [](auto& response, auto& request, auto& control_block, auto& timing_info, auto& unsafe_end_time, auto& timing_reported, JS::Object& global) {
+        controller->set_report_timing_steps(GC::create_function(GC::Heap::the(), GC::captures(response, request, control_block, timing_info, unsafe_end_time, timing_reported), [](auto& response, auto& request, auto& control_block, auto& timing_info, auto& unsafe_end_time, auto& timing_reported, HTML::EnvironmentSettingsObject& global_settings_object) {
             // NB: Network completion and consuming the response body can both request a timing report.
             if (timing_reported->value())
                 return;
@@ -578,7 +527,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
             //    request’s URL, request’s initiator type, global, cacheState, bodyInfo, and responseStatus.
             if (request->initiator_type().has_value()) {
                 auto initiator_type = Infrastructure::initiator_type_to_string(request->initiator_type().value());
-                ResourceTiming::mark_resource_timing(timing_info, utf16_string_from_url_ascii(request->url().serialize()), initiator_type, global, cache_state, body_info, response_status);
+                ResourceTiming::mark_resource_timing(timing_info, utf16_string_from_url_ascii(request->url().serialize()), initiator_type, global_settings_object, cache_state, body_info, response_status);
             }
         }));
     });
@@ -592,15 +541,15 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         //         entry for a preloaded resource and its consumer.
         // AD-HOC: The global object of a client another process hosts is in that process, so the fetch reports its
         //         timing to the global object of the realm that started it.
-        auto const* task_destination_global_object = controller->task_destination().get_pointer<GC::Ref<JS::Object>>();
-        if (task_destination_global_object != nullptr && request->initiator_type().has_value() && !controller->preload_reports_timing()) {
+        auto const* task_destination_settings_object = controller->task_destination().get_pointer<GC::Ref<HTML::EnvironmentSettingsObject>>();
+        if (task_destination_settings_object != nullptr && request->initiator_type().has_value() && !controller->preload_reports_timing()) {
             auto client = resolve_fetch_client(request);
             auto client_global_is_task_destination = client.has_value()
                 && client->visit(
-                    [&](GC::Ref<HTML::EnvironmentSettingsObject> const& settings_object) { return &settings_object->global_object() == task_destination_global_object->ptr(); },
+                    [&](GC::Ref<HTML::EnvironmentSettingsObject> const& settings_object) { return settings_object == *task_destination_settings_object; },
                     [](NonnullRefPtr<HTML::RemoteEnvironmentSettings const> const&) { return true; });
             if (client_global_is_task_destination)
-                controller->report_timing(**task_destination_global_object);
+                controller->report_timing(**task_destination_settings_object);
         }
     });
 
@@ -709,54 +658,13 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         switch (body_intent) {
         case Engine::BodyIntent::DeliverStreamToConsumerAgent:
         case Engine::BodyIntent::ConsumeForCallback: {
-            HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-
-            // AD-HOC: Piping a readable byte stream through a TransformStream results in a stream without byte reading
-            //         support, which can no longer be read with a BYOB reader. Response bodies remain readable byte streams
-            //         in other engines, so forward the chunks of such a stream into a new readable byte stream instead, and
-            //         run processResponseEndOfBody once there are no more chunks, as the flush algorithm below would.
-            if (auto stream = body_view->stream(); stream->is_readable_byte_stream() && !stream->is_locked()) {
-                auto reader = MUST(stream->get_a_reader());
-                auto forwarded_stream = Streams::ReadableStream::create(realm);
-                auto end_of_body_steps = GC::create_function(GC::Heap::the(), GC::captures(process_response_end_of_body), [](auto& process_response_end_of_body) {
-                    process_response_end_of_body->function()();
-                });
-
-                auto pull_algorithm = GC::create_function(GC::Heap::the(), GC::captures(realm, reader, forwarded_stream, end_of_body_steps), [](auto& realm, auto& reader, auto& forwarded_stream, auto& end_of_body_steps) {
-                    auto promise = WebIDL::create_promise(realm);
-                    reader->read_a_chunk(*GC::Heap::the().allocate<ResponseBodyForwardingReadRequest>(forwarded_stream, promise, end_of_body_steps));
-                    return promise;
-                });
-
-                auto cancel_algorithm = GC::create_function(GC::Heap::the(), GC::captures(reader), [](auto& reader, JS::Value reason) {
-                    return reader->cancel(reason);
-                });
-
-                forwarded_stream->set_up_with_byte_reading_support(realm, pull_algorithm, cancel_algorithm);
-                body_view->set_stream(forwarded_stream);
-            } else {
-                // 1. Let transformStream be a new TransformStream.
-                auto transform_stream = Streams::TransformStream::create(realm);
-
-                // 2. Let identityTransformAlgorithm be an algorithm which, given chunk, enqueues chunk in transformStream.
-                auto identity_transform_algorithm = GC::create_function(GC::Heap::the(), GC::captures(realm, transform_stream), [](auto& realm, auto& transform_stream, JS::Value chunk) -> GC::Ref<WebIDL::Promise> {
-                    if (auto result = transform_stream->enqueue(chunk); result.is_error())
-                        return WebIDL::create_rejected_promise_from_exception(realm, result.release_error());
-
-                    return WebIDL::create_resolved_promise(realm, JS::js_undefined());
-                });
-
-                // 3. Set up transformStream with transformAlgorithm set to identityTransformAlgorithm and flushAlgorithm set
-                //    to processResponseEndOfBody.
-                auto flush_algorithm = GC::create_function(GC::Heap::the(), GC::captures(realm, process_response_end_of_body), [](auto& realm, auto& process_response_end_of_body) -> GC::Ref<WebIDL::Promise> {
-                    process_response_end_of_body->function()();
-                    return WebIDL::create_resolved_promise(realm, JS::js_undefined());
-                });
-                transform_stream->set_up(realm, identity_transform_algorithm, flush_algorithm);
-
-                // 4. Set internalResponse’s body’s stream to the result of internalResponse’s body’s stream piped through transformStream.
-                body_view->set_stream(body_view->stream()->piped_through(transform_stream));
-            }
+            // 1. Let transformStream be a new TransformStream.
+            // 2. Let identityTransformAlgorithm be an algorithm which, given chunk, enqueues chunk in transformStream.
+            // 3. Set up transformStream with transformAlgorithm set to identityTransformAlgorithm and flushAlgorithm set
+            //    to processResponseEndOfBody.
+            // 4. Set internalResponse’s body’s stream to the result of internalResponse’s body’s stream piped through transformStream.
+            // NB: The stream for the consumer is set up in Bindings/Rust/src/fetch/fetching.rs.
+            body_view->set_stream(*static_cast<Streams::ReadableStream*>(web_fetch_response_body_stream_for_consumer(&realm, body_view->stream().ptr(), process_response_end_of_body.ptr())));
             break;
         }
         case Engine::BodyIntent::DrainAndDiscard: {
@@ -768,7 +676,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
             auto end_of_body = GC::create_function(GC::Heap::the(), GC::captures(process_response_end_of_body), [](auto& process_response_end_of_body) {
                 process_response_end_of_body->function()();
             });
-            auto discard_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
+            auto discard_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
             body_view->incrementally_read(realm, discard_chunk, end_of_body, discard_error, controller->task_destination());
             break;
         }
@@ -802,7 +710,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
 
         // 2. Let processBodyError be this step: run fetchParams’s process response consume body given response and
         //    failure.
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(algorithms, response_view, controller, setup_report_timing_steps), [](auto& algorithms, auto& response_view, auto& controller, auto& setup_report_timing_steps, JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(algorithms, response_view, controller, setup_report_timing_steps), [](auto& algorithms, auto& response_view, auto& controller, auto& setup_report_timing_steps, Streams::StreamError) {
             // AD-HOC: See comment on setup_report_timing_steps above.
             setup_report_timing_steps->function()(HighResolutionTime::unsafe_shared_current_time());
             // NB: A failed read does not always close or error the body's stream, which would otherwise end this.
@@ -850,10 +758,10 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
                 if (network_transport.has_value())
                     network_transport->handle->post_stop();
             } else {
+                // NB: Getting a reader throws only a TypeError.
                 auto reader = body_view->stream()->get_a_reader();
                 if (reader.is_exception()) {
-                    auto throw_completion = WebIDL::exception_to_throw_completion(realm.vm(), realm, reader.release_error());
-                    process_body_error->function()(throw_completion.release_value());
+                    process_body_error->function()(Streams::StreamError::Other);
                 } else {
                     reader.value()->read_all_bytes(success_steps, process_body_error);
                 }

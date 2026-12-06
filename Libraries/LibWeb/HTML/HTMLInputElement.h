@@ -15,7 +15,6 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/FileAPI/FileList.h>
-#include <LibWeb/HTML/AutocompleteElement.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/Layout/ImageProvider.h>
@@ -65,11 +64,8 @@ extern "C" WEB_API Array<u32, DOM::RustFFI::INPUT_TYPE_STATE_COUNT> const ladybi
 
 class WEB_API HTMLInputElement final
     : public HTMLElement
-    , public FormAssociatedTextControlElement
-    , public Layout::ImageProvider
-    , public AutocompleteElement {
+    , public FormAssociatedTextControlElement {
     WEB_WRAPPABLE(HTMLInputElement, HTMLElement);
-    AUTOCOMPLETE_ELEMENT(HTMLElement, HTMLInputElement);
 
 public:
     virtual ~HTMLInputElement() override;
@@ -106,7 +102,7 @@ public:
     //         a form in.
     void fill_from_user_agent(Utf16View);
     void clear_search_value();
-    bool has_uncommitted_changes() { return m_has_uncommitted_changes; }
+    bool has_uncommitted_changes() const { return has_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES); }
 
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { create_shadow_tree_if_needed(); }
 
@@ -183,7 +179,7 @@ public:
         int x { 0 };
         int y { 0 };
     };
-    SelectedCoordinate selected_coordinate() const { return m_selected_coordinate; }
+    SelectedCoordinate selected_coordinate() const { return m_type_specific_state ? m_type_specific_state->selected_coordinate : SelectedCoordinate {}; }
 
     Color value_as_color() const;
 
@@ -219,10 +215,44 @@ public:
 
     // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
     void form_owner_changed();
-    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
-    GC::Ptr<Element> placeholder_element() { return m_placeholder_element; }
-    GC::Ptr<Element const> placeholder_element() const { return m_placeholder_element; }
+    // NB: The fragment parser sets this while it appends the attributes of an element it made, and runs the reset
+    //     algorithm right after it clears it, see attribute_changed().
+    enum class ParserIsAppendingAttributes : bool {
+        No,
+        Yes,
+    };
+    void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { set_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES, state == ParserIsAppendingAttributes::Yes); }
+
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    // NB: The local names that attribute_changed() acts on beyond those of HTMLElement. libweb_rust leaves out the call
+    //     for a name that neither it nor a base class acts on, see GC::CellConstructionHook in DOM/Node.h, so a name
+    //     the override starts to act on must be added here.
+    static constexpr auto own_attribute_change_step_names = to_array<StringView>({
+        "alpha"sv,
+        "alt"sv,
+        "checked"sv,
+        "colorspace"sv,
+        "list"sv,
+        "max"sv,
+        "maxlength"sv,
+        "min"sv,
+        "minlength"sv,
+        "multiple"sv,
+        "name"sv,
+        "pattern"sv,
+        "placeholder"sv,
+        "popovertarget"sv,
+        "required"sv,
+        "size"sv,
+        "src"sv,
+        "step"sv,
+        "type"sv,
+        "value"sv,
+    });
+
+    GC::Ptr<Element> placeholder_element() { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
+    GC::Ptr<Element const> placeholder_element() const { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
 
     virtual bool has_activation_behavior() const override;
     virtual void activation_behavior(DOM::Event const&) override;
@@ -235,9 +265,7 @@ public:
 
     bool has_input_activation_behavior() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR); }
     bool change_event_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHANGE_EVENT_APPLIES); }
-    bool select_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECT_APPLIES); }
     bool selection_or_range_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_APPLIES); }
-    bool selection_direction_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_DIRECTION_APPLIES); }
     bool pattern_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_PATTERN_APPLIES); }
     bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
     bool required_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_REQUIRED_APPLIES); }
@@ -245,13 +273,13 @@ public:
     bool has_selectable_text() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT); }
 
     bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER); }
-    bool is_open() const { return m_is_open; }
+    bool is_open() const { return m_type_specific_state && m_type_specific_state->is_open; }
     void set_is_open(bool);
 
     // ^FormAssociatedTextControlElement
     virtual HTMLElement& text_control_to_html_element() override { return *this; }
     virtual void did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data, Utf16View previous_value) override;
-    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_inner_text_element; }
+    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_text_input_parts ? m_text_input_parts->inner_text_element : nullptr; }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
     bool suffering_from_being_missing() const;
@@ -261,10 +289,16 @@ public:
     virtual bool uses_button_layout() const override { return has_type_fact(DOM::RustFFI::INPUT_FACT_USES_BUTTON_LAYOUT); }
     bool is_allowed_to_be_readonly() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_READONLY_APPLIES); }
 
+    // NB: What the image box of an image button shows.
+    Layout::ImageProvider const& image_button_image_provider() const;
+
 private:
     explicit HTMLInputElement(DOM::RustMadePrefix);
 
     void type_attribute_changed(TypeAttributeState old_state, TypeAttributeState new_state);
+    void checked_attribute_changed(bool has_checked_attribute);
+    void value_attribute_changed(Optional<Utf16String> const& value);
+    void run_attribute_change_steps_left_to_reset();
     void update_radio_button_group_registration();
     virtual void computed_properties_changed() override;
     virtual void prepare_for_style_computation() override { create_shadow_tree_if_needed(); }
@@ -285,9 +319,6 @@ private:
     // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):dimension-attributes
     virtual bool supports_dimension_attributes() const override { return type_state() == TypeAttributeState::ImageButton; }
 
-    // ^Layout::ImageProvider
-    virtual bool is_image_pending() const override;
-    virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override { return image_data(); }
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
@@ -307,6 +338,7 @@ private:
     void remove_image_button_alt_text_shadow_tree();
     void update_image_button_alt_text_shadow_tree();
     void create_text_input_shadow_tree();
+    void create_placeholder_element_if_needed();
     void create_color_input_shadow_tree();
     void create_file_input_shadow_tree();
     void create_range_input_shadow_tree();
@@ -333,9 +365,18 @@ private:
     // NB: libweb_rust finds this as the first member of the element, see Rust/src/html/radio_button_group.rs.
     DOM::RustFFI::RadioButtonGroupMembership m_radio_button_group_membership {};
 
-    GC::Ptr<DOM::Element> m_placeholder_element;
-    GC::Ptr<DOM::Element> m_search_clear_button;
-    GC::Ptr<DOM::Text> m_placeholder_text_node;
+    // OPTIMIZATION: The parts of the shadow tree of a text input live outside the element, which allocates them the
+    //               first time it makes that shadow tree and keeps them until it dies, so that every input is a smaller
+    //               cell.
+    struct TextInputParts {
+        AK_ALLOC_WITH_KMALLOC;
+
+        GC::Ptr<DOM::Element> inner_text_element;
+        GC::Ptr<DOM::Element> placeholder_element;
+        GC::Ptr<DOM::Text> placeholder_text_node;
+    };
+    TextInputParts& ensure_text_input_parts();
+    OwnPtr<TextInputParts> m_text_input_parts;
 
     void update_button_input_shadow_tree();
 
@@ -350,60 +391,105 @@ private:
     bool date_time_fields_want_seconds() const;
     bool date_time_fields_use_12_hour_clock() const;
     bool date_time_fields_describe_bad_input() const;
+    ReadonlySpan<DateTimeField> date_time_fields() const;
     Optional<DateTimeField const&> date_time_field(DateTimeField::Kind) const;
     Optional<i32> date_time_field_value(DateTimeField::Kind) const;
     i32 date_time_field_minimum(DateTimeField::Kind) const;
     i32 date_time_field_maximum(DateTimeField::Kind) const;
 
-    GC::Ptr<DOM::Element> m_date_time_fields_container;
-    Vector<DateTimeField> m_date_time_fields;
-    Vector<Utf16String> m_day_period_names;
-    Optional<Utf16String> m_date_time_fields_value;
-    size_t m_active_date_time_field { 0 };
-    u8 m_date_time_field_typed_digits { 0 };
-    bool m_date_time_fields_show_seconds { false };
+    // OPTIMIZATION: An image button provides the image of its image box through this object, which lives in the type
+    //               specific state, so that no other input pays for a pointer to a table of virtual functions.
+    class ImageButtonImageProvider final : public Layout::ImageProvider {
+    public:
+        explicit ImageButtonImageProvider(HTMLInputElement const& input)
+            : m_input(input)
+        {
+        }
 
-    GC::Ptr<DOM::Element> m_inner_text_element;
-    GC::Ptr<DOM::Text> m_image_button_alt_text_node;
-    GC::Ptr<DOM::Element> m_up_button_element;
-    GC::Ptr<DOM::Element> m_down_button_element;
+        virtual bool is_image_pending() const override { return m_input->is_image_pending(); }
+        virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override { return m_input->image_data(); }
+
+        void visit_edges(GC::Cell::Visitor& visitor) const { visitor.visit(m_input); }
+
+    private:
+        GC::Ref<HTMLInputElement const> m_input;
+    };
+
+    // OPTIMIZATION: The state that only inputs of some types need lives outside the element, which allocates it the
+    //               first time it needs it and keeps it until it dies, so that every input is a smaller cell.
+    struct TypeSpecificState {
+        AK_ALLOC_WITH_KMALLOC;
+
+        explicit TypeSpecificState(HTMLInputElement const& input)
+            : image_button_image_provider(input)
+        {
+        }
+
+        // The fields of a date or time input.
+        GC::Ptr<DOM::Element> date_time_fields_container;
+        Vector<DateTimeField> date_time_fields;
+        Vector<Utf16String> day_period_names;
+        Optional<Utf16String> date_time_fields_value;
+        size_t active_date_time_field { 0 };
+        u8 date_time_field_typed_digits { 0 };
+        bool date_time_fields_show_seconds { false };
+
+        // The parts of the shadow tree of a range input.
+        GC::Ptr<DOM::Element> slider_runnable_track;
+        GC::Ptr<DOM::Element> slider_progress_element;
+        GC::Ptr<DOM::Element> slider_thumb_container;
+        GC::Ptr<DOM::Element> slider_thumb;
+        GC::Ptr<DOM::Element> slider_ticks_element;
+        Vector<double> slider_tick_positions;
+
+        // The state of an image button.
+        ImageButtonImageProvider image_button_image_provider;
+        GC::Ptr<DOM::Text> image_button_alt_text_node;
+        GC::Ptr<SharedResourceRequest> resource_request;
+        SelectedCoordinate selected_coordinate;
+        Optional<DOM::DocumentLoadEventDelayer> load_event_delayer;
+        Utf16String last_src_value;
+
+        // The part of the shadow tree of a color input that shows its color.
+        GC::Ptr<DOM::Element> color_well_element;
+
+        // The parts of the shadow tree of a file input, and its selected files.
+        GC::Ptr<DOM::Element> file_button;
+        GC::Ptr<DOM::Element> file_label;
+        // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
+        GC::Ptr<FileAPI::FileList> selected_files;
+
+        // The clear button of a search input, and the stepper buttons of a number input.
+        GC::Ptr<DOM::Element> search_clear_button;
+        GC::Ptr<DOM::Element> up_button_element;
+        GC::Ptr<DOM::Element> down_button_element;
+
+        // Whether the picker of an input that supports one is open.
+        bool is_open { false };
+    };
+    TypeSpecificState& ensure_type_specific_state();
+    OwnPtr<TypeSpecificState> m_type_specific_state;
 
     void update_color_well_element();
-    GC::Ptr<DOM::Element> m_color_well_element;
 
     void update_file_input_shadow_tree();
-    GC::Ptr<DOM::Element> m_file_button;
-    GC::Ptr<DOM::Element> m_file_label;
 
     void update_slider_shadow_tree_elements();
     void update_slider_ticks();
-    GC::Ptr<DOM::Element> m_slider_runnable_track;
-    GC::Ptr<DOM::Element> m_slider_progress_element;
-    GC::Ptr<DOM::Element> m_slider_thumb_container;
-    GC::Ptr<DOM::Element> m_slider_thumb;
-    GC::Ptr<DOM::Element> m_slider_ticks_element;
-    Vector<double> m_slider_tick_positions;
     void slider_value_did_change(CommitChange);
     void commit_slider_change();
 
     GC::Ptr<DecodedImageData> image_data() const;
-    GC::Ptr<SharedResourceRequest> m_resource_request;
-    SelectedCoordinate m_selected_coordinate;
+    bool is_image_pending() const;
+    // https://html.spec.whatwg.org/multipage/rendering.html#images-3
+    bool image_button_renders_as_alt_text() const { return !image_data() && !is_image_pending(); }
 
     Optional<regex::ECMAScriptRegex> compiled_pattern_regular_expression() const;
 
     Optional<GC::Ref<HTMLDataListElement const>> suggestions_source_element() const;
 
-    Optional<DOM::DocumentLoadEventDelayer> m_load_event_delayer;
-
-    // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
-    GC::Ptr<FileAPI::FileList> m_selected_files;
-
-    Utf16String m_last_src_value;
-
-    bool m_has_uncommitted_changes { false };
-
-    bool m_is_open { false };
+    void set_has_uncommitted_changes(bool flag) { set_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES, flag); }
+    bool parser_is_appending_attributes() const { return has_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES); }
 };
 
 }

@@ -39,6 +39,7 @@ use crate::bindings::dom_node::{
     wrapped_cpp_object,
 };
 use crate::bindings::dom_range::DomRange;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
 use crate::bindings::{CallContext, WebIdlResult};
@@ -55,7 +56,7 @@ use crate::x_path::x_path_expression::XPathExpression;
 use crate::x_path::x_path_result::XPathResult;
 
 unsafe extern "C" {
-    fn web_dom_document_create_for_constructor(realm: *mut c_void) -> *mut c_void;
+    fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -76,7 +77,7 @@ unsafe extern "C" {
     fn web_bindings_document_observe_visibility_state(
         document: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> *mut c_void;
     fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_url(document: *mut c_void) -> liburl_rust::RustUrl;
@@ -190,12 +191,12 @@ impl CppDocument {
         }
     }
 
-    /// Calls the steps with the VM, the cell and whether the Document is visible whenever its visibility state
+    /// Calls the steps with the cell and whether the Document is visible whenever its visibility state
     /// changes, for as long as the returned DocumentObserver lives.
     pub(crate) fn observe_visibility_state(
         &self,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+        steps: unsafe extern "C" fn(*mut c_void, bool),
     ) -> CppCell {
         // SAFETY: The Document and the cell are live, and LibWeb returns a live DocumentObserver.
         unsafe {
@@ -1460,8 +1461,10 @@ pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<DomNode> {
     // The new Document() constructor steps are to set this’s origin to the origin of current global object’s
     // associated Document.
     // NB: C++ creates the document, with the Window of the current realm as its relevant global object.
-    // SAFETY: The realm is live, and its global object is a Window, as Document is exposed only to Window.
-    let document = unsafe { web_dom_document_create_for_constructor(cx.realm().as_ptr().cast()) };
+    let window = window_from_global_object(cx.realm().global_object())
+        .expect("Document is exposed only to Window, so the current global object is a Window");
+    // SAFETY: The Window is live.
+    let document = unsafe { web_dom_document_create_for_constructor(window.as_ptr()) };
     // SAFETY: LibWeb returns a live Document.
     Ok(unsafe { DomNode::from_ptr(document) }.expect("LibWeb creates the document"))
 }

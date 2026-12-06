@@ -467,13 +467,7 @@ public:
         auto page = GC::Ref { page_client->page() };
         m_page = page;
 
-        auto execution_context = Web::Bindings::create_a_new_javascript_realm(
-            JS::VM::the(),
-            Web::HTML::CrossOriginIsolationMode::None,
-            [page](JS::Realm& realm) -> GC::Ref<JS::Object> {
-                return Web::Bindings::create_global_object_wrapper(realm, GC::Ref { *GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page) });
-            },
-            nullptr);
+        auto execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page));
 
         m_global_scope = Web::Bindings::impl_from<Web::HTML::WorkerGlobalScope>(execution_context->realm()->global_object());
         m_global_scope->set_url(url);
@@ -561,7 +555,7 @@ public:
     void shut_down()
     {
         m_global_scope->clear_map_of_active_timers();
-        Web::HTML::MessagePort::disentangle_ports_of_realm(Web::HTML::relevant_realm(*m_global_scope));
+        Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_global_scope));
         m_global_scope->owner_set().clear();
         Web::FileAPI::remove_entries_of_environment(*m_settings, *m_page);
 

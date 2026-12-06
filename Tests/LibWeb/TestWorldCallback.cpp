@@ -10,7 +10,6 @@
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -23,9 +22,16 @@
 
 static void install_test_host_defined(JS::Realm& realm, Web::Bindings::WrapperWorld::Type world_type, JS::Realm& principal_realm)
 {
-    auto intrinsics = realm.create<Web::Bindings::Intrinsics>(realm);
     auto wrapper_world = realm.heap().allocate<Web::Bindings::WrapperWorld>(world_type);
-    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(intrinsics, *wrapper_world, principal_realm));
+    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, principal_realm));
+}
+
+// A realm with an ordinary global object, as the realm of an extension world.
+static NonnullOwnPtr<JS::ExecutionContext> create_extension_realm(JS::VM& vm)
+{
+    auto execution_context = MUST(JS::Realm::initialize_host_defined_realm(vm, nullptr, nullptr));
+    vm.pop_execution_context();
+    return execution_context;
 }
 
 struct ListenerCall : RefCounted<ListenerCall> {
@@ -38,7 +44,7 @@ TEST_CASE(extension_world_callback_uses_principal_settings_object)
 {
     auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, Web::HTML::CrossOriginIsolationMode::None, nullptr, nullptr);
+    auto extension_execution_context = create_extension_realm(vm);
     auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
@@ -58,7 +64,7 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 {
     auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, Web::HTML::CrossOriginIsolationMode::None, nullptr, nullptr);
+    auto extension_execution_context = create_extension_realm(vm);
     auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);

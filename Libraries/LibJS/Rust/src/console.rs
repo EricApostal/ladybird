@@ -315,8 +315,8 @@ impl Console {
 
             // 5. If `finalRows` is not empty, then:
             if !final_rows.is_empty() {
-                let table_rows = Array::create_from(vm, self.realm, &final_rows.to_vec());
-                let table_cols = Array::create_from(vm, self.realm, &final_columns.to_vec());
+                let table_rows = Array::create_from_list(vm, self.realm, &final_rows);
+                let table_cols = Array::create_from_list(vm, self.realm, &final_columns);
 
                 // 5.1. Let `finalData` to be a new map:
                 let final_data = Object::create(vm, self.realm, None);
@@ -1213,12 +1213,11 @@ impl ConsoleClient {
         // 4. If specifier is %o, optionally let converted be current with optimally useful formatting applied.
         else if specifier == b'o' {
             // FIXME: "Optimally-useful formatting"
-            converted = Some(current);
+            converted = Some(self.generically_format_value(vm, current)?);
         }
         // 5. If specifier is %O, optionally let converted be current with generic JavaScript object formatting applied.
         else if specifier == b'O' {
-            // TODO: "generic JavaScript object formatting"
-            converted = Some(current);
+            converted = Some(self.generically_format_value(vm, current)?);
         }
         // 6. TODO: process %c
         else {
@@ -1255,6 +1254,13 @@ impl ConsoleClient {
 
         // 8. Return Formatter(result).
         self.formatter(vm, &result)
+    }
+
+    fn generically_format_value(&self, vm: &Vm, value: Value) -> ThrowCompletionOr<Value> {
+        let values = MarkedVec::new(vm);
+        values.push(value);
+        let formatted = self.generically_format_values(vm, &values)?;
+        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
     }
 
     pub fn generically_format_values(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {

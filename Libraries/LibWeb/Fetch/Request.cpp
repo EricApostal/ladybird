@@ -9,14 +9,12 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Method.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Request.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Streams/ReadableStream.h>
-#include <LibWeb/Streams/TransformStream.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 // The requests that the Request objects in Bindings/Rust/src/fetch/request.rs hold, which are C++ objects. The
@@ -34,10 +32,10 @@ Infrastructure::Body* web_rust_fetch_request_body(Request const*);
 
 // Declared in Bindings/Rust/src/fetch/infrastructure/http/requests.rs.
 InfrastructureRequest* web_fetch_request_create();
-u8 web_fetch_request_create_with_parsed_url(void* realm, FlatPtr input, InfrastructureRequest** out_request);
-void web_fetch_request_initialize_from(InfrastructureRequest*, InfrastructureRequest const* input, void* realm, bool no_traversable);
+u8 web_fetch_request_create_with_parsed_url(HTML::EnvironmentSettingsObject*, FlatPtr input, InfrastructureRequest** out_request);
+void web_fetch_request_initialize_from(InfrastructureRequest*, InfrastructureRequest const* input, HTML::EnvironmentSettingsObject*, bool no_traversable);
 void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest*);
-bool web_fetch_request_set_referrer_from_init(InfrastructureRequest*, void* realm, FlatPtr referrer);
+bool web_fetch_request_set_referrer_from_init(InfrastructureRequest*, HTML::EnvironmentSettingsObject*, FlatPtr referrer);
 HTTP::HeaderList* web_fetch_request_header_list(InfrastructureRequest const*);
 FlatPtr web_fetch_request_extract_mime_type(InfrastructureRequest const*);
 bool web_fetch_request_has_body(InfrastructureRequest const*);
@@ -69,8 +67,8 @@ void web_fetch_request_set_priority(InfrastructureRequest*, u8);
 void web_fetch_request_set_use_cors_preflight(InfrastructureRequest*);
 InfrastructureRequest* web_fetch_request_clone(InfrastructureRequest const*);
 bool web_fetch_body_has_source(Infrastructure::Body*);
-Infrastructure::Body* web_fetch_body_create_proxy(void* realm, Infrastructure::Body*);
-Infrastructure::Body* web_fetch_body_clone(void* realm, Infrastructure::Body*);
+Infrastructure::Body* web_fetch_body_create_with_stream(Infrastructure::Body*, Streams::ReadableStream*);
+Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject*, Infrastructure::Body*);
 }
 
 NonnullRefPtr<InfrastructureRequest> Request::request() const
@@ -88,11 +86,6 @@ GC::Ptr<Infrastructure::Body> Request::body() const
     return web_rust_fetch_request_body(this);
 }
 
-static JS::Realm& realm_from_abi(void* realm)
-{
-    return *static_cast<JS::Realm*>(realm);
-}
-
 static Utf16String serialized(URL::URL const& url)
 {
     auto serialized_url = url.serialize();
@@ -105,10 +98,10 @@ InfrastructureRequest* web_fetch_request_create()
 }
 
 // Steps 5.1 to 5.4 of the new Request(input, init) constructor steps, for a string input.
-u8 web_fetch_request_create_with_parsed_url(void* realm, FlatPtr input, InfrastructureRequest** out_request)
+u8 web_fetch_request_create_with_parsed_url(HTML::EnvironmentSettingsObject* settings_object, FlatPtr input, InfrastructureRequest** out_request)
 {
     // 1. Let parsedURL be the result of parsing input with baseURL.
-    auto base_url = HTML::principal_realm_settings_object(realm_from_abi(realm)).api_base_url();
+    auto base_url = settings_object->api_base_url();
     auto input_string = Utf16String::from_raw(input);
     auto parsed_url = DOMURL::parse(input_string.utf16_view(), base_url);
 
@@ -128,9 +121,9 @@ u8 web_fetch_request_create_with_parsed_url(void* realm, FlatPtr input, Infrastr
 }
 
 // Step 12 of the new Request(input, init) constructor steps, which sets the properties of this's request.
-void web_fetch_request_initialize_from(InfrastructureRequest* request, InfrastructureRequest const* input_request, void* realm, bool no_traversable)
+void web_fetch_request_initialize_from(InfrastructureRequest* request, InfrastructureRequest const* input_request, HTML::EnvironmentSettingsObject* settings_object, bool no_traversable)
 {
-    auto& relevant_settings_object = HTML::principal_realm_settings_object(realm_from_abi(realm));
+    auto& relevant_settings_object = *settings_object;
 
     // 12. Set request to a new request with the following properties:
     // URL
@@ -250,9 +243,9 @@ void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest* request)
 }
 
 // Steps 14.2 and 14.3 of the new Request(input, init) constructor steps.
-bool web_fetch_request_set_referrer_from_init(InfrastructureRequest* request, void* realm, FlatPtr referrer)
+bool web_fetch_request_set_referrer_from_init(InfrastructureRequest* request, HTML::EnvironmentSettingsObject* settings_object, FlatPtr referrer)
 {
-    auto& relevant_settings_object = HTML::principal_realm_settings_object(realm_from_abi(realm));
+    auto& relevant_settings_object = *settings_object;
     auto referrer_string = Utf16String::from_raw(referrer);
 
     // 2. If referrer is the empty string, then set request’s referrer to "no-referrer".
@@ -524,40 +517,14 @@ bool web_fetch_body_has_source(Infrastructure::Body* body)
     return body->source().has_value();
 }
 
-// https://streams.spec.whatwg.org/#create-an-identity-transformstream
-static GC::Ref<Streams::TransformStream> create_an_identity_transform_stream(JS::Realm& realm)
+Infrastructure::Body* web_fetch_body_create_with_stream(Infrastructure::Body* body, Streams::ReadableStream* stream)
 {
-    // 1. Let transformStream be a new TransformStream.
-    auto transform_stream = Streams::TransformStream::create(realm);
-
-    // 2. Set up transformStream with transformAlgorithm set to an algorithm which, given chunk, enqueues chunk in
-    //    transformStream.
-    auto transform_algorithm = GC::create_function(GC::Heap::the(), GC::captures(realm, transform_stream), [](auto& realm, auto& transform_stream, JS::Value chunk) -> GC::Ref<WebIDL::Promise> {
-        if (auto result = transform_stream->enqueue(chunk); result.is_error())
-            return WebIDL::create_rejected_promise_from_exception(realm, result.release_error());
-        return WebIDL::create_resolved_promise(realm, JS::js_undefined());
-    });
-    transform_stream->set_up(realm, transform_algorithm);
-
-    // 3. Return transformStream.
-    return transform_stream;
+    return Infrastructure::Body::create(*stream, body->fetch_body()).ptr();
 }
 
-// https://streams.spec.whatwg.org/#readablestream-create-a-proxy
-// NB: The proxy is a new body whose stream is the proxy of the body's stream. It keeps the body's source and length,
-//     so that it can still be transmitted and recreated like the body.
-Infrastructure::Body* web_fetch_body_create_proxy(void* realm, Infrastructure::Body* body)
+Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject* settings_object, Infrastructure::Body* body)
 {
-    // 1. Let identityTransform be the result of creating an identity TransformStream.
-    auto identity_transform = create_an_identity_transform_stream(realm_from_abi(realm));
-
-    // 2. Return the result of stream piped through identityTransform.
-    return Infrastructure::Body::create(body->stream()->piped_through(identity_transform), body->fetch_body()).ptr();
-}
-
-Infrastructure::Body* web_fetch_body_clone(void* realm, Infrastructure::Body* body)
-{
-    return body->clone(realm_from_abi(realm)).ptr();
+    return body->clone(*settings_object).ptr();
 }
 
 }

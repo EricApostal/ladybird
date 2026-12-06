@@ -13,12 +13,14 @@ pub use libgc_api::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
 
 pub use crate::ast::FunctionKind;
 pub use crate::console_log_level::ConsoleLogLevel;
-pub use crate::embedding::abi_types::{completion_into_abi, object_from_abi, vm_from_abi};
+pub use crate::embedding::abi_types::{completion_from_abi, completion_into_abi, object_from_abi, vm_from_abi};
+pub use crate::embedding::async_wait::{AsyncWaitHostHooks, AsyncWaitQueue};
 pub use crate::embedding::completion::log_exception_if_enabled;
 pub use crate::embedding::host::hook_arguments::{
     append_to_sink_of_hook, get_cache_metadata_lent_to_hook, lookup_phase_lent_to_hook, property_descriptor_for_hook,
     property_descriptor_lent_to_hook, property_key_lent_to_hook, set_cache_metadata_lent_to_hook,
 };
+pub use crate::embedding::host::host_array::HostArray;
 pub use crate::embedding::host::host_function::HostFunction;
 pub use crate::embedding::host::host_module::{HostModule, host_class_of as host_module_class_of};
 pub use crate::embedding::host::host_object::{
@@ -46,11 +48,12 @@ pub use crate::layout::environment::{Environment, GlobalEnvironment};
 pub use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 pub use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, SharedFunctionInstanceData};
 pub use crate::layout::host_class::{
-    JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_MODULE,
+    JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR,
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_MODULE,
     JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT, JS_RESOLVED_BINDING_BINDING_NAME,
-    JS_RESOLVED_BINDING_NULL, JSCompletion, JSGetCacheMetadata, JSHostClass, JSHostFunctionHooks, JSHostModuleHooks,
-    JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey, JSResolvedBinding,
-    JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
+    JS_RESOLVED_BINDING_NULL, JSCompletion, JSGetCacheMetadata, JSHostArrayHooks, JSHostClass, JSHostFunctionHooks,
+    JSHostModuleHooks, JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey,
+    JSResolvedBinding, JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
 pub use crate::layout::value::Value;
@@ -67,6 +70,7 @@ pub use crate::runtime::array_buffer::{
     ArrayBuffer, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, Order as ArrayBufferOrder, OutOfMemory,
     OwnedBackingStore, Shared as ArrayBufferShared, clone_array_buffer, create_byte_data_block, detach_array_buffer,
 };
+pub use crate::runtime::async_generator::AsyncGenerator;
 pub use crate::runtime::big_int::BigInt;
 pub use crate::runtime::big_int_object::BigIntObject;
 pub use crate::runtime::boolean_object::BooleanObject;
@@ -77,13 +81,14 @@ pub use crate::runtime::data_view::{
     DataView, DataViewWithBufferWitness, get_view_byte_length, is_view_out_of_bounds,
     make_data_view_with_buffer_witness_record,
 };
-pub use crate::runtime::date::Date;
+pub use crate::runtime::date::{Date, make_date, make_day, make_time, time_clip};
 pub use crate::runtime::environment::InitializeBindingHint;
 pub use crate::runtime::error::{Error, ErrorKind};
-pub use crate::runtime::error_data::CompactTraceback;
+pub use crate::runtime::error_data::{CompactTraceback, ErrorData};
 pub use crate::runtime::error_types::ErrorType;
 pub use crate::runtime::finalization_registry::FinalizationRegistry;
 pub use crate::runtime::function_constructor::compile_dynamic_function;
+pub use crate::runtime::generator_object::GeneratorObject;
 pub use crate::runtime::intrinsics::Intrinsics;
 pub use crate::runtime::iterator::{
     IteratorHint, IteratorRecord, create_iterator_result_object, get_iterator, get_iterator_from_method_impl,
@@ -107,11 +112,13 @@ pub use crate::runtime::object::{
 };
 pub use crate::runtime::object_environment::ObjectEnvironment;
 pub use crate::runtime::primitive_string::PrimitiveString;
+pub use crate::runtime::print::{PrintContext, print};
 pub use crate::runtime::promise::{Promise, PromiseState, RejectionOperation, promise_resolve, safe_promise_resolve};
 pub use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
-pub use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+pub use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 pub use crate::runtime::property_descriptor::PropertyDescriptor;
 pub use crate::runtime::property_key::PropertyKey;
+pub use crate::runtime::proxy_object::ProxyObject;
 pub use crate::runtime::realm::Realm;
 pub use crate::runtime::regexp_object::{RegExpObject, regexp_create};
 pub use crate::runtime::set::Set;
@@ -123,15 +130,20 @@ pub use crate::runtime::shared_backing_store::{
 pub use crate::runtime::source_text_module::SourceTextModule;
 pub use crate::runtime::string_object::StringObject;
 pub use crate::runtime::typed_array::{
-    Kind as TypedArrayKind, TypedArrayBase, TypedArrayWithBufferWitness, create_typed_array,
+    Kind as TypedArrayKind, TypedArrayBase, TypedArrayWithBufferWitness, Uint8Array, create_typed_array,
     create_typed_array_on_buffer, is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record,
     typed_array_byte_length, typed_array_length,
 };
 pub use crate::runtime::value::{number_to_ascii_utf16_string, number_to_string, same_value};
+pub use crate::runtime::value_conversions::string_to_bigint;
+pub use crate::runtime::weak_map::WeakMap;
+pub use crate::runtime::weak_set::WeakSet;
 pub use crate::script::Script;
+pub use crate::standard_output;
 pub use crate::terminal::escape_for_terminal;
 pub use crate::utf16::{
     Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_from_wtf8,
     utf16_string_external_memory_size,
 };
+pub use crate::utilities::js::{error_code_to_string, system_error_string};
 pub use libgc_api::{Trace, Visitor};

@@ -21,7 +21,7 @@ use libweb_rust::dom::bindings as dom_bindings;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::interface::{report_an_exception, report_an_exception_to_global_object};
+use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
 use crate::bindings::{CallContext, Exception};
 use crate::html::environments::{
@@ -32,8 +32,8 @@ unsafe extern "C" {
     /// A new WebIDL::CallbackType of the object, whose callback context is the incumbent settings object.
     fn web_bindings_create_callback_function(callable: *mut c_void, returns_promise: bool) -> *mut c_void;
 
-    /// The realm of the callback context of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-callback-context
-    fn web_bindings_callback_context_realm(callback: *mut c_void) -> *mut c_void;
+    /// The callback context of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-callback-context
+    fn web_bindings_callback_context(callback: *mut c_void) -> *mut c_void;
 
     /// The associated realm of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-associated-realm
     fn web_bindings_callback_associated_realm(callback: *mut c_void) -> *mut c_void;
@@ -473,13 +473,8 @@ impl CallbackFunction {
 
     /// The realm of the callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
     pub(crate) fn callback_context_realm(&self) -> Gc<Realm> {
-        // SAFETY: The slot keeps the callback alive, and LibWeb returns the live realm of its callback context.
-        unsafe {
-            Gc::from_non_null(
-                NonNull::new(web_bindings_callback_context_realm(self.as_ptr()).cast())
-                    .expect("a callback context has a realm"),
-            )
-        }
+        // SAFETY: The slot keeps the callback alive, and LibWeb returns its live callback context.
+        unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_callback_context(self.as_ptr())) }.realm()
     }
 
     pub(crate) fn callback_realm(&self) -> Gc<Realm> {
@@ -648,12 +643,12 @@ impl PromiseCallbackFunction {
 /// `arguments` must point to `count` live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_webidl_invoke_promise_callback(
-    vm: &Vm,
     callback: &LentCppCell<cpp_class::CallbackType>,
     this_value: Value,
     arguments: *const Value,
     count: usize,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let callback = PromiseCallbackFunction::from_lent(callback);
     // SAFETY: Guaranteed by the caller.
     let arguments = unsafe { ak::slice_from_raw_parts(arguments, count) };
@@ -669,12 +664,12 @@ pub unsafe extern "C" fn web_webidl_invoke_promise_callback(
 /// `callback` must be a callback function, and `arguments` must point to `count` live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_webidl_invoke_callback_and_report(
-    vm: &Vm,
     callback: &LentCppCell<cpp_class::CallbackType>,
     this_value: Value,
     arguments: *const Value,
     count: usize,
 ) {
+    let vm = Vm::of_this_thread();
     let callback = CallbackFunction::from_lent(callback);
     // SAFETY: Guaranteed by the caller.
     let arguments = unsafe { ak::slice_from_raw_parts(arguments, count) };
@@ -682,26 +677,4 @@ pub unsafe extern "C" fn web_webidl_invoke_callback_and_report(
     let _ = callback
         .0
         .invoke_with_exception_behavior(vm, this_value, arguments, ExceptionBehavior::Report);
-}
-
-/// Invokes the callback function with the arguments, and reports what it throws to the console of the realm, for C++
-/// callers that invoke a callback with "report" that way.
-///
-/// # Safety
-///
-/// `callback` must be a callback function, and `arguments` must point to `count` live values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_webidl_invoke_callback_and_report_exception_in_realm(
-    vm: &Vm,
-    callback: &LentCppCell<cpp_class::CallbackType>,
-    arguments: *const Value,
-    count: usize,
-    realm: Gc<Realm>,
-) {
-    let callback = CallbackFunction::from_lent(callback);
-    // SAFETY: Guaranteed by the caller.
-    let arguments = unsafe { ak::slice_from_raw_parts(arguments, count) };
-    if let Err(error) = callback.invoke(vm, None, arguments) {
-        report_an_exception(realm, error.value());
-    }
 }

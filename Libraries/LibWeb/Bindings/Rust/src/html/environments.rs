@@ -12,7 +12,7 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ExecutionContext, Gc, GcRefCell, Realm, ScriptOrModule, Trace, Vm,
@@ -43,6 +43,9 @@ pub(crate) struct AgentData {
     //     room for one.
     #[gc(untraced = "the execution contexts are on the execution context stack, which the VM traces")]
     skip_when_determining_incumbent_counters: RefCell<Vec<(NonNull<ExecutionContext>, u32)>>,
+    /// The hashes of the date strings that the agent logged it could not parse, see diagnostic_hooks.rs.
+    #[gc(untraced)]
+    pub(crate) logged_unrecognized_date_string_hashes: RefCell<HashSet<u64>>,
 }
 
 static AGENT_DATA_CLASS: EmbedderClass<AgentData> = EmbedderClass::new("HTMLScriptingAgentData");
@@ -250,48 +253,44 @@ fn entry_realm(vm: &Vm) -> Gc<Realm> {
 
 /// prepare_to_run_script(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_prepare_to_run_script(
-    vm: &Vm,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
+pub extern "C" fn web_html_prepare_to_run_script(settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>) {
+    let vm = Vm::of_this_thread();
     prepare_to_run_script(vm, &CppEnvironmentSettingsObject::from_lent(settings));
 }
 
 /// clean_up_after_running_script(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_clean_up_after_running_script(
-    vm: &Vm,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
+pub extern "C" fn web_html_clean_up_after_running_script(settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>) {
+    let vm = Vm::of_this_thread();
     clean_up_after_running_script(vm, &CppEnvironmentSettingsObject::from_lent(settings));
 }
 
 /// prepare_to_run_a_callback(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_prepare_to_run_a_callback(
-    vm: &Vm,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
+pub extern "C" fn web_html_prepare_to_run_a_callback(settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>) {
+    let vm = Vm::of_this_thread();
     prepare_to_run_a_callback(vm, &CppEnvironmentSettingsObject::from_lent(settings));
 }
 
 /// clean_up_after_running_a_callback(), for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_clean_up_after_running_a_callback(
-    vm: &Vm,
     settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) {
+    let vm = Vm::of_this_thread();
     clean_up_after_running_a_callback(vm, &CppEnvironmentSettingsObject::from_lent(settings));
 }
 
 /// incumbent_settings_object(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_incumbent_settings_object(vm: &Vm) -> *mut c_void {
+pub extern "C" fn web_html_incumbent_settings_object() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     incumbent_settings_object(vm).as_ptr()
 }
 
 /// entry_realm(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_entry_realm(vm: &Vm) -> *mut c_void {
+pub extern "C" fn web_html_entry_realm() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     entry_realm(vm).as_ptr().cast()
 }

@@ -11,7 +11,7 @@
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Object.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -45,9 +45,38 @@
 
 namespace Web::HTML {
 
+// NB: The VideoFrameCallbackMetadata dictionary of the latest presented frame of a video, which
+//     web_html_run_video_frame_request_callbacks() in Bindings/Rust/src/html/html_video_element.rs converts.
+struct VideoFrameCallbackMetadata {
+    double presentation_time;
+    double expected_display_time;
+    u32 width;
+    u32 height;
+    double media_time;
+    double presented_frames;
+};
+static_assert(offsetof(VideoFrameCallbackMetadata, media_time) == 24 && sizeof(VideoFrameCallbackMetadata) == 40);
+
+extern "C" {
+// Defined by Bindings/Rust/src/html/html_video_element.rs. Invokes each callback being run, in order, unless it is
+// canceled, with the timestamp and the metadata.
+void web_html_run_video_frame_request_callbacks(HTMLVideoElement&, JSObject* global_object, double now, VideoFrameCallbackMetadata const&);
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement&, size_t index, WebIDL::CallbackType** callback);
+}
+
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement& video, size_t index, WebIDL::CallbackType** callback)
+{
+    GC::Ptr<WebIDL::CallbackType> running_callback;
+    if (!video.running_video_frame_request_callback(index, running_callback))
+        return false;
+    *callback = running_callback.ptr();
+    return true;
+}
+
 // NB: The video element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLVideoElement) == 1080);
+static_assert(sizeof(HTMLVideoElement) == 968);
 #endif
 
 HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
@@ -313,7 +342,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
             return;
         auto& self = *weak_self;
         auto& realm = HTML::relevant_realm(self);
-        auto& global = self.document().relevant_settings_object().realm().global_object();
 
         if (response->is_network_error()) {
             finalize(self, nullptr);
@@ -363,13 +391,13 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
                 });
         });
 
-        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, JS::Value) {
+        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, Streams::StreamError) {
             if (!weak_self)
                 return;
             finalize(*weak_self, nullptr);
         });
 
-        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { global });
+        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { self.document().relevant_settings_object() });
     });
 
     m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
@@ -473,7 +501,7 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
     if (is_picture_in_picture_element()) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        return WebIDL::create_resolved_promise(realm, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *m_picture_in_picture_window }));
+        return WebIDL::create_resolved_promise(realm, GC::Ref<Bindings::Wrappable> { *m_picture_in_picture_window });
     }
 
     // 9. Let global be this's relevant global object.
@@ -609,16 +637,16 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     // 5. Set the last presented frame identifier to presentedFrames.
     m_last_presented_frame_identifier = presented_frames;
 
-    auto& realm = relevant_realm(*this);
     auto& global = relevant_global_object(*this);
-    auto metadata = JS::Object::create(realm, realm.intrinsics().object_prototype());
     auto presentation_time = HighResolutionTime::relative_high_resolution_time(presented_frame->presentation_time.to_seconds_f64() * 1000.0, global);
-    MUST(metadata->create_data_property_or_throw("presentationTime"_utf16_fly_string, JS::Value(max(0.0, presentation_time))));
-    MUST(metadata->create_data_property_or_throw("expectedDisplayTime"_utf16_fly_string, JS::Value(now + document().page().client().rendering_frame_interval_in_milliseconds())));
-    MUST(metadata->create_data_property_or_throw("width"_utf16_fly_string, JS::Value(presented_frame->width)));
-    MUST(metadata->create_data_property_or_throw("height"_utf16_fly_string, JS::Value(presented_frame->height)));
-    MUST(metadata->create_data_property_or_throw("mediaTime"_utf16_fly_string, JS::Value(presented_frame->media_time.to_seconds_f64())));
-    MUST(metadata->create_data_property_or_throw("presentedFrames"_utf16_fly_string, JS::Value(static_cast<double>(presented_frames))));
+    VideoFrameCallbackMetadata metadata {
+        .presentation_time = max(0.0, presentation_time),
+        .expected_display_time = now + document().page().client().rendering_frame_interval_in_milliseconds(),
+        .width = presented_frame->width,
+        .height = presented_frame->height,
+        .media_time = presented_frame->media_time.to_seconds_f64(),
+        .presented_frames = static_cast<double>(presented_frames),
+    };
 
     // 6. Let callbacks be the list of video frame request callbacks.
     // 7. Set video's list of video frame request callbacks to be empty.
@@ -630,16 +658,19 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     };
 
     // 8. For each entry of callbacks:
-    for (size_t index = 0; index < m_running_video_frame_request_callbacks.size(); index++) {
-        // 1. If entry's canceled boolean is true, continue.
-        auto callback = m_running_video_frame_request_callbacks[index].callback;
-        if (!callback)
-            continue;
+    //    1. If entry's canceled boolean is true, continue.
+    //    2. Invoke entry with « now, metadata » and "report".
+    // NB: The Rust bindings convert the metadata to a dictionary object of the relevant realm of the video, and
+    //     report what a callback throws to its console.
+    web_html_run_video_frame_request_callbacks(*this, JS::HostABI::object_to_abi(&global), now, metadata);
+}
 
-        // 2. Invoke entry with « now, metadata » and "report".
-        JS::Value arguments[] { JS::Value(now), metadata };
-        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(realm.vm(), *callback, arguments, 2, realm);
-    }
+bool HTMLVideoElement::running_video_frame_request_callback(size_t index, GC::Ptr<WebIDL::CallbackType>& callback) const
+{
+    if (index >= m_running_video_frame_request_callbacks.size())
+        return false;
+    callback = m_running_video_frame_request_callbacks[index].callback;
+    return true;
 }
 
 void HTMLVideoElement::request_rendering_update_for_video_frame_callbacks()

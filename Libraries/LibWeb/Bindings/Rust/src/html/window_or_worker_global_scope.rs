@@ -14,13 +14,16 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{Gc, JSObject, MarkedVec, Object, Trace, Value, Vm, object_from_abi};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, JSObject, MarkedVec, Object, Trace, Value, Vm, object_from_abi,
+};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ByteString, UsvString};
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::DomEventTarget;
-use crate::bindings::dom_node::hook_exception;
+use crate::bindings::dom_node::{hook_exception, wrap_wrappable};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{pending_steps, run_pending_steps};
@@ -39,7 +42,7 @@ unsafe extern "C" {
         global_object: *mut c_void,
         milliseconds: u64,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     );
     fn web_html_window_or_worker_global_scope_trusted_types(global_object: *mut c_void) -> *mut c_void;
 }
@@ -167,10 +170,12 @@ unsafe extern "C" {
         exception: *mut HookException,
         global_scope: *mut c_void,
         is_window: bool,
-        realm: *mut c_void,
         which: GlobalScopeObject,
-        result: *mut Value,
+        result: *mut ObjectToWrap,
     ) -> bool;
+    /// The wrapper of an object of an interface implemented in Rust in the wrapper world of the realm, see the
+    /// generated bindings.
+    fn web_rust_bindings_wrap(realm: *mut c_void, interface_name: u16, cell: *mut c_void) -> *mut c_void;
     fn web_html_global_scope_string(global_scope: *mut c_void, is_window: bool, which: GlobalScopeString) -> usize;
     fn web_html_global_scope_boolean(global_scope: *mut c_void, is_window: bool, which: GlobalScopeBoolean) -> bool;
     fn web_html_global_scope_request_animation_frame(
@@ -209,8 +214,7 @@ unsafe extern "C" {
         string: usize,
         handler: *mut c_void,
         timeout: i32,
-        arguments: *const Value,
-        argument_count: usize,
+        arguments: *mut c_void,
         repeat: bool,
         id: *mut i32,
     ) -> bool;
@@ -232,6 +236,16 @@ fn window_or_worker(this: &DomEventTarget) -> (*mut c_void, bool) {
     })
 }
 
+/// An object of a global scope that web_html_global_scope_object() returns for the bindings to wrap: the cell of a
+/// Bindings::GCAllocatedWrappable, or that of an object of an interface implemented in Rust, which is wrapped as an
+/// object of the interface it names.
+#[repr(C)]
+struct ObjectToWrap {
+    cell: *mut c_void,
+    is_rust_interface_object: bool,
+    interface_name: u16,
+}
+
 /// The object of the global scope, wrapped in the realm of the call context.
 pub(crate) fn global_scope_object(
     this: &DomEventTarget,
@@ -240,22 +254,34 @@ pub(crate) fn global_scope_object(
 ) -> WebIdlResult<Value> {
     let (global_scope, is_window) = window_or_worker(this);
     let mut exception = HookException::new();
-    let mut object = Value::UNDEFINED;
-    // SAFETY: The slot holds no exception, and the global scope and the realm are live.
-    let completed = unsafe {
-        web_html_global_scope_object(
-            &raw mut exception,
-            global_scope,
-            is_window,
-            cx.realm().as_ptr().cast(),
-            which,
-            &raw mut object,
-        )
+    let mut object = ObjectToWrap {
+        cell: core::ptr::null_mut(),
+        is_rust_interface_object: false,
+        interface_name: 0,
     };
+    // SAFETY: The slot holds no exception, and the global scope is live.
+    let completed =
+        unsafe { web_html_global_scope_object(&raw mut exception, global_scope, is_window, which, &raw mut object) };
     if !completed {
         return Err(hook_exception(cx.vm(), &mut exception));
     }
-    Ok(object)
+    let Some(cell) = NonNull::new(object.cell) else {
+        // NB: The event of a Window that is not handling one is undefined, and any other object that is missing null.
+        return Ok(if matches!(which, GlobalScopeObject::Event) {
+            Value::UNDEFINED
+        } else {
+            Value::NULL
+        });
+    };
+    if !object.is_rust_interface_object {
+        // SAFETY: LibWeb returns the cell of a live Bindings::GCAllocatedWrappable.
+        return Ok(Value::from_object(unsafe { wrap_wrappable(cx, cell) }));
+    }
+    // SAFETY: The realm is live, and LibWeb returns the live cell of an object of the interface.
+    let wrapper = unsafe { web_rust_bindings_wrap(cx.realm().as_ptr().cast(), object.interface_name, cell.as_ptr()) };
+    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
+    // SAFETY: The bindings return a live wrapper.
+    Ok(Value::from_object(unsafe { Gc::from_non_null(wrapper) }))
 }
 
 /// The string of the global scope.
@@ -352,6 +378,19 @@ pub(crate) fn atob(this: &DomEventTarget, cx: &mut CallContext, data: Utf16Strin
     Ok(ByteString::from_bytes(bytes))
 }
 
+/// The arguments of a timer whose handler is a Function, which the timer initialization steps keep in the task that
+/// invokes the handler, and pass again when they run for a repeating timer.
+#[derive(Trace)]
+struct TimerArguments {
+    values: Box<[Value]>,
+}
+
+static TIMER_ARGUMENTS_CLASS: EmbedderClass<TimerArguments> = EmbedderClass::new("HTMLTimerArguments");
+
+impl EmbedderValue for TimerArguments {
+    const CLASS: &'static EmbedderClass<Self> = &TIMER_ARGUMENTS_CLASS;
+}
+
 /// The timer initialization steps of setTimeout() and setInterval(),
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 fn set_timer(
@@ -368,7 +407,17 @@ fn set_timer(
         TimerHandler::Function(callback) => (TimerHandlerKind::Function, 0, callback.as_ptr()),
         TimerHandler::TrustedScript(script) => (TimerHandlerKind::TrustedScript, 0, cell_into_abi(*script)),
     };
-    let arguments = arguments.values();
+    // NB: Only a Function handler is invoked with the arguments, so they are kept for no other handler, and not
+    //     when there are none.
+    let arguments = match &handler {
+        TimerHandler::Function(_) if !arguments.is_empty() => TIMER_ARGUMENTS_CLASS
+            .allocate(cx.vm(), |_| TimerArguments {
+                values: arguments.values().to_vec().into_boxed_slice(),
+            })
+            .as_ptr()
+            .cast(),
+        _ => core::ptr::null_mut(),
+    };
     let mut exception = HookException::new();
     let mut id = 0;
     // SAFETY: The slot holds no exception, the global scope, the handler and the arguments are live, and the string is
@@ -382,8 +431,7 @@ fn set_timer(
             string,
             handler_cell,
             timeout,
-            arguments.as_ptr(),
-            arguments.len(),
+            arguments,
             repeat,
             &raw mut id,
         )
@@ -392,6 +440,44 @@ fn set_timer(
         return Err(hook_exception(cx.vm(), &mut exception));
     }
     Ok(id)
+}
+
+/// Step 5 of the task of the timer initialization steps: invokes the handler, a Function, given the arguments and
+/// "report", and with callback this value set to thisArg, given the global scope, a Window or a WorkerGlobalScope, and
+/// whether it is a Window, and the arguments that set_timer() kept, or null for none,
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+///
+/// # Safety
+///
+/// `global_scope` must be the live cell of the global scope, and `arguments` null or live timer arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_invoke_timer_handler(
+    callback: &LentCppCell<cpp_class::CallbackType>,
+    global_scope: NonNull<c_void>,
+    is_window: bool,
+    arguments: *mut c_void,
+) {
+    let vm = Vm::of_this_thread();
+    let callback = CallbackFunction::from_lent(callback);
+
+    // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that
+    //    corresponds to global.
+    // NB: That is the this value of the global environment of the relevant realm of global.
+    // SAFETY: Guaranteed by the caller, and LibWeb returns the live relevant global object.
+    let global = unsafe {
+        object_from_abi(web_html_global_scope_relevant_global_object(
+            global_scope.as_ptr(),
+            is_window,
+        ))
+    };
+    let this_value = global.shape().realm().global_environment().global_this_value();
+
+    let arguments = NonNull::new(arguments).map(|arguments| {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { Gc::<EmbedderCell<TimerArguments>>::from_non_null(arguments.cast()) }
+    });
+    let values = arguments.as_ref().map_or(&[][..], |arguments| &arguments.values[..]);
+    callback.invoke_with_this_and_report(vm, Value::from_object(this_value), values);
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
@@ -528,4 +614,15 @@ pub(crate) fn cancel_animation_frame(this: &DomEventTarget, cx: &mut CallContext
         return Err(hook_exception(cx.vm(), &mut exception));
     }
     Ok(())
+}
+
+/// Invokes the frame request callback of requestAnimationFrame() of a Window or a DedicatedWorkerGlobalScope with the
+/// timestamp, and reports what it throws to the console of the realm of the callback function.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_invoke_frame_request_callback(callback: &LentCppCell<cpp_class::CallbackType>, now: f64) {
+    let vm = Vm::of_this_thread();
+    let callback = CallbackFunction::from_lent(callback);
+    if let Err(error) = callback.invoke(vm, None, &[Value::from_f64(now)]) {
+        crate::bindings::interface::report_an_exception(callback.callback_realm(), error.value());
+    }
 }

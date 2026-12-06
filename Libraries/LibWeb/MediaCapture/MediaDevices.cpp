@@ -66,7 +66,7 @@ GC_DEFINE_ALLOCATOR(MediaDevices);
 static void resolve_media_stream_promise(WebIDL::Promise& promise, GC::Ref<MediaStream> stream)
 {
     auto& realm = HTML::relevant_realm(*promise.promise());
-    WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, stream));
+    WebIDL::resolve_promise(realm, promise, stream);
 }
 
 static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& result_list)
@@ -75,7 +75,8 @@ static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC:
     GC::Ref<JS::Array> array = MUST(JS::Array::create(realm, result_list.size()));
     for (size_t index = 0; index < result_list.size(); ++index) {
         JS::PropertyKey property_index { index };
-        if (array->create_data_property(property_index, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, result_list[index])).is_error()) {
+        auto* wrapper = Bindings::web_rust_bindings_wrap(&realm, to_underlying(MediaDeviceInfo::s_interface_name), result_list[index].ptr());
+        if (array->create_data_property(property_index, wrapper).is_error()) {
             WebIDL::reject_promise(promise, WebIDL::OperationError::create(realm, "Failed to build enumerateDevices result"_utf16));
             return;
         }
@@ -229,6 +230,15 @@ bool MediaDevices::is_in_view() const
 {
     auto const& document = m_window->associated_document();
     return document.is_fully_active() && document.visibility_state() == HTML::VisibilityState::Visible;
+}
+
+bool MediaDevices::is_capturing() const
+{
+    for (auto const& weak_track : m_media_stream_track_sources) {
+        if (auto track = weak_track.ptr(); track && track->track_ready_state() == MediaStreamTrackState::Live)
+            return true;
+    }
+    return false;
 }
 
 bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const

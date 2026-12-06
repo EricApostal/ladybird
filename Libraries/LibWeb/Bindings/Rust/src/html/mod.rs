@@ -16,6 +16,8 @@ pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
 #[cfg(not(test))]
+pub(crate) mod async_wait_hooks;
+#[cfg(not(test))]
 pub(crate) mod audio_track;
 #[cfg(not(test))]
 pub(crate) mod audio_track_list;
@@ -72,6 +74,8 @@ pub(crate) mod close_watcher;
 #[cfg(not(test))]
 pub(crate) mod command_event;
 #[cfg(not(test))]
+pub(crate) mod console_input_completion;
+#[cfg(not(test))]
 pub(crate) mod cross_origin;
 #[cfg(not(test))]
 pub(crate) mod custom_element_algorithms;
@@ -89,6 +93,10 @@ pub(crate) mod data_transfer_item;
 pub(crate) mod data_transfer_item_list;
 #[cfg(not(test))]
 pub(crate) mod dedicated_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod devtools_object_table;
+#[cfg(not(test))]
+pub(crate) mod diagnostic_hooks;
 #[cfg(not(test))]
 pub(crate) mod dom_parser;
 #[cfg(not(test))]
@@ -136,6 +144,8 @@ pub(crate) mod html_anchor_element;
 #[cfg(not(test))]
 pub(crate) mod html_area_element;
 #[cfg(not(test))]
+pub(crate) mod html_audio_element;
+#[cfg(not(test))]
 pub(crate) mod html_base_element;
 #[cfg(not(test))]
 pub(crate) mod html_button_element;
@@ -155,6 +165,8 @@ pub(crate) mod html_form_element;
 pub(crate) mod html_frame_element;
 #[cfg(not(test))]
 pub(crate) mod html_iframe_element;
+#[cfg(not(test))]
+pub(crate) mod html_image_element;
 #[cfg(not(test))]
 pub(crate) mod html_input_element;
 #[cfg(not(test))]

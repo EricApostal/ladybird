@@ -165,33 +165,47 @@ static WindowOrWorkerGlobalScopeMixin& as_window_or_worker_global_scope(DOM::Eve
     return as_worker_global_scope(target);
 }
 
+// NB: An object that the Rust bindings wrap: the cell of a Bindings::GCAllocatedWrappable, or that of an object of an
+//     interface implemented in Rust, which they wrap as an object of the interface it names. A null cell is null,
+//     or for the event of a Window, undefined.
+struct ObjectToWrap {
+    void* cell { nullptr };
+    bool is_rust_interface_object { false };
+    u16 interface_name { 0 };
+};
+
 template<typename T>
-static JS::Value wrapped(JS::Realm& realm, GC::Ref<T> object)
+static ObjectToWrap object_to_wrap(GC::Ref<T> object)
 {
-    return wrap(Bindings::host_defined_wrapper_world(realm), realm, object).ptr();
+    if constexpr (Bindings::RustInterfaceHandle<T>)
+        return { static_cast<Bindings::RustInterfaceCell*>(object.ptr()), true, to_underlying(T::s_interface_name) };
+    else
+        return { static_cast<GC::Cell*>(object.ptr()), false, 0 };
 }
 
 template<typename T>
-static JS::Value wrapped(JS::Realm& realm, GC::Ptr<T> object)
+static ObjectToWrap object_to_wrap(GC::Ptr<T> object)
 {
     if (!object)
-        return JS::js_null();
-    return wrapped(realm, GC::Ref { *object });
+        return {};
+    return object_to_wrap(GC::Ref { *object });
 }
 
-static JS::Value window_proxy_value(JS::Realm& realm, GC::Ptr<WindowProxy const> window_proxy)
-{
-    if (!window_proxy)
-        return JS::js_null();
-    if (auto browsing_context = window_proxy->associated_browsing_context())
-        return &browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(realm), realm)->object();
-    return &const_cast<WindowProxy&>(*window_proxy).object();
+// NB: The Rust bindings invoke the callbacks of requestIdleCallback() and requestAnimationFrame() of a Window, in
+//     Libraries/LibWeb/Bindings/Rust/src/html/window.rs and window_or_worker_global_scope.rs.
+extern "C" {
+// Invokes the idle request callback with the wrapper of the deadline in the realm of the callback function, and reports
+// what it throws to the console of the relevant realm of the window.
+void web_html_invoke_idle_request_callback(WebIDL::CallbackType&, RequestIdleCallback::IdleDeadline&, Window&);
+// Invokes the frame request callback with the timestamp, and reports what it throws to the console of the realm of the
+// callback function.
+void web_html_invoke_frame_request_callback(WebIDL::CallbackType&, double now);
 }
 
 extern "C" {
 double web_html_window_metric(DOM::EventTarget*, WindowMetric);
 void web_html_window_move_or_resize(DOM::EventTarget*, WindowMoveOrResize, i32, i32);
-bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, JS::Realm*, GlobalScopeObject, JSValue* result);
+bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, GlobalScopeObject, ObjectToWrap* result);
 CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget*);
 CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget*);
 FlatPtr web_html_global_scope_string(DOM::EventTarget*, bool is_window, GlobalScopeString);
@@ -204,7 +218,9 @@ bool web_html_window_confirm(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_prompt(DOM::EventTarget*, FlatPtr message, FlatPtr default_, FlatPtr* result);
 bool web_html_window_find(DOM::EventTarget*, FlatPtr string);
 bool web_html_window_open(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr url, FlatPtr target, FlatPtr features, WindowProxy** result);
-JSValue web_html_window_cross_origin_value(DOM::EventTarget*, RemoteWindow*, JS::Realm*, WindowCrossOriginValue);
+JSObject* web_html_window_cross_origin_window_proxy(DOM::EventTarget*, RemoteWindow*, void* realm, WindowCrossOriginValue);
+GC::Cell* web_html_window_cross_origin_location(DOM::EventTarget*, RemoteWindow*);
+u32 web_html_window_cross_origin_number(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginValue);
 void web_html_window_cross_origin_steps(DOM::EventTarget*, RemoteWindow*, WindowCrossOriginSteps);
 RemoteNavigable* web_html_remote_window_navigable(RemoteWindow*);
 void web_html_window_set_opener_browsing_context_to_null(DOM::EventTarget*);
@@ -220,9 +236,9 @@ bool web_html_global_scope_cancel_animation_frame(DOM::RustFFI::HookException*, 
 JSObject* web_html_global_scope_relevant_global_object(DOM::EventTarget*, bool is_window);
 bool web_html_global_scope_btoa(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
 bool web_html_global_scope_atob(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
-bool web_html_global_scope_set_timer(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id);
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, i32* id);
 void web_html_global_scope_clear_timer(DOM::EventTarget*, bool is_window, i32 id, bool repeat);
-bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr const* urls, size_t count);
+bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr const* urls, size_t count, bool (*run_classic_script)(void*, ClassicScript&), void* context);
 MessagePort* web_html_dedicated_worker_global_scope_internal_port(DOM::EventTarget*);
 void web_html_worker_global_scope_close(DOM::EventTarget*, bool is_dedicated);
 }
@@ -269,80 +285,80 @@ void web_html_window_move_or_resize(DOM::EventTarget* target, WindowMoveOrResize
     VERIFY_NOT_REACHED();
 }
 
-bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, JS::Realm* realm, GlobalScopeObject which, JSValue* result)
+bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, GlobalScopeObject which, ObjectToWrap* result)
 {
-    auto value = [&]() -> WebIDL::ExceptionOr<JS::Value> {
+    auto value = [&]() -> WebIDL::ExceptionOr<ObjectToWrap> {
         switch (which) {
         case GlobalScopeObject::History:
-            return wrapped(*realm, as_window(target).history());
+            return object_to_wrap(as_window(target).history());
         case GlobalScopeObject::Navigation:
-            return wrapped(*realm, as_window(target).navigation());
+            return object_to_wrap(as_window(target).navigation());
         case GlobalScopeObject::Locationbar:
-            return wrapped(*realm, as_window(target).locationbar());
+            return object_to_wrap(as_window(target).locationbar());
         case GlobalScopeObject::Menubar:
-            return wrapped(*realm, as_window(target).menubar());
+            return object_to_wrap(as_window(target).menubar());
         case GlobalScopeObject::Personalbar:
-            return wrapped(*realm, as_window(target).personalbar());
+            return object_to_wrap(as_window(target).personalbar());
         case GlobalScopeObject::Scrollbars:
-            return wrapped(*realm, as_window(target).scrollbars());
+            return object_to_wrap(as_window(target).scrollbars());
         case GlobalScopeObject::Statusbar:
-            return wrapped(*realm, as_window(target).statusbar());
+            return object_to_wrap(as_window(target).statusbar());
         case GlobalScopeObject::Toolbar:
-            return wrapped(*realm, as_window(target).toolbar());
+            return object_to_wrap(as_window(target).toolbar());
         case GlobalScopeObject::FrameElement:
-            return wrapped(*realm, GC::Ptr { const_cast<DOM::Element*>(as_window(target).frame_element().ptr()) });
+            return object_to_wrap(GC::Ptr { const_cast<DOM::Element*>(as_window(target).frame_element().ptr()) });
         case GlobalScopeObject::Navigator:
-            return wrapped(*realm, as_window(target).navigator());
+            return object_to_wrap(as_window(target).navigator());
         case GlobalScopeObject::CookieStore:
-            return wrapped(*realm, as_window(target).cookie_store());
+            return object_to_wrap(as_window(target).cookie_store());
         case GlobalScopeObject::Screen:
-            return wrapped(*realm, as_window(target).screen());
+            return object_to_wrap(as_window(target).screen());
         case GlobalScopeObject::VisualViewport:
-            return wrapped(*realm, as_window(target).visual_viewport());
+            return object_to_wrap(as_window(target).visual_viewport());
         case GlobalScopeObject::Event: {
             auto event = as_window(target).event();
             if (!event.has<GC::Ref<DOM::Event>>())
-                return JS::js_undefined();
-            return wrapped(*realm, event.get<GC::Ref<DOM::Event>>());
+                return ObjectToWrap {};
+            return object_to_wrap(event.get<GC::Ref<DOM::Event>>());
         }
         case GlobalScopeObject::External:
-            return wrapped(*realm, as_window(target).external());
+            return object_to_wrap(as_window(target).external());
         case GlobalScopeObject::SpeechSynthesis:
-            return wrapped(*realm, as_window(target).speech_synthesis());
+            return object_to_wrap(as_window(target).speech_synthesis());
         case GlobalScopeObject::LocalStorage:
-            return wrapped(*realm, TRY(as_window(target).local_storage()));
+            return object_to_wrap(TRY(as_window(target).local_storage()));
         case GlobalScopeObject::SessionStorage:
-            return wrapped(*realm, TRY(as_window(target).session_storage()));
+            return object_to_wrap(TRY(as_window(target).session_storage()));
         case GlobalScopeObject::WorkerLocation:
-            return wrapped(*realm, as_worker_global_scope(target).location());
+            return object_to_wrap(as_worker_global_scope(target).location());
         case GlobalScopeObject::WorkerNavigator:
-            return wrapped(*realm, as_worker_global_scope(target).navigator());
+            return object_to_wrap(as_worker_global_scope(target).navigator());
         case GlobalScopeObject::ServiceWorkerCookieStore:
-            return wrapped(*realm, static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).cookie_store());
+            return object_to_wrap(static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).cookie_store());
         case GlobalScopeObject::Document:
-            return wrapped(*realm, GC::Ref { const_cast<DOM::Document&>(*as_window(target).document()) });
+            return object_to_wrap(GC::Ref { const_cast<DOM::Document&>(*as_window(target).document()) });
         default:
             break;
         }
         auto& global_scope = as_window_or_worker_global_scope(target, is_window);
         switch (which) {
         case GlobalScopeObject::Crypto:
-            return wrapped(*realm, global_scope.crypto());
+            return object_to_wrap(global_scope.crypto());
         case GlobalScopeObject::Performance:
-            return wrapped(*realm, global_scope.performance());
+            return object_to_wrap(global_scope.performance());
         case GlobalScopeObject::IndexedDB:
-            return wrapped(*realm, global_scope.indexed_db());
+            return object_to_wrap(global_scope.indexed_db());
         case GlobalScopeObject::Caches:
-            return wrapped(*realm, global_scope.caches());
+            return object_to_wrap(global_scope.caches());
         case GlobalScopeObject::TrustedTypes:
-            return wrapped(*realm, global_scope.trusted_types());
+            return object_to_wrap(global_scope.trusted_types());
         default:
             VERIFY_NOT_REACHED();
         }
     }();
     if (!DOM::completed_normally(*exception, value))
         return false;
-    *result = JS::HostABI::value_to_abi(value.release_value());
+    *result = value.release_value();
     return true;
 }
 
@@ -432,35 +448,63 @@ bool web_html_window_open(DOM::RustFFI::HookException* exception, DOM::EventTarg
     return true;
 }
 
-JSValue web_html_window_cross_origin_value(DOM::EventTarget* target, RemoteWindow* remote_window, JS::Realm* realm, WindowCrossOriginValue which)
+// NB: The object that scripts of the realm see for the WindowProxy that a member of a Window, or of the RemoteWindow
+//     that stands for one, returns, which cross-origin access allows, or null if it returns null. A RemoteWindow
+//     declares those members as Window does. The opener is the object of the WindowProxy itself.
+JSObject* web_html_window_cross_origin_window_proxy(DOM::EventTarget* target, RemoteWindow* remote_window, void* realm, WindowCrossOriginValue which)
 {
-    // NB: A RemoteWindow declares the members that cross-origin access allows as Window does.
-    auto value = [&](auto& window) -> JS::Value {
+    auto window_proxy = [&](auto& window) -> GC::Ptr<WindowProxy const> {
         switch (which) {
         case WindowCrossOriginValue::Window:
-            return window_proxy_value(*realm, window.window());
+            return window.window();
         case WindowCrossOriginValue::Self:
-            return window_proxy_value(*realm, window.self());
-        case WindowCrossOriginValue::Location:
-            return wrapped(*realm, window.location());
-        case WindowCrossOriginValue::Closed:
-            return JS::Value(window.closed());
+            return window.self();
         case WindowCrossOriginValue::Frames:
-            return window_proxy_value(*realm, window.frames());
-        case WindowCrossOriginValue::Length:
-            return JS::Value(window.length());
+            return window.frames();
         case WindowCrossOriginValue::Top:
-            return window_proxy_value(*realm, window.top());
+            return window.top();
         case WindowCrossOriginValue::Opener:
             return window.opener();
         case WindowCrossOriginValue::Parent:
-            return window_proxy_value(*realm, window.parent());
+            return window.parent();
+        default:
+            VERIFY_NOT_REACHED();
         }
-        VERIFY_NOT_REACHED();
+    };
+    auto* proxy = const_cast<WindowProxy*>(remote_window ? window_proxy(*remote_window).ptr() : window_proxy(as_window(target)).ptr());
+    if (!proxy)
+        return nullptr;
+    if (which != WindowCrossOriginValue::Opener) {
+        if (auto browsing_context = proxy->associated_browsing_context()) {
+            auto& js_realm = *static_cast<JS::Realm*>(realm);
+            return JS::HostABI::object_to_abi(&browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(js_realm), js_realm)->object());
+        }
+    }
+    return JS::HostABI::object_to_abi(&proxy->object());
+}
+
+GC::Cell* web_html_window_cross_origin_location(DOM::EventTarget* target, RemoteWindow* remote_window)
+{
+    if (remote_window)
+        return remote_window->location().ptr();
+    return as_window(target).location().ptr();
+}
+
+u32 web_html_window_cross_origin_number(DOM::EventTarget* target, RemoteWindow* remote_window, WindowCrossOriginValue which)
+{
+    auto number = [&](auto& window) -> u32 {
+        switch (which) {
+        case WindowCrossOriginValue::Closed:
+            return window.closed();
+        case WindowCrossOriginValue::Length:
+            return window.length();
+        default:
+            VERIFY_NOT_REACHED();
+        }
     };
     if (remote_window)
-        return JS::HostABI::value_to_abi(value(*remote_window));
-    return JS::HostABI::value_to_abi(value(as_window(target)));
+        return number(*remote_window);
+    return number(as_window(target));
 }
 
 void web_html_window_cross_origin_steps(DOM::EventTarget* target, RemoteWindow* remote_window, WindowCrossOriginSteps which)
@@ -552,12 +596,10 @@ u32 web_html_window_request_idle_callback(DOM::EventTarget* target, WebIDL::Call
     // NB: A plain GC reference rather than a GC::Root, for the same reason as in
     //     web_html_global_scope_request_animation_frame() below: the window's idle callback lists trace the handler, so
     //     the callback lives exactly as long as the window's document.
-    // NB: An exception that the callback throws is reported to the console of the window's principal realm.
+    // NB: An exception that the callback throws is reported to the console of the window's relevant realm.
     auto& window = as_window(target);
     auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }, GC::Ref { window }), [](GC::Ref<WebIDL::CallbackType>& callback, GC::Ref<Window>& window, GC::Ref<RequestIdleCallback::IdleDeadline> deadline) {
-        auto& callback_realm = callback->callback->shape().realm();
-        JS::Value arguments[] { wrap(Bindings::host_defined_wrapper_world(callback_realm), callback_realm, deadline) };
-        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(callback->vm(), *callback, arguments, 1, window->principal_realm());
+        web_html_invoke_idle_request_callback(*callback, *deadline, *window);
     });
     Optional<u32> options_timeout;
     if (has_timeout)
@@ -586,8 +628,7 @@ bool web_html_global_scope_request_animation_frame(DOM::RustFFI::HookException* 
     //     would keep a callback that never runs (a hidden document gets no animation frames) alive for the life of
     //     the process, and with it the window, its document, and everything the document holds.
     auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }), [](GC::Ref<WebIDL::CallbackType>& callback, double now) {
-        JS::Value arguments[] { JS::Value(now) };
-        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(callback->vm(), *callback, arguments, 1, callback->callback->shape().realm());
+        web_html_invoke_frame_request_callback(*callback, now);
     });
     *handle = as_window(target).request_animation_frame(handler);
     return true;
@@ -629,7 +670,7 @@ bool web_html_global_scope_atob(DOM::RustFFI::HookException* exception, DOM::Eve
     return string_completed(*exception, as_window_or_worker_global_scope(target, is_window).atob(string), result);
 }
 
-bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, JSValue const* arguments, size_t argument_count, bool repeat, i32* id)
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, i32* id)
 {
     *id = 0;
     TimerHandler timer_handler = [&]() -> TimerHandler {
@@ -643,13 +684,9 @@ bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM
         }
         VERIFY_NOT_REACHED();
     }();
-    GC::RootVector<JS::Value> timer_arguments;
-    timer_arguments.ensure_capacity(argument_count);
-    for (size_t i = 0; i < argument_count; ++i)
-        timer_arguments.unchecked_append(JS::HostABI::value_from_abi(arguments[i]));
     auto& global_scope = as_window_or_worker_global_scope(target, is_window);
-    auto result = repeat ? global_scope.set_interval(move(timer_handler), timeout, move(timer_arguments))
-                         : global_scope.set_timeout(move(timer_handler), timeout, move(timer_arguments));
+    auto result = repeat ? global_scope.set_interval(move(timer_handler), timeout, arguments)
+                         : global_scope.set_timeout(move(timer_handler), timeout, arguments);
     if (!DOM::completed_normally(*exception, result))
         return false;
     *id = result.release_value();
@@ -664,13 +701,15 @@ void web_html_global_scope_clear_timer(DOM::EventTarget* target, bool is_window,
     global_scope.clear_timeout(id);
 }
 
-bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, FlatPtr const* urls, size_t count)
+bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, FlatPtr const* urls, size_t count, bool (*run_classic_script)(void*, ClassicScript&), void* context)
 {
     Vector<Utf16String> url_strings;
     url_strings.ensure_capacity(count);
     for (size_t i = 0; i < count; ++i)
         url_strings.unchecked_append(Utf16String::from_raw(urls[i]));
-    auto result = as_worker_global_scope(target).import_scripts(url_strings);
+    auto result = as_worker_global_scope(target).import_scripts(url_strings, [&](ClassicScript& script) {
+        return run_classic_script(context, script);
+    });
     return DOM::completed_normally(*exception, result);
 }
 

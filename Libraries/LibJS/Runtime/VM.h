@@ -43,7 +43,6 @@
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibJS/Runtime/FunctionKind.h>
-#include <LibJS/Runtime/InterpreterStack.h>
 #include <LibJS/Runtime/ModuleRequest.h>
 #include <LibJS/Runtime/Promise.h>
 #include <LibJS/Runtime/PromiseJob.h>
@@ -52,22 +51,6 @@
 #include <LibJS/Runtime/Value.h>
 
 namespace JS {
-
-struct AsyncWaitQueue;
-
-// wake() receives an owned native queue reference on any thread. Dispatch it on the VM's thread, and release it even
-// if dispatch is canceled. destroy() runs on any thread after the final wake() returns; the other callbacks run on
-// the VM's thread, while their realm is live.
-struct AsyncWaitHooks {
-    AK_ALLOC_WITH_KMALLOC;
-
-    void* data;
-    void (*wake)(void*, AsyncWaitQueue const*);
-    void (*destroy)(void*);
-    void (*enqueue_resolution)(void*, u64, Realm&);
-    i32 (*schedule_timeout)(void*, u64, Realm&, double);
-    void (*cancel_timeout)(void*, Realm&, i32);
-};
 
 enum class EvalMode {
     Direct,
@@ -352,11 +335,6 @@ public:
     Value argument(size_t index) const { return running_execution_context().argument(index); }
     Value this_value() const { return running_execution_context().this_value.value(); }
 
-    InterpreterStack& interpreter_stack() { return m_interpreter_stack; }
-
-    // Ends the synchronous run of code during which the targets of the WeakRefs it dereferenced stay alive.
-    void finish_execution_generation();
-
     // 9.4.2 ResolveBinding ( name [ , env ] ), https://tc39.es/ecma262/#sec-resolvebinding
     // Returns the base of the Reference Record, or null if the reference is unresolvable.
     ThrowCompletionOr<GC::Ptr<Environment>> resolve_binding(Utf16FlyString const&, Strict, GC::Ptr<Environment> = nullptr);
@@ -396,15 +374,7 @@ public:
 
     CommonPropertyNames names;
 
-    Function<void(Object const&, PropertyKey const&)> on_unimplemented_property_access;
-
     void set_agent(OwnPtr<Agent>);
-    void set_async_wait_hooks(AsyncWaitHooks);
-    static void dispatch_async_wait_queue(AsyncWaitQueue const*);
-    static void release_async_wait_queue(AsyncWaitQueue const*);
-    void resolve_async_wait(u64 id);
-    void timeout_async_wait(u64 id);
-    void async_wait_timer_fired(u64 id);
 
     // How Error.prototype.stack writes its frames and how Function.prototype.toString writes a built-in function: the
     // embedder's choice, since scripts read both to tell engines apart. This goes for all the VMs of the process, on any
@@ -433,7 +403,6 @@ public:
     Function<ThrowCompletionOr<Value>(JobCallback&, Value, ReadonlySpan<Value>)> host_call_job_callback;
     Function<void(PromiseJob, GC::Ptr<Realm>)> host_enqueue_promise_job;
     Function<GC::Ref<JobCallback>(FunctionObject&)> host_make_job_callback;
-    Function<void(Utf16View)> host_unrecognized_date_string;
     Function<bool()> host_promise_job_queue_is_empty;
 
     // The frames of the execution context stack from the running one down, with where in its source code each one is.
@@ -448,7 +417,6 @@ public:
     [[nodiscard]] Optional<SourceRange> innermost_source_range() const;
 
 private:
-    friend class InterpreterStack;
     friend struct HostHookThunks;
 
     enum class WellKnownSymbol : u8 {
@@ -528,7 +496,6 @@ private:
 
     mutable u32 m_reference_count { 1 };
     GC::Heap* m_heap { nullptr };
-    InterpreterStack m_interpreter_stack { *this };
     ErrorMessages m_error_messages;
     OwnPtr<Agent> m_agent;
 };

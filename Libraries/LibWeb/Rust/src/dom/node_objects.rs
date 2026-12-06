@@ -47,6 +47,7 @@ use super::node_core::NODE_IS_CONNECTED;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_core::ProcessingInstructionCore;
+use super::node_core::TreeVersions;
 use super::node_ref::NodeRef;
 use super::prefix::AttrPrefix;
 use super::prefix::CharacterDataPrefix;
@@ -69,10 +70,7 @@ crate::stage::main_thread_ffi_entries!(without_host);
 #[repr(C)]
 pub struct NodeObjectHooks {
     pub text_vtable: *const c_void,
-    /// The vtable pointer of the SlottableMixin base of DOM::Text, which TextPrefix keeps in an opaque slot.
-    pub text_slottable_mixin_vtable: *const c_void,
     pub cdata_section_vtable: *const c_void,
-    pub cdata_section_slottable_mixin_vtable: *const c_void,
     pub comment_vtable: *const c_void,
     pub processing_instruction_vtable: *const c_void,
     pub document_type_vtable: *const c_void,
@@ -434,8 +432,9 @@ pub(super) fn allocate<T: RustCell>(
     allocator: &Allocator,
     make: impl FnOnce(NodePointer) -> T,
 ) -> NodeRef {
-    // SAFETY: The document is live, and its heap is that of the main thread, whose token the caller holds.
-    let heap = unsafe { cell::heap_of(NonNull::from(document.cell())) };
+    // OPTIMIZATION: The document keeps the address of its heap, so that making a node asks LibGC for it no more.
+    // NB: The heap of the document is that of the main thread, whose token the caller holds.
+    let heap = document.document_core().heap();
     // SAFETY: The allocator is one of objects of T. The document, which the caller holds on the stack, outlives a
     //         collection the allocation runs, and `make` neither allocates nor reads the cell.
     let object = unsafe {
@@ -720,25 +719,20 @@ pub(super) fn clone_single_node(main_thread: &mut MainThread<'_>, document: Node
     Some(copy)
 }
 
-/// The prefix of a new Text node of the class `class_id`, whose C++ class has the vtable pointer of `words` and the
-/// SlottableMixin vtable pointer `slottable_mixin_vtable`.
+/// The prefix of a new Text node of the class `class_id`, whose C++ class has the vtable pointer of `words`.
 #[inline(always)]
 fn text_prefix(
     words: CxxWords,
-    slottable_mixin_vtable: *const c_void,
     class_id: NodeClassId,
     node_type: NodeType,
     node: NodePointer,
     document: NodePointer,
     data: ak::Utf16String,
 ) -> TextPrefix {
-    TextPrefix::new(
-        CharacterDataPrefix {
-            node: NodePrefix::new(words, class_id, node_type, node, document),
-            core: CharacterDataCore::new(data),
-        },
-        slottable_mixin_vtable.addr() as u64,
-    )
+    TextPrefix::new(CharacterDataPrefix {
+        node: NodePrefix::new(words, class_id, node_type, node, document),
+        core: CharacterDataCore::new(data),
+    })
 }
 
 /// A new Text node with the node document `document` and the data `data`.
@@ -748,7 +742,6 @@ pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, d
     allocate(main_thread, document, &objects.text, |node| TextObject {
         text: text_prefix(
             objects.words(objects.hooks.text_vtable),
-            objects.hooks.text_slottable_mixin_vtable,
             NodeClassId::Text,
             NodeType::TEXT_NODE,
             node,
@@ -770,7 +763,6 @@ pub(super) fn create_cdata_section(
         CDATASectionObject {
             text: text_prefix(
                 objects.words(objects.hooks.cdata_section_vtable),
-                objects.hooks.cdata_section_slottable_mixin_vtable,
                 NodeClassId::CDATASection,
                 NodeType::CDATA_SECTION_NODE,
                 node,
@@ -897,6 +889,7 @@ pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, documen
                     node,
                     document_pointer,
                 )),
+                tree_versions: TreeVersions::new(),
                 core: DocumentFragmentCore::new(),
             },
         }
@@ -931,6 +924,7 @@ pub(super) fn create_shadow_root(
             shadow_root: ShadowRootPrefix {
                 document_fragment: DocumentFragmentPrefix {
                     parent_node: ParentNodePrefix::new(node_prefix),
+                    tree_versions: TreeVersions::new(),
                     core: DocumentFragmentCore::with_host(host_pointer),
                 },
                 core: ShadowRootCore::new(),
@@ -973,7 +967,7 @@ unsafe fn create_document(
             let node_prefix = NodePrefix::new(words, class_id, NodeType::DOCUMENT_NODE, node, node);
             node_prefix.core.set_initial_flags(NODE_IS_CONNECTED);
             DocumentObject {
-                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix)),
+                document: DocumentPrefix::new(ParentNodePrefix::new(node_prefix), heap),
             }
         })
     };
@@ -1184,8 +1178,8 @@ pub unsafe extern "C" fn rust_dom_create_document(
 }
 
 // NB: The C++ classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<TextObject>() == 128 && align_of::<TextObject>() == 8);
-const _: () = assert!(size_of::<CDATASectionObject>() == 128 && align_of::<CDATASectionObject>() == 8);
+const _: () = assert!(size_of::<TextObject>() == 104 && align_of::<TextObject>() == 8);
+const _: () = assert!(size_of::<CDATASectionObject>() == 104 && align_of::<CDATASectionObject>() == 8);
 const _: () = assert!(size_of::<CommentObject>() == 104 && align_of::<CommentObject>() == 8);
 const _: () =
     assert!(size_of::<ProcessingInstructionObject>() == 112 && align_of::<ProcessingInstructionObject>() == 8);

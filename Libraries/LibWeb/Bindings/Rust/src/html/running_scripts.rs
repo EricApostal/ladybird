@@ -50,7 +50,7 @@ unsafe extern "C" {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-fn run_a_classic_script(
+pub(crate) fn run_a_classic_script(
     vm: &Vm,
     script: NonNull<c_void>,
     rethrow_errors: bool,
@@ -156,25 +156,52 @@ fn run_a_classic_script(
     //            Return ThrowCompletion(a new "QuotaExceededError" DOMException).
 }
 
-/// run_a_classic_script(), for C++: runs the HTML::ClassicScript, rethrowing the errors that it throws if
-/// `rethrow_errors` is true, with the lexical environment override, an environment or null.
+/// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false, and returns whether
+/// its evaluation status is a normal completion.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_run_a_classic_script(
-    vm: &Vm,
+pub extern "C" fn web_html_run_a_classic_script(script: NonNull<c_void>) -> bool {
+    let vm = Vm::of_this_thread();
+    run_a_classic_script(vm, script, false, None).is_ok()
+}
+
+/// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false. Returns true,
+/// writing the string as a string that the caller owns, if its evaluation status is a normal completion whose value is
+/// a String.
+///
+/// # Safety
+/// The result must be valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_run_a_classic_script_for_string_result(
     script: NonNull<c_void>,
-    rethrow_errors: bool,
-    lexical_environment_override: *mut c_void,
+    result: *mut usize,
+) -> bool {
+    let vm = Vm::of_this_thread();
+    let Ok(value) = run_a_classic_script(vm, script, false, None) else {
+        return false;
+    };
+    if !value.is_string() {
+        return false;
+    }
+    // SAFETY: The caller passes a pointer that is valid for a write.
+    unsafe { result.write(value.as_string().utf16_string().into_raw()) };
+    true
+}
+
+/// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false, with the lexical
+/// environment override, a live environment.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_run_a_classic_script_with_lexical_environment_override(
+    script: NonNull<c_void>,
+    lexical_environment_override: NonNull<c_void>,
 ) -> JSCompletion {
-    let lexical_environment_override =
-        NonNull::new(lexical_environment_override.cast::<Environment>()).map(|environment| {
-            // SAFETY: C++ passes null or a live environment.
-            unsafe { Gc::from_non_null(environment) }
-        });
+    let vm = Vm::of_this_thread();
+    // SAFETY: C++ passes a live environment.
+    let lexical_environment_override = unsafe { Gc::from_non_null(lexical_environment_override.cast::<Environment>()) };
     completion_into_abi(run_a_classic_script(
         vm,
         script,
-        rethrow_errors,
-        lexical_environment_override,
+        false,
+        Some(lexical_environment_override),
     ))
 }
 
@@ -305,6 +332,7 @@ fn report_rejection_for_script(
 /// run_a_module_script(), for C++: runs the HTML::ModuleScript, reporting the exception that its evaluation promise is
 /// rejected with unless `prevent_error_reporting` is true.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_error_reporting: bool) {
+pub extern "C" fn web_html_run_a_module_script(script: NonNull<c_void>, prevent_error_reporting: bool) {
+    let vm = Vm::of_this_thread();
     run_a_module_script(vm, script, prevent_error_reporting);
 }

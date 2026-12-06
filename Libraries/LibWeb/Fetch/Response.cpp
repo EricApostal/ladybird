@@ -6,8 +6,6 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Response.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
@@ -20,7 +18,7 @@ using Infrastructure::ResponseView;
 
 extern "C" {
 // Defined in Bindings/Rust/src/fetch/response.rs.
-Response* web_rust_fetch_response_create(JSVM*, ResponseView*, u8 guard);
+Response* web_rust_fetch_response_create(ResponseView*, u8 guard);
 ResponseView* web_rust_fetch_response_response(Response const*);
 
 // Declared in Bindings/Rust/src/fetch/infrastructure/http/response_view.rs.
@@ -31,12 +29,12 @@ HTTP::HeaderList* web_fetch_response_header_list(ResponseView*);
 u8 web_fetch_response_type(ResponseView*);
 bool web_fetch_response_redirected(ResponseView*);
 Infrastructure::Body* web_fetch_response_body(ResponseView*);
-ResponseView* web_fetch_response_clone(void* realm, ResponseView*);
+ResponseView* web_fetch_response_clone(HTML::EnvironmentSettingsObject*, ResponseView*);
 }
 
 GC::Ref<Response> Response::create(GC::Ref<ResponseView> response, Headers::Guard guard)
 {
-    return *web_rust_fetch_response_create(JS::HostABI::vm_to_abi(JS::VM::the()), response.ptr(), to_underlying(guard));
+    return *web_rust_fetch_response_create(response.ptr(), to_underlying(guard));
 }
 
 GC::Ref<ResponseView> Response::response() const
@@ -105,9 +103,9 @@ Infrastructure::Body* web_fetch_response_body(ResponseView* response)
     return response->body().ptr();
 }
 
-ResponseView* web_fetch_response_clone(void* realm, ResponseView* response)
+ResponseView* web_fetch_response_clone(HTML::EnvironmentSettingsObject* settings_object, ResponseView* response)
 {
-    return response->clone(*static_cast<JS::Realm*>(realm)).ptr();
+    return response->clone(*settings_object).ptr();
 }
 
 }

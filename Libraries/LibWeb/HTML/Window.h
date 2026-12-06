@@ -51,12 +51,10 @@ class WrapperWorld;
 
 WEB_API HTML::Window* window_from_global_object(JS::Object&);
 WEB_API HTML::Window const* window_from_global_object(JS::Object const&);
-WEB_API JS::HostObject& platform_object_for_window(HTML::Window&);
 WEB_API JS::HostObject& platform_object_for_window(HTML::Window&, JS::Realm&);
 WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&);
 WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&, JS::Realm&);
-WEB_API void define_internals_property(JS::Realm&, HTML::Window&, JS::Object& global_object);
-WEB_API JS::Value window_named_item_value(WrapperWorld&, JS::Realm&, HTML::Window const&, Utf16FlyString const&);
+WEB_API JS::Value window_named_item_value(JS::Realm&, HTML::Window const&, Utf16FlyString const&);
 
 }
 
@@ -85,7 +83,7 @@ struct SpecifierResolution {
     bool specifier_is_null_or_url_like_that_is_special { false };
 };
 
-class WEB_API Window final
+class WEB_API AK_COMPACT_EMPTY_BASES Window final
     : public DOM::EventTarget
     , public GlobalEventHandlers
     , public WindowOrWorkerGlobalScopeMixin {
@@ -193,7 +191,7 @@ public:
     GC::Ref<WindowProxy> frames() const;
     u32 length();
     GC::Ptr<WindowProxy const> top() const;
-    JS::Value opener() const;
+    GC::Ptr<WindowProxy> opener() const;
     GC::Ptr<WindowProxy const> parent() const;
     GC::Ptr<DOM::Element const> frame_element() const;
     WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> open(Optional<Utf16String> const& url, Optional<Utf16String> const& target, Optional<Utf16String> const& features);
@@ -253,9 +251,6 @@ public:
 
     GC::Ptr<Selection::Selection> get_selection() const;
 
-    void capture_events();
-    void release_events();
-
     [[nodiscard]] GC::Ref<External> external();
 
     [[nodiscard]] GC::Ref<CustomElementRegistry> custom_elements();
@@ -304,9 +299,6 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
-
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
 
     void invoke_idle_callbacks();
     void invoke_idle_callback_timeout(u32 handle);

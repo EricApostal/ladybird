@@ -19,6 +19,7 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::microtask_queue::queue_a_microtask_to_call;
@@ -27,45 +28,42 @@ use crate::html::microtask_queue::queue_a_microtask_to_call;
 pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
 
 unsafe extern "C" {
-    fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
+    fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
 
     /// Performs the steps of a wait for all, a GC::Function<void()>.
     fn web_webidl_run_wait_for_all_steps(steps: *mut c_void);
 
-    /// Calls the steps with the VM and the cell in parallel: later, outside of any task, while an execution context of
-    /// the realm is on the stack. The cell lives until then.
+    /// Calls the steps with the cell in parallel: later, outside of any task, while an execution context of
+    /// the realm of the settings object is on the stack. The cell lives until then.
     fn web_bindings_run_in_parallel(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     );
 
-    /// Queues a task on the task source, an HTML::Task::Source, that calls the steps with the VM and the cell, as
+    /// Queues a task on the task source, an HTML::Task::Source, that calls the steps with the cell, as
     /// HTML::queue_a_task() queues one without a document. The cell lives until then.
-    fn web_bindings_queue_a_task(
-        task_source: u8,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    );
+    fn web_bindings_queue_a_task(task_source: u8, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
 
     /// Queues a global task on the task source, an HTML::Task::Source, with the global object, that calls the steps with
-    /// the VM and the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns the task's
+    /// the cell, as HTML::queue_global_task() queues one. The cell lives until then. Returns the task's
     /// HTML::TaskID.
     fn web_bindings_queue_a_global_task(
         global_object: *mut c_void,
         task_source: u8,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     ) -> u64;
 
-    /// Removes the tasks with the HTML::TaskIDs from the task queue of the event loop of the realm's agent.
-    fn web_bindings_remove_tasks(realm: *mut c_void, task_ids: ak::Span<'_, u64>);
+    /// Removes the tasks with the HTML::TaskIDs from the task queue of the event loop of the agent of the settings
+    /// object's realm.
+    fn web_bindings_remove_tasks(settings_object: *mut c_void, task_ids: ak::Span<'_, u64>);
 
-    /// The HTML::TaskID of the task that the event loop of the realm's agent is running.
-    fn web_bindings_currently_running_task(realm: *mut c_void) -> u64;
+    /// The HTML::TaskID of the task that the event loop of the agent of the settings object's realm is running.
+    fn web_bindings_currently_running_task(settings_object: *mut c_void) -> u64;
 
     /// Spins the event loop until the promise, a Promise, is no longer pending.
-    fn web_bindings_spin_until_promise_is_settled(promise: *mut c_void);
+    fn web_bindings_spin_until(cell: *mut c_void, condition: unsafe extern "C" fn(*mut c_void) -> bool);
 }
 
 /// The task sources of HTML::Task::Source that the bindings queue tasks on.
@@ -699,27 +697,39 @@ impl EmbedderValue for PendingSteps {
     const CLASS: &'static EmbedderClass<Self> = &PENDING_STEPS_CLASS;
 }
 
-pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
-    PENDING_STEPS_CLASS
-        .allocate(vm, |_| {
+/// Steps and what they capture, which run once, on the stack of whoever runs them, and without an execution context of
+/// their own.
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct OnceSteps(Gc<EmbedderCell<PendingSteps>>);
+
+impl OnceSteps {
+    pub(crate) fn new<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> Self {
+        Self(PENDING_STEPS_CLASS.allocate(vm, |_| {
             let steps: Box<dyn DeferredSteps> = Box::new(CapturedSteps { captures, steps });
             PendingSteps(RefCell::new(Some(steps)))
-        })
-        .as_ptr()
-        .cast()
+        }))
+    }
+
+    pub(crate) fn run(self, vm: &Vm) {
+        // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
+        self.0.0.borrow().as_ref().expect("deferred steps run once").run(vm);
+        self.0.0.take();
+    }
 }
 
-pub(crate) unsafe extern "C" fn run_pending_steps(vm: *mut c_void, cell: *mut c_void) {
-    // SAFETY: LibWeb passes the VM and the cell that pending_steps() made, which it kept alive.
+pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
+    OnceSteps::new(vm, captures, steps).0.as_ptr().cast()
+}
+
+pub(crate) unsafe extern "C" fn run_pending_steps(cell: *mut c_void) {
+    // SAFETY: LibWeb passes the cell that pending_steps() made, which it kept alive.
     let (vm, cell) = unsafe {
         (
-            &*vm.cast::<Vm>(),
+            crate::bindings::cpp_cell::vm_of_cell(cell),
             Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<PendingSteps>>())),
         )
     };
-    // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
-    cell.0.borrow().as_ref().expect("deferred steps run once").run(vm);
-    cell.0.take();
+    OnceSteps(cell).run(vm);
 }
 
 /// Defers steps to the event loop without pushing an execution context.
@@ -732,9 +742,10 @@ pub(crate) fn deferred_invoke<C: Trace + Clone + 'static>(vm: &Vm, captures: C, 
 /// Performs the steps with the captures in parallel, https://html.spec.whatwg.org/multipage/infrastructure.html#in-parallel,
 /// with an execution context of the realm on the stack.
 pub(crate) fn in_parallel<C: Trace + Clone + 'static>(vm: &Vm, realm: Gc<Realm>, captures: C, steps: fn(&Vm, C)) {
+    let settings_object = settings_object_of_realm(vm, realm);
     let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The realm and the cell are live.
-    unsafe { web_bindings_run_in_parallel(realm.as_ptr().cast(), cell, run_pending_steps) };
+    // SAFETY: The settings object and the cell are live.
+    unsafe { web_bindings_run_in_parallel(settings_object.as_ptr(), cell, run_pending_steps) };
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
@@ -769,24 +780,31 @@ pub(crate) fn queue_a_global_task<C: Trace + Clone + 'static>(
 /// Removes the tasks from the task queue of the event loop of the realm's agent.
 pub(crate) fn remove_tasks(realm: Gc<Realm>, tasks: &[TaskId]) {
     let task_ids: Vec<u64> = tasks.iter().map(|task| task.0).collect();
-    // SAFETY: The realm is live, and the task IDs are lent for the call.
-    unsafe { web_bindings_remove_tasks(realm.as_ptr().cast(), ak::Span::new(&task_ids)) };
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live, and the task IDs are lent for the call.
+    unsafe { web_bindings_remove_tasks(settings_object.as_ptr(), ak::Span::new(&task_ids)) };
 }
 
 /// The task that the event loop of the realm's agent is running.
 pub(crate) fn currently_running_task(realm: Gc<Realm>) -> TaskId {
-    // SAFETY: The realm is live.
-    TaskId(unsafe { web_bindings_currently_running_task(realm.as_ptr().cast()) })
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live.
+    TaskId(unsafe { web_bindings_currently_running_task(settings_object.as_ptr()) })
 }
 
 /// Spins the event loop until the promise is fulfilled or rejected.
 pub(crate) fn spin_until_promise_is_settled(promise: WebIdlPromise) {
+    unsafe extern "C" fn is_settled(promise: *mut c_void) -> bool {
+        // SAFETY: The event loop lends the condition the promise, which it keeps alive while it spins.
+        let promise = unsafe { Gc::<Promise>::from_non_null(NonNull::new_unchecked(promise.cast())) };
+        promise.state() != PromiseState::Pending
+    }
     // SAFETY: The promise is live.
-    unsafe { web_bindings_spin_until_promise_is_settled(promise_object(promise).as_ptr().cast()) };
+    unsafe { web_bindings_spin_until(promise_object(promise).as_ptr().cast(), is_settled) };
 }
 
 /// The [[Promise]] of a promise capability that LibWeb created, which is a Promise.
-fn promise_object(promise: WebIdlPromise) -> Gc<Promise> {
+pub(crate) fn promise_object(promise: WebIdlPromise) -> Gc<Promise> {
     promise
         .promise()
         .downcast::<Promise>()

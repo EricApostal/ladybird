@@ -59,29 +59,13 @@ HTML::Window* window_from_callback(WebIDL::CallbackType& callback)
     return HTML::window_from_global_object(realm.global_object());
 }
 
-// targetGlobal in https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke for an event whose currentTarget isn't
-// a node, if it's a Window: event's currentTarget's relevant global object.
-DOM::EventTarget* current_target_global(WebIDL::CallbackType& callback, DOM::Event const& event)
-{
-    auto current_target = event.current_target();
-    if (auto* window = as_if<HTML::Window>(current_target.ptr()))
-        return window;
-
-    // Any other target's relevant realm is its wrapper's: the realm it was created in.
-    auto& callback_realm = callback.associated_realm();
-    auto wrapper = current_target_wrapper(callback_realm, event);
-    if (!wrapper)
-        return nullptr;
-    return HTML::window_from_global_object(wrapper->shape().realm().global_object());
-}
-
 }
 
 namespace Web::DOM {
 
 extern "C" {
 // Defined in Bindings/Rust/src/dom/event_handlers.rs.
-WebIDL::CallbackType* web_dom_create_event_handler_listener_callback(JS::VM&, WebIDL::CallbackType* event_handler_value, HTML::EnvironmentSettingsObject*);
+WebIDL::CallbackType* web_dom_create_event_handler_listener_callback(WebIDL::CallbackType* event_handler_value, HTML::EnvironmentSettingsObject*);
 
 // Called by Bindings/Rust/src/dom/event_handler_processing.rs and Bindings/Rust/src/dom/event_handlers.rs.
 WebIDL::CallbackType* web_dom_current_event_handler_for_event(Event&, UncompiledEventHandler*, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload);
@@ -664,7 +648,7 @@ void EventTarget::activate_event_handler(Utf16FlyString const& name, HTML::Event
         else
             settings_object = &as<HTML::Window>(*this).associated_document().relevant_settings_object();
     }
-    auto& callback = *web_dom_create_event_handler_listener_callback(vm(), value, settings_object);
+    auto& callback = *web_dom_create_event_handler_listener_callback(value, settings_object);
 
     // 5. Let listener be a new event listener whose type is the event handler event type corresponding to eventHandler and callback is callback.
     auto listener = GC::Heap::the().allocate<DOMEventListener>();
