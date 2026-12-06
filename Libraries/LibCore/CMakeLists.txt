@@ -177,6 +177,7 @@ if (WIN32)
 endif()
 
 if (ANDROID)
+    target_sources(LibCore PRIVATE AndroidPerformance.cpp)
     target_link_libraries(LibCore PRIVATE log)
 endif()
 

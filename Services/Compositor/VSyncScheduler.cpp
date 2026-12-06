@@ -34,6 +34,7 @@
 #    include <AK/AtomicRefCounted.h>
 #    include <AK/NonnullRefPtr.h>
 #    include <LibCore/EventLoop.h>
+#    include <LibCore/AndroidPerformance.h>
 #    include <android/choreographer.h>
 #    include <android/looper.h>
 #    include <pthread.h>
@@ -745,6 +746,7 @@ private:
         }
         // Its being there says that the screen's refreshes are what pace frames (`ps -T`).
         pthread_setname_np(pthread_self(), "VSyncChoreo");
+        Core::AndroidPerformance::raise_current_thread_to_display_priority();
         // Never released, so that it can be woken for as long as this object lives.
         ALooper_acquire(looper);
         m_looper.store(looper);
@@ -806,10 +808,12 @@ public:
         }))
         , m_thread(adopt_ref(*new ChoreographerThread(Core::EventLoop::current())))
     {
+        Core::AndroidPerformance::raise_current_thread_to_display_priority();
         m_thread->on_tick = [this](MonotonicTime frame_time) {
             if (m_fallback)
                 return;
             m_overdue_timer->stop();
+            m_frame_hints.frame_began();
             m_tick_callback(frame_time);
         };
         if (!m_thread->start())
@@ -827,6 +831,8 @@ public:
     virtual void schedule(double refresh_rate) override
     {
         m_refresh_rate = refresh_rate;
+        if (refresh_rate > 0 && refresh_rate <= fastest_screen_refresh_rate)
+            m_frame_hints.set_frame_interval(AK::Duration::from_nanoseconds(static_cast<i64>(1'000'000'000.0 / refresh_rate)));
         if (!m_fallback && refresh_rate > fastest_screen_refresh_rate)
             use_timer_instead();
         if (m_fallback) {
@@ -881,6 +887,7 @@ private:
     Function<void(MonotonicTime)> m_tick_callback;
     double m_refresh_rate { 60.0 };
     NonnullRefPtr<Core::Timer> m_overdue_timer;
+    Core::AndroidPerformance::FrameHints m_frame_hints;
     NonnullRefPtr<ChoreographerThread> m_thread;
     OwnPtr<TimerVSyncScheduler> m_fallback;
 };

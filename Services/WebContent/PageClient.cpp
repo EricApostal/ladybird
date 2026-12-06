@@ -17,6 +17,9 @@
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
 #include <LibCore/Process.h>
+#ifdef AK_OS_ANDROID
+#    include <LibCore/AndroidPerformance.h>
+#endif
 #include <LibCore/Timer.h>
 #include <LibDevTools/IndexedDBSerialization.h>
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
@@ -937,6 +940,17 @@ void PageClient::rendering_opportunity(i64 frame_time_nanoseconds, double frame_
     case Compositing::RenderingOpportunityFrameTime::BetweenDisplayTicks:
         break;
     }
+#ifdef AK_OS_ANDROID
+    if (is_display_tick) {
+        // One for the process: the system gives an app only so many, and the main thread is the one that works.
+        static auto* frame_hints = [] {
+            Core::AndroidPerformance::raise_current_thread_to_display_priority();
+            return new Core::AndroidPerformance::FrameHints;
+        }();
+        frame_hints->set_frame_interval(AK::Duration::from_nanoseconds(static_cast<i64>(m_last_rendering_opportunity_frame_interval * 1'000'000.0)));
+        frame_hints->frame_began();
+    }
+#endif
     grant_rendering_opportunity(frame_time, Web::HTML::EventLoop::RenderingOpportunitySource::Compositor, cadence, is_display_tick);
 }
 
