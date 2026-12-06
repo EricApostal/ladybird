@@ -828,6 +828,8 @@ public:
         m_thread->stop();
     }
 
+    virtual void frame_ended() override { m_frame_hints.frame_ended(); }
+
     virtual void schedule(double refresh_rate) override
     {
         m_refresh_rate = refresh_rate;

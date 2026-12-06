@@ -21,6 +21,8 @@ public:
     virtual ~VSyncScheduler() = default;
 
     virtual void schedule(double refresh_rate) = 0;
+    // The GPU work of the frame that began with the latest tick has finished.
+    virtual void frame_ended() { }
     virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) = 0;
 
 protected:

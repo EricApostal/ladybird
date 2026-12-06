@@ -121,6 +121,7 @@ void FrameHints::close_session()
     hint_api().close_session(m_session->handle);
     m_session = nullptr;
     m_previous_frame_time.clear();
+    m_unreported_frame_start.clear();
 }
 
 void FrameHints::frame_began()
@@ -154,9 +155,11 @@ void FrameHints::frame_began()
     if (m_session && m_previous_frame_time.has_value()) {
         auto gap = now - *m_previous_frame_time;
         auto work = cpu - m_previous_cpu_nanoseconds;
-        if (gap.to_nanoseconds() <= m_frame_interval.to_nanoseconds() * longest_frame_gap_in_intervals && work > 0)
+        // A frame whose end was reported has been reported already, with the GPU's time in it.
+        if (m_unreported_frame_start.has_value() && gap.to_nanoseconds() <= m_frame_interval.to_nanoseconds() * longest_frame_gap_in_intervals && work > 0)
             api.report_actual(m_session->handle, work);
     }
+    m_unreported_frame_start = now;
     m_previous_frame_time = now;
     m_previous_cpu_nanoseconds = cpu;
 
@@ -166,6 +169,17 @@ void FrameHints::frame_began()
         });
     }
     m_idle_timer->restart();
+}
+
+void FrameHints::frame_ended()
+{
+    if (!m_session || !m_unreported_frame_start.has_value())
+        return;
+    auto duration = MonotonicTime::now() - *m_unreported_frame_start;
+    m_unreported_frame_start.clear();
+    if (duration.to_nanoseconds() <= 0 || duration.to_nanoseconds() > m_frame_interval.to_nanoseconds() * longest_frame_gap_in_intervals)
+        return;
+    hint_api().report_actual(m_session->handle, duration.to_nanoseconds());
 }
 
 }

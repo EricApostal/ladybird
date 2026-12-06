@@ -42,15 +42,39 @@ struct Step {
     time: MonotonicTime,
 }
 
+// AD-HOC: On Android a fling follows the system's own: its OverScroller's spline fling, which Flutter's
+//         ClampingScrollSimulation reduces to the closed form used below. The speed is that of the fling in logical
+//         pixels per second, which is what wheel deltas are measured in there. Elsewhere the speed decreases by the same
+//         fraction per frame as a momentum smooth scroll.
+const ANDROID_FLING_FRICTION: f64 = 0.015;
+const ANDROID_FLING_INFLEXION: f64 = 0.35;
+// 0.84 times Earth's gravity, in logical pixels per second squared (160 per inch).
+const ANDROID_FLING_PHYSICAL_COEFFICIENT: f64 = 9.80665 * 39.37 * 160.0 * 0.84;
+
+fn android_deceleration_rate() -> f64 {
+    math::log(0.78) / math::log(0.9)
+}
+
+/// How long a fling at the given speed takes, in seconds, on Android.
+fn android_fling_duration(speed: f64) -> f64 {
+    let rate = android_deceleration_rate();
+    let reference_speed = ANDROID_FLING_FRICTION * ANDROID_FLING_PHYSICAL_COEFFICIENT / ANDROID_FLING_INFLEXION;
+    // It ends a little sooner than Android's own, to travel the same total distance.
+    rate * ANDROID_FLING_INFLEXION * math::pow(speed / reference_speed, 1.0 / (rate - 1.0))
+}
+
 /// Continues to scroll after a touchpad flick, for platforms that do not send momentum scroll events.
-/// The speed decreases by the same fraction per frame as a momentum smooth scroll.
-/// MomentumFlingEstimator uses this decrease to find where the scroll stops.
+/// MomentumFlingEstimator assumes the decrease of a momentum smooth scroll to find where the scroll stops.
 pub struct ScrollFling {
     initial_velocity: FloatPoint,
     initial_speed: f64,
     started_at: MonotonicTime,
     last_step_elapsed_seconds: f64,
     last_step_decay: f64,
+    // Android's: how long the fling lasts, how far it goes, and how far it has gone.
+    android_duration_seconds: f64,
+    android_distance: f64,
+    android_last_step_displacement: f64,
     finished: bool,
 }
 
@@ -148,8 +172,22 @@ impl ScrollFling {
             started_at: now,
             last_step_elapsed_seconds: 0.0,
             last_step_decay: 1.0,
+            android_duration_seconds: android_fling_duration(speed_of(initial_velocity)),
+            android_distance: speed_of(initial_velocity) * android_fling_duration(speed_of(initial_velocity))
+                / android_deceleration_rate(),
+            android_last_step_displacement: 0.0,
             finished: false,
         })
+    }
+
+    fn is_android() -> bool {
+        cfg!(target_os = "android")
+    }
+
+    /// How far along its direction an Android fling has gone after the given time.
+    fn android_displacement_at(&self, elapsed_seconds: f64) -> f64 {
+        let progress = min(max(elapsed_seconds / self.android_duration_seconds, 0.0), 1.0);
+        self.android_distance * (1.0 - math::pow(1.0 - progress, android_deceleration_rate()))
     }
 
     /// The fraction of the initial speed that remains after the given time.
@@ -165,6 +203,11 @@ impl ScrollFling {
             return FloatPoint::default();
         }
         let elapsed_seconds = max(0.0, (time - self.started_at).to_seconds_f64());
+        if Self::is_android() {
+            let progress = min(elapsed_seconds / self.android_duration_seconds, 1.0);
+            let share = math::pow(1.0 - progress, android_deceleration_rate() - 1.0);
+            return self.initial_velocity.scaled(share as f32);
+        }
         self.initial_velocity.scaled(self.decay_at(elapsed_seconds) as f32)
     }
 
@@ -179,6 +222,17 @@ impl ScrollFling {
         );
         if elapsed_seconds <= self.last_step_elapsed_seconds {
             return Some(FloatPoint::default());
+        }
+
+        if Self::is_android() {
+            let displacement = self.android_displacement_at(elapsed_seconds);
+            let share = (displacement - self.android_last_step_displacement) / self.initial_speed;
+            self.android_last_step_displacement = displacement;
+            self.last_step_elapsed_seconds = elapsed_seconds;
+            if elapsed_seconds >= self.android_duration_seconds {
+                self.finished = true;
+            }
+            return Some(self.initial_velocity.scaled(share as f32));
         }
 
         // If v(t) = v0 * decay(t), the distance at time t is v0 * time_constant * (1 - decay(t)).

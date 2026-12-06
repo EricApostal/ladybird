@@ -1363,6 +1363,8 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
 void CompositorState::gpu_work_finished(u64 token)
 {
     m_gpu_work_in_flight.remove(token);
+    for (auto& scheduler : m_vsync_schedulers_by_display)
+        scheduler.value->frame_ended();
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());

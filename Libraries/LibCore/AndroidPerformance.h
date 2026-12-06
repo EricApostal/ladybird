@@ -48,6 +48,11 @@ public:
     // Call on the thread, as each frame begins.
     void frame_began();
 
+    // Call on the same thread, when the GPU work of the frame has finished. The frame then counts as the time from its
+    // beginning to now, which is what the screen waits for, rather than the CPU time alone, which leaves out the GPU's
+    // share and tells the system that the frame is cheaper than it is.
+    void frame_ended();
+
 private:
     struct Session;
 
@@ -60,6 +65,7 @@ private:
     RefPtr<Timer> m_idle_timer;
     Optional<MonotonicTime> m_previous_frame_time;
     i64 m_previous_cpu_nanoseconds { 0 };
+    Optional<MonotonicTime> m_unreported_frame_start;
 };
 
 }
