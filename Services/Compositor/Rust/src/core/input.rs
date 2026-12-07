@@ -13,7 +13,7 @@ use libcompositing_rust::ipc_types::{
 };
 use libcompositing_rust::scrolling::{
     InputRoutingDecision, KeyEvent, KeyEventType, MouseEvent, MouseEventType, NestedContextHit, PinchEvent,
-    ScrollGesturePhase,
+    ScrollGesturePhase, WheelDeltaPrecision,
 };
 
 impl CompositorCore {
@@ -84,7 +84,59 @@ impl CompositorCore {
         );
     }
 
+    /// On Android, a finger's steps wait for the next display tick, and are handled there in the order they came. The
+    /// steps come from another process at a pace of their own, and so each lands before the tick that is about to
+    /// draw, or just after it, from one frame to the next: a frame then shows none of them, or one, or two, and the
+    /// page moves by none, one or two steps. Held to the next tick, each frame shows the steps of the one before.
     pub fn handle_and_dispatch_mouse_event(
+        &self,
+        context_id: CompositorContextId,
+        event: MouseEvent,
+        now: MonotonicTime,
+    ) {
+        if cfg!(target_os = "android") {
+            let is_wheel = event.r#type == MouseEventType::MouseWheel;
+            let is_touch_step = is_wheel
+                && event.wheel_delta_precision == WheelDeltaPrecision::Precise
+                && event.scroll_gesture_phase == ScrollGesturePhase::Ongoing;
+            let has_deferred = !self.deferred_wheel_events.borrow().is_empty();
+            if is_wheel && (is_touch_step || has_deferred) && self.context_if_present(context_id).is_some() {
+                let waiting = {
+                    let mut queue = self.deferred_wheel_events.borrow_mut();
+                    queue.push_back((context_id, event, now));
+                    queue.len()
+                };
+                // Should no tick come, nothing waits for long.
+                if waiting > 32 {
+                    self.handle_deferred_wheel_events();
+                } else {
+                    self.request_vsync_for(context_id);
+                }
+                return;
+            }
+            // A pointer moving changes nothing that a held step is to scroll, and a finger's own moves come all the time
+            // beside its steps: they must not release the steps ahead of the tick.
+            if has_deferred && event.r#type != MouseEventType::MouseMove {
+                self.handle_deferred_wheel_events();
+            }
+        }
+        self.handle_and_dispatch_mouse_event_now(context_id, event, now);
+    }
+
+    /// Handles the steps held for the display tick, as they arrived.
+    pub fn handle_deferred_wheel_events(&self) {
+        loop {
+            let next = self.deferred_wheel_events.borrow_mut().pop_front();
+            let Some((context_id, event, arrived_at)) = next else {
+                break;
+            };
+            if self.context_if_present(context_id).is_some() {
+                self.handle_and_dispatch_mouse_event_now(context_id, event, arrived_at);
+            }
+        }
+    }
+
+    fn handle_and_dispatch_mouse_event_now(
         &self,
         context_id: CompositorContextId,
         mut event: MouseEvent,

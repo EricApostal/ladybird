@@ -26,13 +26,15 @@ use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
 use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
-use libcompositing_rust::scrolling::{CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot};
+use libcompositing_rust::scrolling::{
+    CompositorContextId, DisplayList, KeyboardScrollState, MouseEvent, ScrollStateSnapshot,
+};
 use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::visual_context::VisualContextTree;
 use libgfx_rust::{FloatPoint, IntPoint, IntSize};
 use presenting::{GpuBackend, PendingAsyncPresent, PresentationCapabilities};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -46,6 +48,8 @@ pub struct CompositorCore {
     async_presents: RefCell<Vec<PendingAsyncPresent>>,
     window_server_may_show_high_dynamic_range: Cell<bool>,
     present_requests: RefCell<Vec<PresentRequest>>,
+    // A finger's steps on Android, waiting for the next display tick (see handle_and_dispatch_mouse_event).
+    deferred_wheel_events: RefCell<VecDeque<(CompositorContextId, MouseEvent, MonotonicTime)>>,
     is_entered: Cell<bool>,
     wheel_gesture_id_allocator: Rc<WheelGestureIdAllocator>,
     scrollbars_always_shown: bool,
@@ -121,6 +125,7 @@ impl CompositorCore {
             async_presents: RefCell::new(Vec::new()),
             window_server_may_show_high_dynamic_range: Cell::new(true),
             present_requests: RefCell::new(Vec::new()),
+            deferred_wheel_events: RefCell::new(VecDeque::new()),
             is_entered: Cell::new(false),
             wheel_gesture_id_allocator: Rc::new(WheelGestureIdAllocator::default()),
             scrollbars_always_shown,

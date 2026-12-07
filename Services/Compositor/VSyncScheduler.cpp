@@ -767,14 +767,20 @@ private:
             return;
         m_frame_callback_posted = true;
         AChoreographer_postFrameCallback64(
-            m_choreographer, [](int64_t, void* self) { static_cast<ChoreographerThread*>(self)->did_refresh(); }, this);
+            m_choreographer, [](int64_t vsync_nanoseconds, void* self) { static_cast<ChoreographerThread*>(self)->did_refresh(vsync_nanoseconds); }, this);
     }
 
-    void did_refresh()
+    void did_refresh(int64_t vsync_nanoseconds)
     {
         m_frame_callback_posted = false;
         // NB: Sampled here, so that delivery to the Compositor's event loop does not shift the frame's time.
         auto frame_time = MonotonicTime::now();
+        // The frame is placed at the screen's own refresh, which is evenly spaced, and not at the moment this thread
+        // got to run: that varies by a good part of a millisecond, which is a visible part of a frame's step at 120 Hz.
+        // A refresh time that is in the future or long past is not believed.
+        auto behind_nanoseconds = frame_time.nanoseconds() - vsync_nanoseconds;
+        if (behind_nanoseconds >= 0 && behind_nanoseconds < 50'000'000)
+            frame_time = frame_time - AK::Duration::from_nanoseconds(behind_nanoseconds);
         m_most_recent_tick_time_nanoseconds.store(frame_time.nanoseconds());
         if (m_tick_requested.exchange(false)) {
             m_event_loop.deferred_invoke([self = NonnullRefPtr { *this }, frame_time] {

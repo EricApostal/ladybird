@@ -51,6 +51,10 @@ const ANDROID_FLING_INFLEXION: f64 = 0.35;
 // 0.84 times Earth's gravity, in logical pixels per second squared (160 per inch).
 const ANDROID_FLING_PHYSICAL_COEFFICIENT: f64 = 9.80665 * 39.37 * 160.0 * 0.84;
 
+// Chrome on Android starts the same flick faster than the finger's speed at the lift: its flings go about 1.3 times
+// as far for the same quick swipe. The factor is calibrated to that, from replaying short swipes in both browsers.
+const ANDROID_FLING_VELOCITY_GAIN: f64 = 1.2;
+
 fn android_deceleration_rate() -> f64 {
     math::log(0.78) / math::log(0.9)
 }
@@ -165,6 +169,7 @@ impl ScrollFling {
         if speed_of(velocity) < MINIMUM_FLING_START_SPEED {
             return None;
         }
+        let velocity = if Self::is_android() { velocity.scaled(ANDROID_FLING_VELOCITY_GAIN as f32) } else { velocity };
         let initial_velocity = with_speed_capped(velocity);
         Some(Self {
             initial_velocity,

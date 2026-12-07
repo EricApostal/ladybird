@@ -39,6 +39,8 @@ public:
 #ifdef AK_OS_ANDROID
         for (auto const& entry : m_image_pools)
             vmaDestroyPool(m_allocator, entry.pool);
+        for (auto const& entry : m_staging_pools)
+            vmaDestroyPool(m_allocator, entry.pool);
 #endif
         vmaDestroyAllocator(m_allocator);
     }
@@ -113,6 +115,21 @@ public:
             info.requiredFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
 
         VmaAllocation allocation;
+#ifdef AK_OS_ANDROID
+        // AD-HOC: The staging buffers of image uploads are a few MiB, over half of a 4 MiB block, so each one got memory of its
+        //         own from the driver, some 16 ms on a Mali, in the middle of a scroll the first time an image is drawn.
+        if (usage == BufferUsage::kTransfersFromCpuToGpu && !(allocation_property_flags & (kDedicatedAllocation_AllocationPropertyFlag | kProtected_AllocationPropertyFlag))) {
+            if (auto pool = staging_pool_for(buffer, info); pool != VK_NULL_HANDLE) {
+                auto in_pool = info;
+                in_pool.pool = pool;
+                VkResult pooled = vmaAllocateMemoryForBuffer(m_allocator, buffer, &in_pool, &allocation, nullptr);
+                if (pooled == VK_SUCCESS) {
+                    *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
+                    return pooled;
+                }
+            }
+        }
+#endif
         VkResult result = vmaAllocateMemoryForBuffer(m_allocator, buffer, &info, &allocation, nullptr);
         if (result == VK_SUCCESS)
             *backend_memory = reinterpret_cast<skgpu::VulkanBackendMemory>(allocation);
@@ -215,12 +232,39 @@ private:
         return pool;
     }
 
+    static constexpr VkDeviceSize staging_block_size = 32 * 1024 * 1024;
+
+    VmaPool staging_pool_for(VkBuffer buffer, VmaAllocationCreateInfo const& info)
+    {
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(m_device, buffer, &requirements);
+
+        uint32_t memory_type_index = 0;
+        if (vmaFindMemoryTypeIndex(m_allocator, requirements.memoryTypeBits, &info, &memory_type_index) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+
+        for (auto const& entry : m_staging_pools) {
+            if (entry.memory_type_index == memory_type_index)
+                return entry.pool;
+        }
+
+        VmaPoolCreateInfo pool_info = {};
+        pool_info.memoryTypeIndex = memory_type_index;
+        pool_info.blockSize = staging_block_size;
+        VmaPool pool = VK_NULL_HANDLE;
+        if (vmaCreatePool(m_allocator, &pool_info, &pool) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        m_staging_pools.append({ memory_type_index, pool });
+        return pool;
+    }
+
     struct ImagePool {
         uint32_t memory_type_index { 0 };
         VmaPool pool { VK_NULL_HANDLE };
     };
     VkDevice m_device { VK_NULL_HANDLE };
     Vector<ImagePool> m_image_pools;
+    Vector<ImagePool> m_staging_pools;
 #endif
 };
 

@@ -212,7 +212,7 @@ impl CompositorCore {
         (None, own_refresh_rate)
     }
 
-    fn request_vsync_for(&self, context_id: CompositorContextId) {
+    pub(super) fn request_vsync_for(&self, context_id: CompositorContextId) {
         let (display_id, refresh_rate) = self.display_of(context_id);
         self.raster.request_vsync(display_id, refresh_rate);
     }
@@ -1150,6 +1150,8 @@ impl CompositorCore {
     }
 
     pub fn vsync(&self, display_id: Option<u64>, frame_time: MonotonicTime, now: MonotonicTime) {
+        // The steps that came since the last tick are handled before this one draws.
+        self.handle_deferred_wheel_events();
         let _entered = self.enter();
 
         for context_id in self.raster.update_video_sinks() {
