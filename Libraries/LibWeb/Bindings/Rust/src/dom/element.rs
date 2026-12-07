@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Value};
+use libjs_rust::api::{Gc, MarkedVec, Object, Trace};
 
 use super::document_or_shadow_root::{NodeCollection, node_collection};
 pub(crate) use super::document_or_shadow_root::{
