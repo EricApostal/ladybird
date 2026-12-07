@@ -78,7 +78,7 @@ public:
     using JSValueConversionIsForbidden = void;
 
     // `world` and `execution_context` are null for an extension page, which runs in the document's own world.
-    static GC::Ref<ExtensionWorld> create(u64 context_id, String extension_uuid, Web::PageId, Web::DOM::Document&, Web::HTML::Window&, JS::Realm&, Web::Bindings::WrapperWorld*, OwnPtr<JS::ExecutionContext>);
+    static GC::Ref<ExtensionWorld> create(u64 context_id, String extension_uuid, Web::PageId, Web::DOM::Document&, Web::HTML::Window&, JS::Realm&, Web::Bindings::WrapperWorld*, GC::Cell*);
 
     u64 context_id() const { return m_context_id; }
     String const& extension_uuid() const { return m_extension_uuid; }
@@ -100,7 +100,7 @@ public:
     void detach();
 
 private:
-    ExtensionWorld(u64 context_id, String extension_uuid, Web::PageId, Web::DOM::Document&, Web::HTML::Window&, JS::Realm&, Web::Bindings::WrapperWorld*, OwnPtr<JS::ExecutionContext>);
+    ExtensionWorld(u64 context_id, String extension_uuid, Web::PageId, Web::DOM::Document&, Web::HTML::Window&, JS::Realm&, Web::Bindings::WrapperWorld*, GC::Cell*);
 
     virtual void visit_edges(Visitor&) override;
 
@@ -111,7 +111,8 @@ private:
     GC::Ref<Web::HTML::Window> m_window;
     GC::Ref<JS::Realm> m_realm;
     GC::Ptr<Web::Bindings::WrapperWorld> m_world;
-    OwnPtr<JS::ExecutionContext> m_execution_context;
+    // The realm execution context of the realm of an isolated world, which the world keeps alive.
+    GC::Ptr<GC::Cell> m_execution_context;
     GC::Ptr<JS::Object> m_receiver;
     Vector<ExtensionScriptFile> m_scripts;
     HashMap<String, GC::Ref<JS::Module>> m_modules;

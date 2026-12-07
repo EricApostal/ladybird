@@ -12,12 +12,12 @@
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/Error.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Script.h>
-#include <LibJS/SourceTextModule.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/Intrinsics.h>
@@ -34,18 +34,24 @@
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/ExtensionRuntime.h>
 
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs. Parses a module's source, which the caller lends, in a
+// realm. Returns the module record, or null if the source does not parse.
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
+extern "C" void* web_html_realm_of_realm_execution_context(GC::Cell*);
+extern "C" void* web_html_parse_extension_module(JS::Realm&, FlatPtr filename, FlatPtr source);
+
 namespace WebContent {
 
 GC_DEFINE_ALLOCATOR(ExtensionWorld);
 
 // MARK: ExtensionWorld
 
-GC::Ref<ExtensionWorld> ExtensionWorld::create(u64 context_id, String extension_uuid, Web::PageId page_id, Web::DOM::Document& document, Web::HTML::Window& window, JS::Realm& realm, Web::Bindings::WrapperWorld* world, OwnPtr<JS::ExecutionContext> execution_context)
+GC::Ref<ExtensionWorld> ExtensionWorld::create(u64 context_id, String extension_uuid, Web::PageId page_id, Web::DOM::Document& document, Web::HTML::Window& window, JS::Realm& realm, Web::Bindings::WrapperWorld* world, GC::Cell* execution_context)
 {
-    return GC::Heap::the().allocate<ExtensionWorld>(context_id, move(extension_uuid), page_id, document, window, realm, world, move(execution_context));
+    return GC::Heap::the().allocate<ExtensionWorld>(context_id, move(extension_uuid), page_id, document, window, realm, world, execution_context);
 }
 
-ExtensionWorld::ExtensionWorld(u64 context_id, String extension_uuid, Web::PageId page_id, Web::DOM::Document& document, Web::HTML::Window& window, JS::Realm& realm, Web::Bindings::WrapperWorld* world, OwnPtr<JS::ExecutionContext> execution_context)
+ExtensionWorld::ExtensionWorld(u64 context_id, String extension_uuid, Web::PageId page_id, Web::DOM::Document& document, Web::HTML::Window& window, JS::Realm& realm, Web::Bindings::WrapperWorld* world, GC::Cell* execution_context)
     : m_context_id(context_id)
     , m_extension_uuid(move(extension_uuid))
     , m_page_id(page_id)
@@ -53,7 +59,7 @@ ExtensionWorld::ExtensionWorld(u64 context_id, String extension_uuid, Web::PageI
     , m_window(window)
     , m_realm(realm)
     , m_world(world)
-    , m_execution_context(move(execution_context))
+    , m_execution_context(execution_context)
 {
 }
 
@@ -67,8 +73,7 @@ void ExtensionWorld::visit_edges(Visitor& visitor)
     visitor.visit(m_receiver);
     for (auto& entry : m_modules)
         visitor.visit(entry.value);
-    if (m_execution_context)
-        m_execution_context->visit_edges(visitor);
+    visitor.visit(m_execution_context);
 }
 
 void ExtensionWorld::detach()
@@ -400,27 +405,21 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     // The extension's world is a second global over the same window: same DOM, separate JavaScript objects, so the
     // page cannot see or tamper with what the extension's scripts define.
     auto extension_world = GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
-    auto execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, window, browsing_context, extension_world);
-
-    auto& realm = *execution_context->realm();
     // The document is not the browsing context's active one yet, so the world's proxy would still point at the window
     // of the document before it, which is another origin to the proxy's access checks.
-    browsing_context->window_proxy_for(*extension_world, realm)->set_window(window);
-    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*extension_world, window->principal_realm()));
-    Web::Bindings::cache_global_object_wrapper(realm);
+    browsing_context->window_proxy_for(*extension_world)->set_window(window);
+    auto execution_context = Web::Bindings::create_a_realm_of_wrapper_world_for_window(*window, *extension_world);
+    auto& realm = *static_cast<JS::Realm*>(web_html_realm_of_realm_execution_context(execution_context.ptr()));
 
     // Firefox gives a content script the page's own window, with the page's own objects rather than the script's view
     // of them, as `wrappedJSObject`. Extensions use it to see what the page's scripts did.
-    if (auto* page_window_proxy = browsing_context->window_proxy())
-        realm.global_object().define_direct_property("wrappedJSObject"_utf16_fly_string, JS::Value { static_cast<JS::Object const*>(&page_window_proxy->object()) }, JS::Attribute::Configurable | JS::Attribute::Writable);
-
-    if (Web::Bindings::initialize_window_web_interfaces(*window, realm).is_error()) {
-        dbgln("ExtensionRuntime: could not set up a world for {}", extension.uuid);
-        return;
+    if (auto* page_window_proxy = browsing_context->window_proxy(); page_window_proxy && page_window_proxy->object()) {
+        auto* page_window = JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>(page_window_proxy->object().ptr()));
+        realm.global_object().define_direct_property("wrappedJSObject"_utf16_fly_string, JS::Value { page_window }, JS::Attribute::Configurable | JS::Attribute::Writable);
     }
 
     auto context_id = m_next_context_id++;
-    auto world = ExtensionWorld::create(context_id, extension.uuid, document.page().client().id(), document, *window, realm, extension_world.ptr(), move(execution_context));
+    auto world = ExtensionWorld::create(context_id, extension.uuid, document.page().client().id(), document, *window, realm, extension_world.ptr(), execution_context.ptr());
     world->scripts() = move(isolated_scripts);
     m_worlds.set(context_id, GC::make_root(*world));
 
@@ -676,13 +675,15 @@ bool ExtensionRuntime::load_extension_module(JS::Realm& realm, Utf16View specifi
         }
 
         auto source = Utf16String::from_utf8(text.value().bytes_as_string_view());
-        auto module = JS::SourceTextModule::parse(source.utf16_view(), world_realm, key.bytes_as_string_view());
-        if (module.is_error()) {
+        auto filename = Utf16String::from_utf8(key.bytes_as_string_view());
+        auto* record = web_html_parse_extension_module(world_realm, filename.raw_identity(), source.raw_identity());
+        if (!record) {
             reject_import(*on_loaded, world_realm, MUST(String::formatted("{} could not be parsed", key)));
             return;
         }
-        importing_world.add_module(key, module.value());
-        on_loaded->function()(GC::Ref<JS::Module> { module.value() });
+        GC::Ref<JS::Module> module { *static_cast<JS::Module*>(record) };
+        importing_world.add_module(key, module);
+        on_loaded->function()(module);
     });
     return true;
 }

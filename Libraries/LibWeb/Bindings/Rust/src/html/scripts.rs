@@ -413,6 +413,33 @@ pub unsafe extern "C" fn web_html_create_javascript_module_script_record(
     set_javascript_module_script_record(vm, &new_script, result, is_inline_source, source_line_number);
 }
 
+/// AD-HOC: Parses the source of a module of a browser extension in a realm, which no script of a document owns. Returns
+/// the Source Text Module Record, or null if the source does not parse.
+///
+/// # Safety
+///
+/// The realm must be live, and the strings live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_parse_extension_module(
+    realm: NonNull<c_void>,
+    filename: LentUtf16String,
+    source: LentUtf16String,
+) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    // SAFETY: C++ passes a live realm.
+    let realm = unsafe { Gc::from_non_null(realm.cast::<Realm>()) };
+    let display_filename = filename.to_utf16_string();
+    let filename = Utf16View::of_string(&display_filename).to_utf8();
+    let source_code = SourceCode::create(display_filename, source.to_utf16_string());
+    match SourceTextModule::parse(vm, source_code, realm, &filename) {
+        Ok(module) => module.upcast::<Module>().as_ptr().cast::<c_void>(),
+        Err(errors) => {
+            ak::dbgln!("ExtensionModule: Failed to parse {}: {}", filename, errors[0]);
+            core::ptr::null_mut()
+        }
+    }
+}
+
 /// Steps 7 to 10 of creating a JavaScript module script, for C++, as web_html_create_javascript_module_script_record()
 /// runs them, but with the program of a finished compilation of the source instead of ParseModule. Gives up the
 /// compilation.

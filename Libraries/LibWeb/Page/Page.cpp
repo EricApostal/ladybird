@@ -2486,8 +2486,10 @@ void Page::toggle_picture_in_picture_from_browser()
     // only once the video is known to be able to float, so that the request uses it up at once and no script of the
     // page's gets to spend it on anything else.
     auto& window = HTML::relevant_window(*video);
-    window.set_last_activation_timestamp(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*video)));
-    WebIDL::mark_promise_as_handled(video->request_picture_in_picture());
+    window.set_last_activation_timestamp(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*video)));
+    auto promise = WebIDL::create_promise_for(video->document().relevant_settings_object());
+    WebIDL::mark_promise_as_handled(promise);
+    video->request_picture_in_picture(promise);
 }
 
 void Page::toggle_media_controls_state()
