@@ -6,132 +6,123 @@
 
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/Utils.h>
-#include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PointerLock/PointerLock.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::PointerLock {
 
-static void fire_at_document(DOM::Document& document, Utf16FlyString const& name)
+extern "C" {
+
+DOM::Element* web_rust_pointer_lock_target(u64 page_id);
+void web_rust_pointer_lock_release(u64 page_id);
+void web_rust_pointer_lock_handle_response(u64 page_id, u8 response);
+void web_rust_pointer_lock_lost(u64 page_id);
+void web_rust_pointer_lock_removing_steps(u64 page_id);
+void web_rust_pointer_lock_unloading_cleanup_steps(u64 page_id, DOM::Document*);
+DOM::Element* web_rust_pointer_lock_locked_pointer(u64 page_id, double* screen_x, double* screen_y, double* visual_viewport_x, double* visual_viewport_y);
+
+u64 web_pointer_lock_page_id(DOM::Document*);
+void web_pointer_lock_mouse_position(DOM::Document*, double* visual_viewport_x, double* visual_viewport_y, double* screen_x, double* screen_y);
+void web_pointer_lock_request(DOM::Document*, bool has_transient_activation);
+void web_pointer_lock_release(DOM::Document*, bool released_by_document);
+void web_pointer_lock_did_lock(DOM::Document*);
+void web_pointer_lock_did_unlock(DOM::Document*);
+
+// The hooks that the Rust steps call.
+
+u64 web_pointer_lock_page_id(DOM::Document* document)
 {
-    auto& global = HTML::relevant_global_object(document);
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, global, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, name), [](auto& document, auto& name) {
-        auto event = DOM::Event::create(name, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
-        event->set_bubbles(true);
-        document->dispatch_event(event);
-    }));
+    return document->page().client().id().value();
 }
 
-// Has the element's document send its mouse events to it, or stop doing so.
-static void direct_mouse_events(DOM::Element& element, bool locked)
+void web_pointer_lock_mouse_position(DOM::Document* document, double* visual_viewport_x, double* visual_viewport_y, double* screen_x, double* screen_y)
 {
-    if (auto navigable = element.document().navigable())
-        navigable->event_handler().set_pointer_lock_target(locked ? GC::Ptr<DOM::Element> { element } : nullptr);
+    auto navigable = document->navigable();
+    VERIFY(navigable);
+    auto position = navigable->event_handler().last_known_mouse_position();
+    // NB: Every navigable hears of the screen position, but the root of the process hears of each move.
+    auto screen_position = navigable->local_root()->event_handler().last_known_mouse_position().screen_position;
+    *visual_viewport_x = position.visual_viewport_position.x().to_double();
+    *visual_viewport_y = position.visual_viewport_position.y().to_double();
+    *screen_x = screen_position.x().to_double();
+    *screen_y = screen_position.y().to_double();
 }
 
-static void release(Page& page)
+void web_pointer_lock_request(DOM::Document* document, bool has_transient_activation)
 {
-    GC::Ptr<DOM::Element> element = page.pointer_lock_element();
-    if (!element)
-        return;
-    page.set_pointer_lock_element(nullptr);
-    direct_mouse_events(*element, false);
-    page.client().page_did_change_pointer_lock(false);
-    if (element->document().is_fully_active())
-        fire_at_document(element->document(), HTML::EventNames::pointerlockchange);
+    document->page().client().page_did_request_pointer_lock(document->id(), has_transient_activation);
 }
 
-WebIDL::ExceptionOr<void> request(DOM::Element& element, bool unadjusted_movement)
+void web_pointer_lock_release(DOM::Document* document, bool released_by_document)
 {
-    auto& document = element.document();
-    auto refuse = [&](GC::Ref<WebIDL::DOMException> reason) -> WebIDL::ExceptionOr<void> {
-        if (document.is_fully_active())
-            fire_at_document(document, HTML::EventNames::pointerlockerror);
-        return reason;
-    };
+    // NB: A document that lost its navigable still tells of the end of its lock, so the chrome lets go of the pointer.
+    document->page().client().page_did_release_pointer_lock(released_by_document);
+}
 
-    if (!element.is_connected() || !document.is_fully_active() || !document.navigable())
-        return refuse(WebIDL::WrongDocumentError::create("The element is not in a document that is shown"_utf16));
-    if (has_flag(document.active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedPointerLock))
-        return refuse(WebIDL::SecurityError::create("The document's sandbox does not allow locking the pointer"_utf16));
-    // What the embedder reports has been through the system's mouse acceleration.
-    if (unadjusted_movement)
-        return refuse(WebIDL::NotSupportedError::create("Movement without the system's adjustments is not available"_utf16));
+void web_pointer_lock_did_lock(DOM::Document* document)
+{
+    document->page().did_lock_pointer(*document);
+}
 
-    auto& page = document.page();
-    GC::Ptr<DOM::Element> holder = page.pointer_lock_element();
-    if (holder && &holder->document() != &document)
-        return refuse(WebIDL::InUseAttributeError::create("Another document holds the pointer"_utf16));
+void web_pointer_lock_did_unlock(DOM::Document* document)
+{
+    document->page().did_unlock_pointer(*document);
+}
+}
 
-    // A gesture is needed, except to take back a lock the document gave up itself.
-    if (!holder && !HTML::relevant_window(element).has_transient_activation() && !document.may_lock_pointer_without_activation())
-        return refuse(WebIDL::NotAllowedError::create("Locking the pointer requires a user gesture"_utf16));
+static u64 page_id_of(Page const& page)
+{
+    return page.client().id().value();
+}
 
-    if (holder.ptr() != &element) {
-        if (holder)
-            direct_mouse_events(*holder, false);
-        page.set_pointer_lock_element(element);
-        direct_mouse_events(element, true);
-        if (!holder)
-            page.client().page_did_change_pointer_lock(true);
+GC::Ptr<DOM::Element> pointer_lock_target(Page const& page)
+{
+    return web_rust_pointer_lock_target(page_id_of(page));
+}
+
+void release_pointer_lock(Page& page)
+{
+    web_rust_pointer_lock_release(page_id_of(page));
+}
+
+void handle_lock_request_response(Page& page, PointerLockResponse response)
+{
+    web_rust_pointer_lock_handle_response(page_id_of(page), to_underlying(response));
+}
+
+// NB: The activation that the user gave before taking the lock away does not lock the pointer again.
+void lose_pointer_lock(Page& page)
+{
+    if (auto locked = locked_pointer(page); locked.has_value()) {
+        if (auto window = locked->target->document().window())
+            window->consume_user_activation();
     }
-    fire_at_document(document, HTML::EventNames::pointerlockchange);
-    return {};
+    web_rust_pointer_lock_lost(page_id_of(page));
 }
 
-void exit_by_script(DOM::Document& document)
+void removing_steps(DOM::Element& element)
 {
-    auto& page = document.page();
-    auto element = page.pointer_lock_element();
-    if (!element || &element->document() != &document)
-        return;
-    document.set_may_lock_pointer_without_activation(true);
-    release(page);
+    web_rust_pointer_lock_removing_steps(page_id_of(element.document().page()));
 }
 
-void exit_by_user(Page& page)
+void unloading_cleanup_steps(DOM::Document& document)
 {
-    if (auto element = page.pointer_lock_element())
-        element->document().set_may_lock_pointer_without_activation(false);
-    release(page);
+    web_rust_pointer_lock_unloading_cleanup_steps(page_id_of(document.page()), &document);
 }
 
-void element_was_removed(DOM::Element& element)
+Optional<LockedPointer> locked_pointer(Page const& page)
 {
-    auto& page = element.document().page();
-    if (page.pointer_lock_element().ptr() == &element)
-        release(page);
-}
-
-void document_was_unloaded(DOM::Document& document)
-{
-    auto& page = document.page();
-    if (auto element = page.pointer_lock_element(); element && &element->document() == &document)
-        release(page);
-}
-
-GC::Ptr<DOM::Element> retargeted_element(DOM::Node& document_or_shadow_root)
-{
-    auto& document = document_or_shadow_root.document();
-    auto element = document.page().pointer_lock_element();
-    if (!element || &element->document() != &document)
-        return nullptr;
-    auto* candidate = DOM::retarget(static_cast<DOM::EventTarget*>(element.ptr()), &document_or_shadow_root);
-    if (!candidate)
-        return nullptr;
-    auto* retargeted = as_if<DOM::Element>(candidate);
-    if (!retargeted || &retargeted->root() != &document_or_shadow_root.root())
-        return nullptr;
-    return retargeted;
+    double screen_x = 0;
+    double screen_y = 0;
+    double visual_viewport_x = 0;
+    double visual_viewport_y = 0;
+    auto* target = web_rust_pointer_lock_locked_pointer(page_id_of(page), &screen_x, &screen_y, &visual_viewport_x, &visual_viewport_y);
+    if (!target)
+        return {};
+    return LockedPointer { *target, { screen_x, screen_y }, { visual_viewport_x, visual_viewport_y } };
 }
 
 }

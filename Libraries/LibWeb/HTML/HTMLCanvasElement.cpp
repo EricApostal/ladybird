@@ -10,7 +10,6 @@
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImage.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/CanvasRenderingContext2DSettings.h>
 #include <LibWeb/Bindings/ImageBitmapRenderingContextSettings.h>
 #include <LibWeb/Bindings/WebGLRenderingContextBase.h>
@@ -29,7 +28,6 @@
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Layout/Box.h>
@@ -43,7 +41,6 @@
 #include <LibWeb/WebGL/WebGLRenderingContext.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::HTML {
 
@@ -163,9 +160,9 @@ Page& HTMLCanvasElement::canvas_page()
     return document().page();
 }
 
-JS::Object& HTMLCanvasElement::canvas_relevant_global_object() const
+EnvironmentSettingsObject& HTMLCanvasElement::canvas_relevant_settings_object() const
 {
-    return HTML::relevant_global_object(*this);
+    return HTML::relevant_settings_object(*this);
 }
 
 GC::Ptr<Bindings::Wrappable> HTMLCanvasElement::canvas_relevant_global_impl() const
@@ -178,11 +175,11 @@ WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> HTMLCanvasElement::captu
 {
     // If frameRequestRate is negative, then the User Agent MUST throw a NotSupportedError.
     if (frame_request_rate.has_value() && (*frame_request_rate < 0 || isnan(*frame_request_rate)))
-        return WebIDL::NotSupportedError::create(HTML::relevant_realm(*this), "The frame rate can't be negative"_utf16);
+        return WebIDL::NotSupportedError::create("The frame rate can't be negative"_utf16);
 
     // If the origin-clean flag of the canvas is false, then the User Agent MUST throw a SecurityError.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // The resulting media stream has a single video CanvasCaptureMediaStreamTrack that matches the dimensions of
     // the canvas element.
@@ -368,13 +365,12 @@ HTMLCanvasElement::HasOrCreatedContext HTMLCanvasElement::create_bitmap_renderer
     return HasOrCreatedContext::Yes;
 }
 
-JS::ThrowCompletionOr<void> HTMLCanvasElement::throw_if_control_transferred_to_offscreen() const
+WebIDL::ExceptionOr<void> HTMLCanvasElement::throw_if_control_transferred_to_offscreen() const
 {
     if (!m_is_placeholder)
         return {};
 
-    auto& realm = HTML::relevant_realm(*this);
-    return throw_completion(realm, WebIDL::InvalidStateError::create(realm, "Canvas has transferred control to an OffscreenCanvas"_utf16));
+    return WebIDL::InvalidStateError::create("Canvas has transferred control to an OffscreenCanvas"_utf16);
 }
 
 template<typename ContextType>
@@ -383,7 +379,7 @@ HTMLCanvasElement::HasOrCreatedContext HTMLCanvasElement::create_webgl_context(W
     if (!m_context.has<Empty>())
         return m_context.has<GC::Ref<ContextType>>() ? HasOrCreatedContext::Yes : HasOrCreatedContext::No;
 
-    auto maybe_context = ContextType::create(HTML::relevant_realm(*this), WebGL::CanvasOwner { GC::Ref { *this } }, context_attributes);
+    auto maybe_context = ContextType::create(WebGL::CanvasOwner { GC::Ref { *this } }, context_attributes);
     if (!maybe_context)
         return HasOrCreatedContext::No;
 
@@ -392,44 +388,50 @@ HTMLCanvasElement::HasOrCreatedContext HTMLCanvasElement::create_webgl_context(W
     return HasOrCreatedContext::Yes;
 }
 
-// https://html.spec.whatwg.org/multipage/canvas.html#convert-rendering-context-options
-JS::ThrowCompletionOr<RenderingContextSettings> convert_rendering_context_options(JS::VM& vm, Utf16View context_id, JS::Value options)
+// NB: This has the layout of RenderingContextSettings in Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs.
+struct RenderingContextSettingsFromRust {
+    enum class Kind : u8 {
+        Null,
+        CanvasRenderingContext2DSettings,
+        ImageBitmapRenderingContextSettings,
+        WebGLContextAttributes,
+    };
+
+    Kind kind;
+    bool alpha;
+    bool desynchronized;
+    u8 color_space;
+    u8 color_type;
+    bool will_read_frequently;
+    WebGL::ContextAttributes context_attributes;
+};
+
+RenderingContextSettings rendering_context_settings_from_rust(RenderingContextSettingsFromRust const& settings)
 {
-    // 1. If options is not an object, then set options to null.
-    if (!options.is_object())
-        options = JS::js_null();
-
-    // 2. Set options to the result of converting options to a JavaScript value.
-    // NB: options is already a JavaScript value.
-
-    // 3. If contextId is "2d", then return the result of converting options to the dictionary type
-    //    CanvasRenderingContext2DSettings.
-    if (context_id == u"2d"sv)
-        return RenderingContextSettings { TRY(Bindings::convert_to_idl_value_for_canvas_rendering_context2d_settings(vm, options)) };
-
-    // 4. If contextId is "bitmaprenderer", then return the result of converting options to the dictionary type
-    //    ImageBitmapRenderingContextSettings.
-    if (context_id == u"bitmaprenderer"sv)
-        return RenderingContextSettings { TRY(Bindings::convert_to_idl_value_for_image_bitmap_rendering_context_settings(vm, options)) };
-
-    // 5. If contextId is "webgl" or "webgl2", then return the result of converting options to the dictionary type
-    //    WebGLContextAttributes.
-    if (context_id.is_one_of(u"webgl"sv, u"webgl2"sv))
-        return RenderingContextSettings { TRY(WebGL::convert_to_context_attributes(options)) };
-
-    // 6. Return null.
-    return Empty {};
+    switch (settings.kind) {
+    case RenderingContextSettingsFromRust::Kind::Null:
+        return Empty {};
+    case RenderingContextSettingsFromRust::Kind::CanvasRenderingContext2DSettings:
+        return CanvasRenderingContext2DSettings {
+            .alpha = settings.alpha,
+            .color_space = static_cast<Bindings::PredefinedColorSpace>(settings.color_space),
+            .color_type = static_cast<Bindings::CanvasColorType>(settings.color_type),
+            .desynchronized = settings.desynchronized,
+            .will_read_frequently = settings.will_read_frequently,
+        };
+    case RenderingContextSettingsFromRust::Kind::ImageBitmapRenderingContextSettings:
+        return Bindings::ImageBitmapRenderingContextSettings { .alpha = settings.alpha };
+    case RenderingContextSettingsFromRust::Kind::WebGLContextAttributes:
+        return settings.context_attributes;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-getcontext
-JS::ThrowCompletionOr<HTMLCanvasElement::RenderingContext> HTMLCanvasElement::get_context(Utf16View type, JS::Value options)
+WebIDL::ExceptionOr<HTMLCanvasElement::RenderingContext> HTMLCanvasElement::get_context(Utf16View type, RenderingContextSettings const& settings)
 {
-    // NOTE: The WebGL spec says "experimental-webgl" is also acceptable and must be equivalent to "webgl". Other engines accept this, so we do too.
-    if (type == u"experimental-webgl"sv)
-        type = u"webgl"sv;
-
+    // NB: The Rust bindings treat "experimental-webgl" as "webgl", and run step 1.
     // 1. Let settings be the result of converting rendering context options given contextId and options.
-    auto settings = TRY(convert_rendering_context_options(vm(), type, options));
 
     // 2. Run the steps in the cell of the following table whose column header matches this's context mode and whose
     //    row header matches contextId:
@@ -479,22 +481,21 @@ Gfx::IntSize HTMLCanvasElement::bitmap_size_for_canvas() const
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-todataurl
-WebIDL::ExceptionOr<Utf16String> HTMLCanvasElement::to_data_url(Utf16View type, Optional<JS::Value> js_quality)
+WebIDL::ExceptionOr<Utf16String> HTMLCanvasElement::to_data_url(Utf16View type, Optional<double> quality)
 {
     // 1. If this canvas element's bitmap's origin-clean flag is set to false, then throw a "SecurityError" DOMException.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 2. If this canvas element's bitmap has no pixels (i.e. either its horizontal dimension or its vertical dimension is zero),
     //    then return the string "data:,". (This is the shortest data: URL; it represents the empty string in a text/plain resource.)
     auto bitmap = get_frame_for_serialization(type);
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
     if (!bitmap.has_value())
         return "data:,"_utf16;
 
     // 3. Let file be a serialization of this canvas element's bitmap as a file, passing type and quality if given.
-    Optional<double> quality = js_quality.has_value() && js_quality->is_number() ? js_quality->as_double() : Optional<double>();
     auto file = serialize_bitmap(*bitmap, type, quality);
 
     // 4. If file is null, then return "data:,".
@@ -513,22 +514,21 @@ WebIDL::ExceptionOr<Utf16String> HTMLCanvasElement::to_data_url(Utf16View type, 
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-toblob
-WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackType> callback, Utf16View type, Optional<JS::Value> js_quality)
+WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackType> callback, Utf16View type, Optional<double> quality)
 {
     // 1. If this canvas element's bitmap's origin-clean flag is set to false, then throw a "SecurityError" DOMException.
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 2. Let result be null.
     // 3. If this canvas element's bitmap has pixels (i.e., neither its horizontal dimension nor its vertical dimension is zero),
     //    then set result to a copy of this canvas element's bitmap.
     auto bitmap_result = get_frame_for_serialization(type);
     if (!is_origin_clean())
-        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+        return WebIDL::SecurityError::create("Canvas is not origin-clean"_utf16);
 
     // 4. Run these steps in parallel:
     auto type_string = Utf16String::from_utf16(type);
-    Optional<double> quality = js_quality.has_value() && js_quality->is_number() ? js_quality->as_double() : Optional<double>();
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(heap(), GC::captures(*this, callback, bitmap_result, move(type_string), quality), [](auto& self, auto& callback, auto& bitmap_result, auto& type, auto& quality) {
         // 1. If result is non-null, then set result to a serialization of result as a file with type and quality if given.
         Optional<SerializeBitmapResult> file_result;
@@ -538,21 +538,14 @@ WebIDL::ExceptionOr<void> HTMLCanvasElement::to_blob(GC::Ref<WebIDL::CallbackTyp
         }
 
         // 2. Queue an element task on the canvas blob serialization task source given the canvas element to run these steps:
-        self.queue_an_element_task(Task::Source::CanvasBlobSerializationTask, GC::create_function(self.heap(), GC::captures(self, callback, move(file_result)), [](auto& self, auto& callback, auto& file_result) {
-            auto& realm = HTML::relevant_realm(self);
-            auto maybe_error = WebIDL::throw_dom_exception_if_needed(realm, [&]() -> WebIDL::ExceptionOr<void> {
-                // 1. If result is non-null, then set result to a new Blob object, created in the relevant realm of this canvas element, representing result. [FILEAPI]
-                GC::Ptr<FileAPI::Blob> blob_result;
-                if (file_result.has_value())
-                    blob_result = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf16(serialized_bitmap_mime_type_to_utf16_view(file_result->mime_type)));
+        self.queue_an_element_task(Task::Source::CanvasBlobSerializationTask, GC::create_function(self.heap(), GC::captures(callback, move(file_result)), [](auto& callback, auto& file_result) {
+            // 1. If result is non-null, then set result to a new Blob object, created in the relevant realm of this canvas element, representing result. [FILEAPI]
+            GC::Ptr<FileAPI::Blob> blob_result;
+            if (file_result.has_value())
+                blob_result = FileAPI::Blob::create(file_result->buffer, Utf16String::from_utf16(serialized_bitmap_mime_type_to_utf16_view(file_result->mime_type)));
 
-                // 2. Invoke callback with « result » and "report".
-                auto callback_argument = blob_result ? JS::Value { Bindings::web_rust_bindings_wrap(&realm, to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr()) } : JS::js_null();
-                WebIDL::web_webidl_invoke_callback_and_report(*callback, JS::js_special_empty_value(), &callback_argument, 1);
-                return {};
-            });
-            if (maybe_error.is_throw_completion())
-                web_html_report_the_exception(&HTML::relevant_realm(self), JS::HostABI::value_to_abi(maybe_error.throw_completion().value()));
+            // 2. Invoke callback with « result » and "report".
+            WebIDL::web_webidl_invoke_callback_with_rust_interface_object_and_report(*callback, to_underlying(FileAPI::Blob::s_interface_name), blob_result.ptr());
         }));
     }));
     return {};
@@ -708,4 +701,42 @@ bool HTMLCanvasElement::is_origin_clean() const
     return CanvasHost::is_origin_clean();
 }
 
+}
+
+// The steps of the members of HTMLCanvasElement that the Rust bindings implement, in
+// Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs.
+extern "C" {
+FlatPtr web_html_canvas_element_to_data_url(Web::DOM::RustFFI::HookException*, Web::DOM::Node*, FlatPtr type, bool has_quality, double quality);
+bool web_html_canvas_element_to_blob(Web::DOM::RustFFI::HookException*, Web::DOM::Node*, Web::WebIDL::CallbackType*, FlatPtr type, bool has_quality, double quality);
+}
+
+FlatPtr web_html_canvas_element_to_data_url(Web::DOM::RustFFI::HookException* exception, Web::DOM::Node* node, FlatPtr type, bool has_quality, double quality)
+{
+    auto& canvas = static_cast<Web::HTML::HTMLCanvasElement&>(*node);
+    auto result = canvas.to_data_url(Utf16String::from_raw(type), has_quality ? quality : Optional<double> {});
+    if (!Web::DOM::completed_normally(*exception, result))
+        return 0;
+    return result.release_value().into_raw();
+}
+
+bool web_html_canvas_element_to_blob(Web::DOM::RustFFI::HookException* exception, Web::DOM::Node* node, Web::WebIDL::CallbackType* callback, FlatPtr type, bool has_quality, double quality)
+{
+    auto& canvas = static_cast<Web::HTML::HTMLCanvasElement&>(*node);
+    return Web::DOM::completed_normally(*exception, canvas.to_blob(*callback, Utf16String::from_raw(type), has_quality ? quality : Optional<double> {}));
+}
+
+// The steps of getContext() after the conversion of its options, which the Rust bindings run, in
+// Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs. Writes the context, or null for none.
+extern "C" bool web_html_canvas_element_get_context(Web::DOM::RustFFI::HookException*, Web::DOM::Node*, FlatPtr type, Web::HTML::RenderingContextSettingsFromRust const*, void** context);
+
+bool web_html_canvas_element_get_context(Web::DOM::RustFFI::HookException* exception, Web::DOM::Node* node, FlatPtr type, Web::HTML::RenderingContextSettingsFromRust const* settings, void** context)
+{
+    auto& canvas = static_cast<Web::HTML::HTMLCanvasElement&>(*node);
+    auto result = canvas.get_context(Utf16String::from_raw(type), Web::HTML::rendering_context_settings_from_rust(*settings));
+    if (!Web::DOM::completed_normally(*exception, result))
+        return false;
+    *context = result.value().visit(
+        [](Empty) -> void* { return nullptr; },
+        [](auto const& context) -> void* { return static_cast<Web::Bindings::RustInterfaceCell*>(context.ptr()); });
+    return true;
 }

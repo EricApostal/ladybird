@@ -234,8 +234,32 @@ StyleScope::~StyleScope()
     StyleEngineFFI::style_engine_published_position_try_rules_release(m_published_position_try_rules);
 }
 
+// The rule cache of every scope that defines no rule.
+static StyleRuleCache const& empty_rule_cache()
+{
+    static auto& cache = *new StyleRuleCache;
+    return cache;
+}
+
+bool StyleScope::has_active_author_sheets() const
+{
+    bool has_active_author_sheets = false;
+    for_each_active_css_style_sheet([&](auto&) { has_active_author_sheets = true; });
+    return has_active_author_sheets;
+}
+
 void StyleScope::build_rule_cache()
 {
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one with no active sheet defines no rule, and
+    //               has nothing to publish where it never published anything. That spares a rule cache for every shadow
+    //               root without sheets, such as the user-agent shadow tree of each form control. rule_cache() answers
+    //               with an empty one, shared by all of them, until a sheet change invalidates this scope's.
+    if (!m_rule_cache.has_value() && !m_node->is_document() && !m_has_published_named_layer_order && !m_has_published_animation_keyframes
+        && !m_published_position_try_rules && !has_active_author_sheets()) {
+        m_has_published_rule_cache = true;
+        return;
+    }
+
     if (!m_rule_cache.has_value()) {
         m_rule_cache.emplace();
         add_rules_to_rule_cache(CascadeOrigin::Author);
@@ -327,7 +351,8 @@ void StyleScope::build_user_style_sheet_if_needed()
 
 void StyleScope::build_rule_cache_if_needed() const
 {
-    if (m_rule_cache.has_value() && m_has_published_rule_cache)
+    // NB: Only build_rule_cache() sets this, and whatever makes what it built stale clears it.
+    if (m_has_published_rule_cache)
         return;
     const_cast<StyleScope&>(*this).build_rule_cache();
 }
@@ -335,7 +360,7 @@ void StyleScope::build_rule_cache_if_needed() const
 StyleRuleCache const& StyleScope::rule_cache() const
 {
     build_rule_cache_if_needed();
-    return *m_rule_cache;
+    return m_rule_cache.has_value() ? *m_rule_cache : empty_rule_cache();
 }
 
 static StyleSheetState& default_stylesheet()
@@ -606,7 +631,10 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
     // Publish this scope's layer order before comparing definitions from different layers.
     build_rule_cache_if_needed();
 
-    auto* rules = Parser::ValueParserFFI::rust_counter_style_rules_create();
+    bool const is_document = m_node->is_document();
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one without an active sheet has no rule to
+    //               collect.
+    auto* rules = (is_document || has_active_author_sheets()) ? Parser::ValueParserFFI::rust_counter_style_rules_create() : nullptr;
     ScopeGuard release_rules = [&] { Parser::ValueParserFFI::rust_counter_style_rules_release(rules); };
     auto& style_engine = document().style_computer().style_engine();
     auto const tree_scope = style_engine_tree_scope();
@@ -617,16 +645,16 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
         Parser::ValueParserFFI::rust_counter_style_rules_add_rules_from_sheet(rules, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin));
     };
 
-    bool const is_document = m_node->is_document();
     if (is_document)
         for_each_stylesheet(CSS::CascadeOrigin::User, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::User, sheet); });
-    for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::Author, sheet); });
+    if (rules)
+        for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::Author, sheet); });
 
     // OPTIMIZATION: The predefined counter styles are the same for every document (they all come from Default.css),
     //               and so is what a document that defines no counter style of its own registers. Every new iframe
     //               and SVG image registers them in its first style update, so they are made once.
     static Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
-    m_sheets_define_counter_styles = !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
+    m_sheets_define_counter_styles = rules && !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
     bool const registers_only_user_agent_counter_styles = is_document && !m_sheets_define_counter_styles;
     // OPTIMIZATION: A shadow root's scope registers only the counter styles its own sheets define, and leaves every other
     //               name to the outer scopes, so one whose sheets define none registers nothing. That spares asking the

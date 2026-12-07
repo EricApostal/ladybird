@@ -10,7 +10,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -156,7 +155,7 @@ void IncrementalDocumentParser::start_incremental_read()
 {
     auto parser = GC::Ref { *this };
     m_body->incrementally_read(
-        m_document->relevant_settings_object().realm(),
+        m_document->relevant_settings_object(),
         GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, ByteBuffer bytes) {
             parser->process_body_chunk(move(bytes));
         }),
@@ -256,7 +255,7 @@ void IncrementalDocumentParser::queue_task_to_feed_parser()
         return;
     ++m_times_yielded_to_event_loop;
     m_has_queued_task_to_feed_parser = true;
-    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object().realm().global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
+    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
         parser->m_has_queued_task_to_feed_parser = false;
         parser->feed_parser();
     }));

@@ -46,6 +46,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentTestClient.h>
@@ -87,6 +88,59 @@ void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTM
     // NB: A closed page's environments went with it, so its process can only revoke the entries it added itself.
     if (may_act_for_page(page_id))
         m_session->blob_url_store->remove_entries_added_by(urls, WeakPtr<WebContentClient> { *this });
+}
+
+// The process lets go of a lookup once it has a result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registration(move(environment_id), request_id, move(client_url));
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_service_worker_registrations(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registrations(move(environment_id), request_id);
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_navigation_preload(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_navigation_preload(move(environment_id), request_id, registration_id, operation, move(header_value));
+        return;
+    }
+    async_navigation_preload_settled(request_id, {});
+}
+
+// The process waits for the result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_cache_storage_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_cache_storage_operation(move(environment_id), request_id, move(request));
+        return;
+    }
+    async_cache_storage_operation_finished(request_id, Web::ServiceWorker::CacheStorageError::InvalidStateError);
+}
+
+// The registry waits for every process it asked, so this reaches it even when the page that answers has closed.
+void WebContentClient::did_provide_service_worker_client_snapshots(Web::PageId, u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
+{
+    // A process describes only the clients that it hosts.
+    snapshots.remove_all_matching([&](auto const& snapshot) { return !hosted_environment(snapshot.id).has_value(); });
+    session().service_worker_registry->client_did_provide_service_worker_client_snapshots(gather_id, ServiceWorkerClientConnection { *this }, move(snapshots));
+}
+
+void WebContentClient::did_navigate_service_worker_client(Web::PageId, u64 navigation_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> window_client, Optional<Utf16String> started_navigation_id)
+{
+    if (window_client.has_value() && !hosted_environment(window_client->id).has_value())
+        window_client = {};
+    session().service_worker_registry->client_did_navigate_service_worker_client(navigation_id, ServiceWorkerClientConnection { *this }, error, move(window_client), move(started_navigation_id));
 }
 
 void WebContentClient::close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
@@ -536,7 +590,7 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
             page->set_detached_close_pending(false);
         // NB: The process can stay alive for other pages or for a shared worker, and the document must not go on in it.
         //     Its close steps run through the traversable that is going away, so it cannot close by itself.
-        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this))
+        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
             page->async_discard_embedded_page();
         PictureInPictureManager::the().close_window_and_its_page(*page);
         // NB: Other tabs can keep the process alive, so its page has to go as well.
@@ -674,7 +728,7 @@ void WebContentClient::close_server_if_unused()
         any_detached_close_pending |= page.value->detached_close_pending();
     }
 
-    if (WorkerAgentManager::the().hosts_shared_worker(*this))
+    if (WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
         return;
 
     if (!any_detached_close_pending) {

@@ -12,7 +12,8 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Value, Vm};
 
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::promise::{WebIdlPromise, create_resolved_promise};
@@ -184,9 +185,14 @@ impl RTCRtpScriptTransformer {
     }
 }
 
-/// A new RTCRtpScriptTransformer in the realm, with the options.
+/// A new RTCRtpScriptTransformer in the realm of the settings object, with the options.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_rtc_rtp_script_transformer_create(vm: &Vm, realm: Gc<Realm>, options: Value) -> *mut c_void {
+pub extern "C" fn web_rust_rtc_rtp_script_transformer_create(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    options: Value,
+) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     cell_into_abi(RTCRtpScriptTransformer::create(&CallContext::new(vm, realm), options))
 }
 
@@ -197,10 +203,10 @@ pub extern "C" fn web_rust_rtc_rtp_script_transformer_create(vm: &Vm, realm: Gc<
 /// `algorithm` must be null or a live GC::Function<void(JS::Value)>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_rtc_rtp_script_transformer_set_write_encoded_data_algorithm(
-    vm: &Vm,
     transformer: &InterfaceCell,
     algorithm: *mut c_void,
 ) {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller passes null or a live cell.
     let algorithm = (!algorithm.is_null()).then(|| unsafe { CppCell::from_raw(algorithm) });
     *transformer
@@ -212,10 +218,10 @@ pub unsafe extern "C" fn web_rust_rtc_rtp_script_transformer_set_write_encoded_d
 /// Enqueues the frame into [[readable]], returning whether that did not throw.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_rtc_rtp_script_transformer_enqueue_encoded_frame(
-    vm: &Vm,
     transformer: &InterfaceCell,
     frame: Value,
 ) -> bool {
+    let vm = Vm::of_this_thread();
     transformer
         .implementation::<RTCRtpScriptTransformer>()
         .enqueue_encoded_frame(vm, frame)

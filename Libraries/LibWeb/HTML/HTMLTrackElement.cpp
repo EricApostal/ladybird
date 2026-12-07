@@ -27,7 +27,7 @@ namespace Web::HTML {
 
 // NB: The track element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLTrackElement) == 232);
+static_assert(sizeof(HTMLTrackElement) == 208);
 #endif
 
 // The attributes of the element that its text track follows.
@@ -141,8 +141,6 @@ void HTMLTrackElement::parent_changed(GC::Ptr<Node> old_parent)
 // https://html.spec.whatwg.org/multipage/media.html#start-the-track-processing-model
 void HTMLTrackElement::fetch_the_track_url(Utf16String const& url, u64 src_generation)
 {
-    auto& realm = HTML::relevant_realm(*this);
-
     // 8. ⌛ If the track element's parent is a media element, then let corsAttributeState be the state of the
     //    parent media element's crossorigin content attribute. Otherwise, let corsAttributeState be No CORS.
     auto cors_attribute_state = CORSSettingAttribute::NoCORS;
@@ -171,12 +169,12 @@ void HTMLTrackElement::fetch_the_track_url(Utf16String const& url, u64 src_gener
 
     // 4. Fetch request.
     m_fetch_algorithms = Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input));
-    m_fetch_controller = Fetch::Fetching::fetch(realm, request, *m_fetch_algorithms);
+    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), request, *m_fetch_algorithms);
 }
 
 void HTMLTrackElement::abort_the_fetch()
 {
-    m_fetch_controller->abort(HTML::relevant_realm(*this));
+    m_fetch_controller->abort(HTML::relevant_settings_object(*this));
 }
 
 bool web_html_track_element_parent_is_media_element(HTMLTrackElement& element)
@@ -214,7 +212,7 @@ void web_html_track_element_queue_task(HTMLTrackElement& element, u8 task_source
 void web_html_track_element_fire_event(HTMLTrackElement& element, TrackElementEvent event)
 {
     auto const& name = event == TrackElementEvent::Load ? HTML::EventNames::load : HTML::EventNames::error;
-    element.dispatch_event(DOM::Event::create(name, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+    element.dispatch_event(DOM::Event::create(name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
 }
 
 }

@@ -286,6 +286,11 @@ public:
     bool suffering_from_a_pattern_mismatch() const;
 
     virtual bool is_mutable() const override;
+    virtual GC::Ptr<DOM::Text> ensure_text_node() override;
+
+    // Whether the element holds the editable text of a text input, inside the input's internal shadow tree.
+    static bool is_inner_editor_of_text_input(DOM::Element const&);
+
     virtual bool uses_button_layout() const override { return has_type_fact(DOM::RustFFI::INPUT_FACT_USES_BUTTON_LAYOUT); }
     bool is_allowed_to_be_readonly() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_READONLY_APPLIES); }
 
@@ -301,8 +306,7 @@ private:
     void run_attribute_change_steps_left_to_reset();
     void update_radio_button_group_registration();
     virtual void computed_properties_changed() override;
-    virtual void prepare_for_style_computation() override { create_shadow_tree_if_needed(); }
-    virtual bool needs_preparation_for_style_computation() const override { return true; }
+    bool installed_style_needs_shadow_tree() const;
 
     virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 
@@ -320,6 +324,7 @@ private:
     virtual bool supports_dimension_attributes() const override { return type_state() == TypeAttributeState::ImageButton; }
 
     virtual void visit_edges(Cell::Visitor&) override;
+    virtual void finalize() override;
     virtual void adopted_from(DOM::Document&) override;
 
     Optional<double> convert_string_to_number(Utf16View input) const;
@@ -409,9 +414,14 @@ private:
         virtual bool is_image_pending() const override { return m_input->is_image_pending(); }
         virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override { return m_input->image_data(); }
 
+        using DecodedImageData::Client::register_with_decoded_image_data_if_needed;
+        using DecodedImageData::Client::unregister_with_decoded_image_data_if_needed;
+
         void visit_edges(GC::Cell::Visitor& visitor) const { visitor.visit(m_input); }
 
     private:
+        virtual DOM::Element const* element_showing_image() const override { return m_input.ptr(); }
+
         GC::Ref<HTMLInputElement const> m_input;
     };
 

@@ -16,6 +16,7 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/EventTarget.h>
+#include <LibWeb/UIEvents/FocusEvent.h>
 
 namespace {
 
@@ -30,7 +31,7 @@ public:
         vm.pop_execution_context();
         auto& extension_realm = *m_extension_execution_context->realm();
         auto wrapper_world = extension_realm.heap().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
-        extension_realm.set_host_defined(extension_realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, *m_main_realm));
+        extension_realm.set_host_defined(extension_realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, Web::Bindings::host_defined_of(*m_main_realm).principal_host_defined()));
         vm.push_execution_context(*m_extension_execution_context);
     }
 
@@ -38,7 +39,7 @@ public:
     {
         auto& vm = Web::Bindings::main_thread_vm();
         VERIFY(vm.pop_execution_context() == m_extension_execution_context.ptr());
-        VERIFY(vm.pop_execution_context() == &Web::Bindings::principal_host_defined_environment_settings_object(*m_main_realm).realm_execution_context());
+        VERIFY(vm.pop_execution_context()->realm().ptr() == m_main_realm.ptr());
     }
 
     JS::Realm& main_realm() { return *m_main_realm; }
@@ -156,6 +157,25 @@ TEST_CASE(wrappers_with_expandos_are_preserved)
     EXPECT(extension_wrapper);
     EXPECT(&Web::Bindings::wrap(worlds.main_realm(), *target) == main_wrapper.ptr().ptr());
     EXPECT(&Web::Bindings::wrap(worlds.extension_realm(), *target) == extension_wrapper.ptr().ptr());
+    EXPECT_EQ(expando_of(*main_wrapper), JS::Value(1));
+    EXPECT_EQ(expando_of(*extension_wrapper), JS::Value(2));
+}
+
+TEST_CASE(wrappers_of_objects_of_rust_interfaces_with_expandos_are_preserved)
+{
+    TwoWorlds worlds;
+    // FocusEvent is implemented in Rust, and its object owns the C++ event that it wraps.
+    auto event = GC::make_root(Web::UIEvents::create_focus_event("focus"_utf16_fly_string, {}, nullptr, 0));
+
+    auto main_wrapper = wrap_weakly(worlds.main_realm(), *event, 1);
+    auto extension_wrapper = wrap_weakly(worlds.extension_realm(), *event, 2);
+
+    collect_garbage();
+
+    EXPECT(main_wrapper);
+    EXPECT(extension_wrapper);
+    EXPECT(&Web::Bindings::wrap(worlds.main_realm(), *event) == main_wrapper.ptr().ptr());
+    EXPECT(&Web::Bindings::wrap(worlds.extension_realm(), *event) == extension_wrapper.ptr().ptr());
     EXPECT_EQ(expando_of(*main_wrapper), JS::Value(1));
     EXPECT_EQ(expando_of(*extension_wrapper), JS::Value(2));
 }

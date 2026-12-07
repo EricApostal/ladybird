@@ -112,6 +112,8 @@ set(TEST_SOURCES
     TestProfile.cpp
     TestRecentLossCounter.cpp
     TestScrollbarSettings.cpp
+    TestServiceWorkerCacheStorage.cpp
+    TestServiceWorkerStore.cpp
     TestSessionHistory.cpp
     TestSessionHistoryTraversalQueue.cpp
     TestSiteCompatibilityDataLoading.cpp
@@ -146,7 +148,7 @@ if (APPLE)
 endif()
 
 if (LINUX)
-    list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp TestCameraDaemonSocket.cpp)
+    list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp TestCameraDaemonSocket.cpp TestDesktopPortals.cpp)
 endif()
 
 if (WIN32)
@@ -189,6 +191,7 @@ if (NOT WIN32)
         TestFocusWithoutSystemFocus.cpp
         TestFormValidationMessage.cpp
         TestFreshTabNavigatesRemoteFrame.cpp
+        TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
@@ -211,6 +214,7 @@ if (NOT WIN32)
         TestRequestServerClientSessions.cpp
         TestRequestServerDiskCaches.cpp
         TestRequestServerRelaunchFailure.cpp
+        TestServiceWorkerRegistry.cpp
         TestShadowTreeTooltipsAndLinks.cpp
         TestSharedWorkerHost.cpp
         TestSpareWebContentProcess.cpp
@@ -232,6 +236,9 @@ if (APPLE)
 endif()
 
 if (LINUX)
+    pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+    target_link_libraries(TestLibWebView PRIVATE PkgConfig::DBUS)
+
     include(audio)
     if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
         set_property(SOURCE TestAudioDaemonSocket.cpp APPEND PROPERTY COMPILE_DEFINITIONS HAVE_PULSEAUDIO=1)

@@ -646,6 +646,10 @@ impl ContextPresenting {
         self.frame_without_store_in_flight = false;
     }
 
+    pub fn raster_scale(&self) -> FloatSize {
+        self.raster_scale
+    }
+
     pub fn has_surface_drawn_by_parent(&self) -> bool {
         self.surface_drawn_by_parent.is_some()
     }
@@ -1262,15 +1266,14 @@ impl ContextPresenting {
         apply_raster_transform(raster, surface, self.raster_scale, self.raster_translation);
     }
 
-    fn allows_lcd_text(&self, display_list: &DisplayList, frame_inputs: &FrameInputs) -> bool {
+    fn allows_lcd_text(&self, frame_inputs: &FrameInputs) -> bool {
         let tree = &frame_inputs.visual_context_tree;
-        // LCD coverage follows the physical pixel grid. Destination blending can erase pixels in the canvas fill.
+        // LCD coverage follows the physical pixel grid.
         self.backing_stores.publication() == StorePublication::Published
             && !self.scales_frames_to_fit
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
             && self.device_pixel_ratio.fract() == 0.0
-            && display_list.storage().summary().destination_blending_records.is_empty()
             // A blend or backdrop filter that reads the root group needs its original isolation from the canvas fill.
             && !tree.blend_mode_or_backdrop_filter_reads_root_group()
     }

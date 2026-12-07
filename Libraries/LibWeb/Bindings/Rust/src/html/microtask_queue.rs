@@ -15,8 +15,9 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction, JobCallback, Object,
-    OwnedExecutionContext, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, EmbedderAgent, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction,
+    JSAgent, JSGoalCondition, JSVM, JobCallback, Object, OwnedExecutionContext, Realm, ScriptOrModule,
+    ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::callback::CallbackFunction;
@@ -41,6 +42,13 @@ use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactio
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
 
 unsafe extern "C" {
+    /// Spins the event loop, an HTML::EventLoop, until goal_condition(goal_context) is true.
+    fn web_html_spin_event_loop_until(
+        event_loop: *mut c_void,
+        goal_condition: JSGoalCondition,
+        goal_context: *mut c_void,
+    );
+
     /// Runs the steps of a microtask that C++ queued, a GC::Function<void()>, in the decoded SVG document if it is not
     /// null, as a task runs its steps.
     fn web_html_run_microtask_steps(steps: *mut c_void, decoded_svg_document: *mut c_void);
@@ -569,9 +577,21 @@ fn host_call_job_callback(
     result
 }
 
-/// Sets the agent up with its event loop, and has its VM call the host hooks of this module and of import_meta, for
-/// C++. With a weak reference to the event loop of the agent's thread, which the hooks then own, the VM schedules its
-/// asynchronous atomic waits on it as well.
+/// Agent::spin_event_loop_until() of the agent of the event loop, which is the data of the agent of the VM.
+unsafe extern "C" fn spin_event_loop_of_agent_until(
+    event_loop: *mut c_void,
+    _vm: *mut JSVM,
+    goal_condition: JSGoalCondition,
+    goal_context: *mut c_void,
+) {
+    // SAFETY: The agent keeps its event loop alive for as long as the VM has the agent, and the VM passes a goal
+    //         condition that takes the goal context.
+    unsafe { web_html_spin_event_loop_until(event_loop, goal_condition, goal_context) };
+}
+
+/// Sets the agent up with its event loop and [[CanBlock]], and has its VM call the host hooks of this module and of
+/// import_meta, for C++. With a weak reference to the event loop of the agent's thread, which the hooks then own, the
+/// VM schedules its asynchronous atomic waits on it as well.
 ///
 /// # Safety
 ///
@@ -581,8 +601,17 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     event_loop: &LentCppCell<cpp_class::EventLoop>,
     checkpoint_state: NonNull<MicrotaskCheckpointState>,
     async_wait_event_loop: Option<NonNull<c_void>>,
+    can_block: bool,
 ) {
     let vm = event_loop.vm();
+    vm.set_agent(AgentRecord {
+        can_block,
+        embedder_agent: Some(EmbedderAgent::of(&JSAgent {
+            can_block,
+            spin_event_loop_until: Some(spin_event_loop_of_agent_until),
+            data: core::ptr::from_ref(event_loop).cast_mut().cast(),
+        })),
+    });
     set_up_agent_data(
         vm,
         EventLoopOfAgent {
@@ -604,6 +633,7 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     vm.set_host_get_code_for_eval(host_get_code_for_eval);
     vm.set_host_resize_array_buffer(host_resize_array_buffer);
     vm.set_host_grow_shared_array_buffer(host_grow_shared_array_buffer);
+    vm.set_host_console_will_print(crate::webdriver::bidi::console_steps);
     install_diagnostic_hooks(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.
@@ -633,4 +663,26 @@ pub extern "C" fn web_html_queue_a_microtask(
 pub extern "C" fn web_html_perform_a_microtask_checkpoint() {
     let vm = Vm::of_this_thread();
     perform_a_microtask_checkpoint(vm);
+}
+
+/// Steps 3 and 4 of spinning the event loop, https://html.spec.whatwg.org/multipage/webappapis.html#spin-the-event-loop:
+/// sets the JavaScript execution context stack aside as the old stack, and empties it.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_set_aside_the_javascript_execution_context_stack() {
+    let vm = Vm::of_this_thread();
+    vm.save_execution_context_stack();
+    vm.clear_execution_context_stack();
+}
+
+/// Replaces the JavaScript execution context stack with the old stack that the last unmatched call of
+/// web_html_set_aside_the_javascript_execution_context_stack() set aside.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_restore_the_javascript_execution_context_stack() {
+    Vm::of_this_thread().restore_execution_context_stack();
+}
+
+/// Whether the JavaScript execution context stack of the agent is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_javascript_execution_context_stack_is_empty() -> bool {
+    Vm::of_this_thread().execution_context_stack_size() == 0
 }

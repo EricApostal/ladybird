@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, GcRefCell, GcWeak, Object,
-    Promise, Realm, Trace, Vm,
+    Promise, Realm, Trace, Vm, WeakMap,
 };
 
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
@@ -29,6 +29,9 @@ use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
 use crate::html::mime_type::MimeType;
 use crate::html::plugin::Plugin;
 use crate::performance_timeline::performance_timeline::PerformanceTimelineRef;
+use crate::service_worker::service_worker::ServiceWorker;
+use crate::service_worker::service_worker_container::{ClientMessageQueue, PendingRequestRef, ServiceWorkerContainer};
+use crate::service_worker::service_worker_registration::ServiceWorkerRegistration;
 use crate::web_assembly::tag::Tag;
 
 /// The wrapper world of a realm, Web::Bindings::WrapperWorld, which the realm keeps alive.
@@ -93,9 +96,33 @@ pub(crate) struct RealmData {
     /// document, which only the realm of a window of a decoded SVG image has.
     #[gc(untraced)]
     pub(crate) has_no_decoded_svg_documents: Cell<bool>,
+    /// The clones in the realm of the values that objects store once for every wrapper world, keyed by the value, if
+    /// the realm is of a world that read such a value of another world, see crate::bindings::world_value.
+    pub(crate) world_value_clones: Cell<Option<Gc<WeakMap>>>,
+    /// The arrays of the realm that view the adoptedStyleSheets of the main world, keyed by its array, if the realm is
+    /// of a world that read such an array, see crate::dom::adopted_style_sheets.
+    pub(crate) adopted_style_sheets_views: Cell<Option<Gc<WeakMap>>>,
+    /// The arrays of other worlds that view the observable arrays of adoptedStyleSheets of the realm, an internal Array
+    /// keyed by the array of the realm, if script of another world read one, see crate::dom::adopted_style_sheets.
+    pub(crate) adopted_style_sheets_world_views: Cell<Option<Gc<WeakMap>>>,
+    /// The promises of the realm that mirror the promises that objects store once for every wrapper world, keyed by the
+    /// stored promise, if the realm is of a world that read such a promise of another world, see
+    /// crate::bindings::world_value.
+    pub(crate) world_promise_mirrors: Cell<Option<Gc<WeakMap>>>,
     /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
     #[gc(untraced)]
     pub(crate) file_system_held_paths: HeldPaths,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
+    pub(crate) service_worker_objects: GcRefCell<Vec<Ref<ServiceWorker>>>,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
+    pub(crate) service_worker_registration_objects: GcRefCell<Vec<Ref<ServiceWorkerRegistration>>>,
+    /// The ServiceWorkerContainer whose service worker client is the realm's settings object.
+    pub(crate) service_worker_container: Cell<Option<Ref<ServiceWorkerContainer>>>,
+    /// https://w3c.github.io/ServiceWorker/#dfn-client-message-queue
+    #[gc(untraced)]
+    pub(crate) service_worker_client_message_queue: ClientMessageQueue,
+    /// The requests to the Hub whose promises are of this realm.
+    pub(crate) service_worker_pending_requests: GcRefCell<Vec<PendingRequestRef>>,
 }
 
 impl RealmData {
@@ -142,11 +169,12 @@ pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<Wrapp
     if let Some(wrapper_world) = data.wrapper_world.get() {
         return Some(wrapper_world);
     }
+    let host_defined = realm.host_defined()?;
     let mut is_main_world = false;
-    // SAFETY: The realm is live.
-    let world = unsafe { web_bindings_wrapper_world(realm.as_ptr().cast(), &raw mut is_main_world) };
+    // SAFETY: The host defined data of a realm of LibWeb is a live Web::Bindings::HostDefined.
+    let world = unsafe { web_bindings_wrapper_world(host_defined.as_ptr(), &raw mut is_main_world) };
     let wrapper_world = WrapperWorld {
-        world: NonNull::new(world)?,
+        world: NonNull::new(world).expect("host defined data has a wrapper world"),
         is_main_world,
     };
     data.wrapper_world.set(Some(wrapper_world));

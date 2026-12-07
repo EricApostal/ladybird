@@ -38,6 +38,7 @@
 #include <LibJS/Runtime/Date.h>
 #include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
+#include <LibJS/ScriptCompilation.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
@@ -104,6 +105,9 @@
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
+#include <LibWeb/ServiceWorker/CacheStorage.h>
+#include <LibWeb/ServiceWorker/HandleFetch.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -179,6 +183,8 @@ void ConnectionFromClient::release_memory()
 
     Web::CSS::StyleScope::release_kept_data();
     Web::CSS::StyleScope::release_shaped_texts();
+    // NB: The JIT hints are shared by every thread of the process, so they go here, once, with the HTTP memory caches.
+    JS::clear_jit_hints();
 
     WebWorker::post_to_worker_threads(release_memory_of_this_thread);
     // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
@@ -314,10 +320,28 @@ void ConnectionFromClient::deny_fullscreen_window(Web::PageId page_id)
         page->page().did_deny_fullscreen_window();
 }
 
+void ConnectionFromClient::answer_pointer_lock_request(Web::PageId page_id, Web::PointerLockResponse response)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        Web::PointerLock::handle_lock_request_response(page->page(), response);
+}
+
+void ConnectionFromClient::take_pointer_lock(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        Web::PointerLock::lose_pointer_lock(page->page());
+}
+
 void ConnectionFromClient::set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->set_ongoing_navigation(navigable_id, move(navigation_id));
+}
+
+void ConnectionFromClient::adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->adopt_held_navigation(navigable_id, move(navigation_id));
 }
 
 void ConnectionFromClient::navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id)
@@ -875,7 +899,7 @@ void ConnectionFromClient::abort_navigable_document(Web::PageId page_id, Web::HT
         return;
 
     // 3. For each descendantNavigable of descendantNavigables, queue a global task on the navigation and traversal task source given descendantNavigable's active window to perform the following steps:
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, Web::HTML::relevant_global_object(*navigable->active_window()), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }), [](auto& navigable) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::NavigationAndTraversal, navigable->active_window()->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *navigable }), [](auto& navigable) {
         auto document = navigable->active_document();
         if (!document)
             return;
@@ -1054,6 +1078,8 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
         if (auto const* mouse_event = m_input_event_queue.tail().event.get_pointer<Web::MouseEvent>()) {
             if (mouse_event->type != event.type)
                 return nullptr;
+            if (mouse_event->locked_pointer_movement.has_value() != event.locked_pointer_movement.has_value())
+                return nullptr;
             auto* previous_pointer = mouse_event->pointer_data.ptr();
             auto* pointer = event.pointer_data.ptr();
             if (!!previous_pointer != !!pointer)
@@ -1077,6 +1103,8 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
         event.wheel_delta_y += last_mouse_event->wheel_delta_y;
         event.wheel_tick_120ths_x += last_mouse_event->wheel_tick_120ths_x;
         event.wheel_tick_120ths_y += last_mouse_event->wheel_tick_120ths_y;
+        if (event.locked_pointer_movement.has_value())
+            event.locked_pointer_movement = *event.locked_pointer_movement + *last_mouse_event->locked_pointer_movement;
 
         auto coalesced_event_id = last_mouse_event->id;
         m_input_event_queue.tail().event = move(event);
@@ -1194,7 +1222,7 @@ static bool is_held_by_script(GC::Heap::RetainingPath const& path)
         if (&cell == window.ptr() || &cell == GC::as_cell(realm))
             return true;
         auto const* object = as_object(cell);
-        return object && &Web::HTML::relevant_realm(*object) == realm;
+        return object && &object->shape().realm() == realm;
     };
 
     auto entry = path.steps.find_first_index_if([&](auto const& step) { return is_of_document_realm(*step.cell); });
@@ -1464,6 +1492,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "clear-cache") {
         Web::Fetch::Fetching::clear_http_memory_cache();
         WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache);
+        JS::clear_jit_hints();
         Web::CSS::StyleScope::release_kept_data();
         return;
     }
@@ -2764,13 +2793,13 @@ void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeI
     async_did_finish_editing_dom_node(page_id, previous_dom_node->unique_id());
 }
 
-void ConnectionFromClient::take_document_screenshot(Web::PageId page_id)
+void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, bool from_the_viewport)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    page->queue_screenshot_task({});
+    page->queue_screenshot_task({}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
 }
 
 void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -3295,7 +3324,7 @@ void ConnectionFromClient::paste_from_clipboard(Web::PageId page_id, Vector<Web:
 {
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto navigable = page->page().hosted_focused_navigable())
-            navigable->paste_from_clipboard(system_clipboard_data);
+            navigable->paste_from_clipboard(move(system_clipboard_data));
     }
 }
 
@@ -3324,12 +3353,6 @@ void ConnectionFromClient::set_selection_from_input_method(Web::PageId page_id, 
             navigable->set_selection_from_input_method(anchor_offset, focus_offset);
     }
     update_input_method_state(page_id);
-}
-
-void ConnectionFromClient::exit_pointer_lock(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        Web::PointerLock::exit_by_user(page->page());
 }
 
 void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
@@ -3854,7 +3877,7 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
 
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_global_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
         document->update_the_visibility_state(visibility_state);
     }));
 }
@@ -4036,6 +4059,12 @@ void ConnectionFromClient::did_delete_all_cookies(Web::PageId page_id, u64 reque
         page->did_delete_all_cookies(request_id);
 }
 
+void ConnectionFromClient::copy_context_menu_image(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().copy_context_menu_image();
+}
+
 void ConnectionFromClient::toggle_media_play_state(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -4202,6 +4231,79 @@ void ConnectionFromClient::cookies_changed(Web::PageId page_id, Vector<HTTP::Coo
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
 {
     Web::HTML::deliver_broadcast_channel_message_locally(move(message));
+}
+
+void ConnectionFromClient::service_worker_job_settled(u64 request_id, Web::ServiceWorker::ServiceWorkerJobResult result)
+{
+    Web::ServiceWorker::service_worker_job_settled(request_id, move(result));
+}
+
+void ConnectionFromClient::service_worker_registration_lookup_finished(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)
+{
+    Web::ServiceWorker::service_worker_registration_lookup_finished(request_id, move(registrations));
+}
+
+void ConnectionFromClient::service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source)
+{
+    Web::ServiceWorker::service_worker_registration_state_changed(registration_id, target, move(source));
+}
+
+void ConnectionFromClient::service_worker_update_found(u64 registration_id)
+{
+    Web::ServiceWorker::service_worker_update_found(registration_id);
+}
+
+void ConnectionFromClient::service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache)
+{
+    Web::ServiceWorker::service_worker_registration_update_via_cache_changed(registration_id, update_via_cache);
+}
+
+void ConnectionFromClient::service_worker_ready(u64 request_id, Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration)
+{
+    Web::ServiceWorker::service_worker_ready(request_id, move(registration));
+}
+
+void ConnectionFromClient::navigation_preload_settled(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
+{
+    Web::ServiceWorker::navigation_preload_settled(request_id, state);
+}
+
+void ConnectionFromClient::cache_storage_operation_finished(u64 request_id, Web::ServiceWorker::CacheStorageResult result)
+{
+    Web::ServiceWorker::cache_storage_operation_finished(request_id, move(result));
+}
+
+void ConnectionFromClient::request_service_worker_client_snapshots(Web::PageId page_id, u64 gather_id, Vector<Web::HTML::EnvironmentId> client_ids)
+{
+    async_did_provide_service_worker_client_snapshots(page_id, gather_id, Web::ServiceWorker::service_worker_client_snapshots(client_ids));
+}
+
+void ConnectionFromClient::navigate_service_worker_client(Web::PageId page_id, u64 navigation_id, Web::HTML::EnvironmentId client_id, URL::URL url)
+{
+    Web::ServiceWorker::navigate_window_client(client_id, url, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, navigation_id), [](auto& weak_this, auto& page_id, auto& navigation_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> client, Optional<Utf16String> started_navigation_id) {
+        if (auto connection = weak_this.strong_ref())
+            connection->async_did_navigate_service_worker_client(page_id, navigation_id, error, move(client), move(started_navigation_id));
+    }));
+}
+
+void ConnectionFromClient::service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message)
+{
+    Web::ServiceWorker::service_worker_message_to_client(client_id, move(source), origin, move(message));
+}
+
+void ConnectionFromClient::service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker)
+{
+    Web::ServiceWorker::service_worker_state_changed(move(worker));
+}
+
+void ConnectionFromClient::service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller)
+{
+    Web::ServiceWorker::service_worker_controller_changed(client_id, move(controller));
+}
+
+void ConnectionFromClient::service_worker_fetch_channel_ready(u64 request_id, bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle)
+{
+    Web::ServiceWorker::service_worker_fetch_channel_ready(request_id, should_skip_fetch_events, move(handle));
 }
 
 void ConnectionFromClient::did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token)

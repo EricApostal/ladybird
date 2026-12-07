@@ -28,12 +28,11 @@ pub enum AnimatedNode {
 pub enum WhyAnimationHasNoLayer {
     InsideAnEffectTheCompositorCannotComposite(WhyCompositorCannotCompositeEffect),
     ItsFilterSpreadsWhatItFilters,
+    ItReadsWhatIsBelowIt,
     ItHoldsAnEffectThatReadsWhatIsBelowIt,
-    ItHoldsRecordsThatBlendWithWhatIsBelowThem,
     ALaterEffectReadsItAsBackdrop,
     SortedByDepthInA3DSortingContext,
     NothingBoundsWhereItMoves,
-    ItCanShowOverAnEarlierCanvasOrVideo,
     MoreAnimationsThanLayersFor,
 }
 
@@ -44,18 +43,13 @@ impl std::fmt::Display for WhyAnimationHasNoLayer {
                 return write!(formatter, "inside a {why}");
             }
             WhyAnimationHasNoLayer::ItsFilterSpreadsWhatItFilters => "its filter spreads what it filters",
+            WhyAnimationHasNoLayer::ItReadsWhatIsBelowIt => "it reads what is below it",
             WhyAnimationHasNoLayer::ItHoldsAnEffectThatReadsWhatIsBelowIt => {
                 "it holds an effect that reads what is below it"
-            }
-            WhyAnimationHasNoLayer::ItHoldsRecordsThatBlendWithWhatIsBelowThem => {
-                "it holds records that blend with what is below them"
             }
             WhyAnimationHasNoLayer::ALaterEffectReadsItAsBackdrop => "a later effect reads it as backdrop",
             WhyAnimationHasNoLayer::SortedByDepthInA3DSortingContext => "sorted by depth in a 3D sorting context",
             WhyAnimationHasNoLayer::NothingBoundsWhereItMoves => "nothing bounds where it moves",
-            WhyAnimationHasNoLayer::ItCanShowOverAnEarlierCanvasOrVideo => {
-                "it can show over an earlier canvas or video"
-            }
             WhyAnimationHasNoLayer::MoreAnimationsThanLayersFor => "past the most animations that get layers",
         })
     }
@@ -131,7 +125,7 @@ impl std::fmt::Display for WhyEffectIsComposited {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacedRunGroup {
     pub raster_space_index: RasterSpaceIndex,
-    /// At most one per space, ordered by space.
+    /// Ordered by space. Of the clips of one space, at most one is without rounded corners, and it comes first.
     pub composite_clips: Vec<CompositeClip>,
     /// Where it can show in the space's raster coordinates, under the values the frame shows, except that content
     /// that moves on its own is taken to be anywhere its fixed clips let it show.
@@ -139,8 +133,6 @@ pub struct PlacedRunGroup {
     pub moves_within_space: bool,
     /// Whether the group paints within the root group, rather than below it as the canvas background is.
     pub paints_within_root_group: bool,
-    /// In the space's raster coordinates.
-    pub reach_read_by_records_blending_with_root_group: Reach<IntRect>,
     /// The innermost effect around the group that holds content of several spaces, inside whose node the node of the
     /// group goes.
     pub inside_effect_holding_content_of_several_spaces: Option<EffectNodeIndex>,

@@ -17,8 +17,8 @@
 //!
 //! For the classes whose objects Rust defines whole (see node_objects.rs and element_objects.rs), Rust writes each slot
 //! of a new node as the C++ constructors would, and C++ visits, finalizes and destroys what the slots hold through
-//! hooks. For an element, Rust compares the slots with what they start out as, so that it only calls a hook when C++
-//! has something to do.
+//! hooks. For an element, and as it finalizes or destroys any other node Rust defines whole, Rust compares the slots
+//! with what they start out as, so that it only calls a hook when C++ has something to do.
 //!
 //! | Prefix | Slot | What C++ keeps there | What would let Rust own it |
 //! |---|---|---|---|
@@ -27,7 +27,6 @@
 //! | WrappablePrefix | preservation_flags | GC::Cell's embedder flags, which Bindings::GCAllocatedWrappable keeps its wrapper preservation flags in, and DOM::EventTarget whether it is an event target that is no node | wrapper preservation in Rust |
 //! | WrappablePrefix | main_world_wrapper | Bindings::Wrappable::m_main_world_wrapper, a GC::Weak<JS::HostObject> | the GC API crate's weak references |
 //! | ElementPrefix | animations | Animations::Animatable::m_animations, a pointer to the element's animations in Rust | the animations kept in a typed field |
-//! | ElementPrefix | inline_declarations | DOM::Element::m_inline_declarations, a pointer to the style attribute's declarations | the declarations kept in a typed field |
 //! | ElementPrefix | installed_style | DOM::Element::m_installed_style, a CSS::InstalledStyle | the style engine reaching the element's record |
 //! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
@@ -225,6 +224,30 @@ impl WrappablePrefix {
         }
     }
 
+    /// Releases the reference Bindings::Wrappable::m_main_world_wrapper holds to its GC::WeakImpl, as the destructor of
+    /// the GC::Weak does, and makes it hold `null_weak_impl`, the shared null impl, whose references the destructor of
+    /// the GC::Weak then releases without counting them.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be one of a wrappable that LibGC is destroying, on the thread that owns its heap.
+    #[inline(always)]
+    pub(super) unsafe fn release_main_world_wrapper(&self, null_weak_impl: u64) {
+        // SAFETY: Guaranteed by the caller: the member is a GC::Weak, which owns a reference to the GC::WeakImpl at its
+        //         address, which this hands to a WeakImpl to drop once the member holds the null impl. The null impl
+        //         counts no references, so the member holds it without taking one, as a null GC::Weak does.
+        unsafe {
+            let [old_weak_impl] = self.main_world_wrapper.read();
+            if old_weak_impl == null_weak_impl {
+                return;
+            }
+            self.main_world_wrapper.write([null_weak_impl]);
+            drop(libgc_api::WeakImpl::from_raw(NonNull::new_unchecked(
+                core::ptr::with_exposed_provenance_mut(old_weak_impl as usize),
+            )));
+        }
+    }
+
     /// Whether the wrapper preservation flag `flag` of the wrappable is set, see WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED.
     ///
     /// # Safety
@@ -355,7 +378,6 @@ pub struct ElementPrefix {
     pub(super) parent_node: ParentNodePrefix,
     animations: OpaqueCxx<u64, 1>,
     pub(super) core: ElementCore,
-    inline_declarations: OpaqueCxx<u64, 1>,
     installed_style: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
     style_flags: OpaqueCxx<u8, 2>,
@@ -434,6 +456,24 @@ impl NodePrefix {
             rare_data: RareDataField::null(),
         }
     }
+
+    /// Whether a C++ member in the slots of the finalized node holds anything the destructor of DOM::Node has to
+    /// release: its event target data or its rare data. The caller releases the weak reference to its wrapper first,
+    /// see WrappablePrefix::release_main_world_wrapper().
+    ///
+    /// NB: The other members that destructor and those of the classes it derives from destroy have nothing to release:
+    ///     the cores of DOM::Node and DOM::EventTarget are trivially destructible fields in unions, the counters of
+    ///     DOM::Node are u32s, the header of GC::Cell is plain data, and the GC::Weak then holds the null impl, which
+    ///     counts no references.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a node LibGC is destroying, which C++ does not change during the call.
+    #[inline(always)]
+    pub(super) unsafe fn needs_cxx_destroy(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.event_target.data.is_null() || !self.rare_data.is_null() }
+    }
 }
 
 impl ParentNodePrefix {
@@ -470,7 +510,6 @@ impl ElementPrefix {
             //     holds_new_slots() checks against an element C++ constructs.
             animations: OpaqueCxx::new([0]),
             core,
-            inline_declarations: OpaqueCxx::new([0]),
             installed_style: OpaqueCxx::new([0]),
             animation_subtree_style_generation: OpaqueCxx::new([0]),
             style_flags: OpaqueCxx::new([0; 2]),
@@ -491,7 +530,6 @@ impl ElementPrefix {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             self.animations.holds([0])
-                && self.inline_declarations.holds([0])
                 && self.installed_style.holds([0])
                 && self.animation_subtree_style_generation.holds([0])
                 && self.style_flags.holds([0; 2])
@@ -537,8 +575,9 @@ impl ElementPrefix {
         }
     }
 
-    /// Whether C++ keeps memory outside the heap in the slots of the element, which only it can measure: its event
-    /// target data, its rare data or the declarations of its style attribute.
+    /// Whether the element holds memory outside the heap that only C++ measures, on the main thread: its event target
+    /// data, its rare data, or the declarations of its style attribute, which its data keeps, and whose block only the
+    /// main thread may read.
     ///
     /// # Safety
     ///
@@ -547,45 +586,38 @@ impl ElementPrefix {
     pub(super) unsafe fn has_cxx_external_memory(&self) -> bool {
         let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !node.event_target.data.is_null() || !node.rare_data.is_null() || !self.inline_declarations.holds([0])
-        }
+        let has_event_target_data = unsafe { !node.event_target.data.is_null() };
+        has_event_target_data || !node.rare_data.is_null() || self.core.data().inline_declarations().is_some()
     }
 
-    /// Whether DOM::Element::finalize() has anything to do for the dead element: preserved wrappers outside the main
-    /// world to forget, a node directory slot to free, the declarations of its style attribute or its animations to
-    /// destroy.
+    /// Whether DOM::Element::finalize() has anything to do for the dead element: a node directory slot to free, or its
+    /// animations to destroy. NB: Those are all it does. DOM::Node::finalize() frees the slot, and the classes it
+    ///     derives from, DOM::EventTarget, Bindings::GCAllocatedWrappable, Bindings::Wrappable and JS::Cell, keep the
+    ///     empty GC::Cell::finalize(). A preserved wrapper is only visited, so it needs no finalize, and a class whose
+    ///     payload overrides finalize() says so with NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE, which the caller tests.
     ///
     /// # Safety
     ///
     /// As for has_cxx_edges().
     #[inline(always)]
     pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
-        let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !node.event_target.wrappable.preservation_flags.holds([0])
-                || node.node_directory_slot.get() != 0
-                || !self.inline_declarations.holds([0])
-                || !self.animations.holds([0])
-        }
+        self.parent_node.node.node_directory_slot.get() != 0 || unsafe { !self.animations.holds([0]) }
     }
 
-    /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: a weak
-    /// reference to its wrapper, its event target data, its rare data, its animations, its installed style or its lang
-    /// value. `null_weak_impl` is what a null GC::Weak holds.
+    /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: its
+    /// event target data, its rare data, its animations, its installed style or its lang value. The caller releases the
+    /// weak reference to its wrapper first, see WrappablePrefix::release_main_world_wrapper(), after which that member
+    /// holds the null impl, whose destructor does nothing.
     ///
     /// # Safety
     ///
     /// As for has_cxx_edges().
     #[inline(always)]
-    pub(super) unsafe fn needs_cxx_destroy(&self, null_weak_impl: u64) -> bool {
-        let node = &self.parent_node.node;
+    pub(super) unsafe fn needs_cxx_destroy(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
         unsafe {
-            !node.event_target.wrappable.main_world_wrapper.holds([null_weak_impl])
-                || !node.event_target.data.is_null()
-                || !node.rare_data.is_null()
+            self.parent_node.node.needs_cxx_destroy()
                 || !self.animations.holds([0])
                 || !self.installed_style.holds([0])
                 || !self.lang_value.holds([0])
@@ -613,7 +645,8 @@ impl ElementPrefix {
         !self.parent_node.node.rare_data.is_null()
     }
 
-    /// Whether the element's style attribute has declarations, or a CSSOM object of them, which C++ keeps.
+    /// Whether the element's style attribute has declarations, which its data keeps, or a CSSOM object of them, which
+    /// C++ keeps.
     ///
     /// # Safety
     ///
@@ -621,7 +654,7 @@ impl ElementPrefix {
     #[inline(always)]
     pub(super) unsafe fn has_inline_style(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe { !self.inline_declarations.holds([0]) || !self.inline_style.holds([0]) }
+        self.core.data().inline_declarations().is_some() || unsafe { !self.inline_style.holds([0]) }
     }
 }
 
@@ -776,7 +809,6 @@ impl ElementPrefix {
             parent_node,
             animations: OpaqueCxx::zeroed_for_test(),
             core,
-            inline_declarations: OpaqueCxx::zeroed_for_test(),
             installed_style: OpaqueCxx::zeroed_for_test(),
             animation_subtree_style_generation: OpaqueCxx::zeroed_for_test(),
             style_flags: OpaqueCxx::zeroed_for_test(),
@@ -824,17 +856,16 @@ const _: () = assert!(
         && offset_of!(DocumentPrefix, core) == 112
 );
 const _: () = assert!(
-    size_of::<ElementPrefix>() == 208
+    size_of::<ElementPrefix>() == 184
         && offset_of!(ElementPrefix, animations) == 96
         && offset_of!(ElementPrefix, core) == 104
-        && offset_of!(ElementPrefix, inline_declarations) == 168
-        && offset_of!(ElementPrefix, installed_style) == 176
-        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 184
-        && offset_of!(ElementPrefix, style_flags) == 192
-        && offset_of!(ElementPrefix, custom_element_state) == 194
-        && offset_of!(ElementPrefix, html_element_state) == 195
-        && offset_of!(ElementPrefix, inline_style) == 196
-        && offset_of!(ElementPrefix, lang_value) == 200
+        && offset_of!(ElementPrefix, installed_style) == 152
+        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 160
+        && offset_of!(ElementPrefix, style_flags) == 168
+        && offset_of!(ElementPrefix, custom_element_state) == 170
+        && offset_of!(ElementPrefix, html_element_state) == 171
+        && offset_of!(ElementPrefix, inline_style) == 172
+        && offset_of!(ElementPrefix, lang_value) == 176
 );
-const _: () = assert!(size_of::<HTMLElementPrefix>() == 208);
-const _: () = assert!(size_of::<MathMLElementPrefix>() == 208);
+const _: () = assert!(size_of::<HTMLElementPrefix>() == 184);
+const _: () = assert!(size_of::<MathMLElementPrefix>() == 184);

@@ -158,9 +158,10 @@ public:
     virtual Web::Compositor::CompositorHost* compositor_host() override;
     virtual Web::Compositor::CompositorHost const* compositor_host() const override;
 
-    void queue_screenshot_task(Optional<Web::UniqueNodeID> node_id);
+    void queue_screenshot_task(Optional<Web::UniqueNodeID> node_id, Web::ScreenshotOrigin = Web::ScreenshotOrigin::Document);
     void send_current_needs_beforeunload_check();
     void set_ongoing_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id);
+    void adopt_held_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id);
     void navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, URL::URL const&, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id);
     void navigate_to_a_javascript_url(Web::HTML::CrossProcessId navigable_id, URL::URL const&, Web::HTML::HistoryHandlingBehavior, URL::Origin const& initiator_origin, Web::HTML::NavigationSourceSnapshot const&, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void run_navigation_unload_check(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::UnloadPromptShown);
@@ -267,7 +268,6 @@ private:
     virtual void page_did_change_title(Utf16String const&) override;
     virtual void page_did_update_editing_history_state(bool can_undo, bool can_redo) override;
     virtual void page_did_change_focused_editable_element() override;
-    virtual void page_did_change_pointer_lock(bool locked) override;
     virtual void page_did_set_text_fragment_indication_visibility(bool) override;
     virtual void page_did_request_certificate_warning(URL::URL const&, Web::HTML::CrossProcessId document_state_id) override;
     virtual void page_did_request_resize_window(Gfx::IntSize, u64 completion_id) override;
@@ -277,6 +277,8 @@ private:
     virtual void page_did_request_minimize_window() override;
     virtual void page_did_request_fullscreen_window() override;
     virtual void page_did_request_exit_fullscreen() override;
+    virtual void page_did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation) override;
+    virtual void page_did_release_pointer_lock(bool released_by_document) override;
     virtual void page_did_exit_picture_in_picture() override;
     virtual void page_did_change_picture_in_picture_video_size(Gfx::IntSize) override;
     virtual void page_did_change_picture_in_picture_player_controls_visibility(bool shown) override;
@@ -287,7 +289,7 @@ private:
     virtual void page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::ContextMenuForInputEventsTarget, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range) override;
     virtual void page_did_request_spelling_menu_action_for_testing(Web::SpellingMenuActionForTesting, u32 guess_index) override;
     virtual void page_did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, GC::Ptr<Web::DOM::Range> selected_text_range) override;
-    virtual void page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, Optional<Gfx::Bitmap const*>, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
+    virtual void page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, Web::HTML::PreparedNavigationDescriptor, ByteString const& target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type) override;
     virtual void page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const&, Optional<Web::HTML::PreparedNavigationDescriptor>) override;
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) override;
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) override;
@@ -317,6 +319,8 @@ private:
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<Web::WebIDL::Promise>) override;
     virtual void page_did_lose_request_server_connection(Optional<Utf16String> const& top_level_site) override;
     virtual void page_did_simulate_worker_request_server_connection_loss() override;
+    virtual void page_did_request_service_worker_termination_for_testing(Web::ServiceWorker::ServiceWorkerId, bool kill_process) override;
+    virtual void page_did_request_reload_of_stored_service_worker_registrations_for_testing() override;
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) override;
     virtual void page_did_request_clear_storage_for_testing(Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentSettingsObject const&) override;
     virtual ByteString page_did_request_media_device_salt(Web::HTML::EnvironmentId const& environment_id) override;
@@ -461,6 +465,18 @@ private:
     virtual void page_did_finish_network_request(u64 request_id, u64 body_size, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&) override;
     virtual void page_did_register_javascript_source(Web::DOM::Document&, Web::HTML::ScriptRegistry::Description const&) override;
     virtual void page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const&) override;
+    virtual void page_did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest const&) override;
+    virtual void page_did_request_service_worker_registration(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerRequestId, URL::URL const& client_url) override;
+    virtual void page_did_request_service_worker_registrations(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerRequestId) override;
+    virtual void page_did_dispatch_dom_content_loaded_for_service_worker_jobs(Web::HTML::EnvironmentId const&) override;
+    virtual void page_did_set_execution_ready_flag(Web::HTML::EnvironmentId const&) override;
+    virtual void page_did_request_service_worker_ready(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerRequestId, URL::URL const& creation_url) override;
+    virtual Web::HubWillReply page_did_request_service_worker_fetch_channel(Web::ServiceWorker::ServiceWorkerRequestId, Web::HTML::EnvironmentId const& client, Web::ServiceWorker::ServiceWorkerId) override;
+    virtual void page_did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId const& client, Web::ServiceWorker::ServiceWorkerId) override;
+    virtual void page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot, Web::ServiceWorker::ServiceWorkerId, Web::HTML::SerializedTransferRecord) override;
+    virtual void page_did_request_navigation_preload(Web::HTML::EnvironmentId const&, Web::ServiceWorker::ServiceWorkerRequestId, Web::ServiceWorker::ServiceWorkerRegistrationId, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation, ByteString header_value) override;
+    virtual void page_did_release_cache_objects(Web::HTML::EnvironmentId const&, Vector<u64> const&) override;
+    virtual Web::HubWillReply page_did_request_cache_storage_operation(Web::HTML::EnvironmentId const&, u64 request_id, Web::ServiceWorker::CacheStorageRequest const&) override;
 
     void setup_palette();
     ConnectionFromClient& client() const;

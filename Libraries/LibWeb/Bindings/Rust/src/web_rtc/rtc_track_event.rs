@@ -13,7 +13,8 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
 use crate::bindings::{CallContext, WebIdlResult};
@@ -125,8 +126,8 @@ impl RTCTrackEvent {
     }
 }
 
-/// The Event of a new track event in the realm, for an RTCPeerConnection to fire, of the receiver, the track, the
-/// streams and the transceiver.
+/// The Event of a new track event in the realm of the settings object, for an RTCPeerConnection to fire, of the
+/// receiver, the track, the streams and the transceiver.
 ///
 /// # Safety
 ///
@@ -134,14 +135,15 @@ impl RTCTrackEvent {
 /// classes, which the caller keeps alive for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_rtc_track_event_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     receiver: *mut c_void,
     track: *mut c_void,
     streams: *const *mut c_void,
     stream_count: usize,
     transceiver: *mut c_void,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     // SAFETY: The caller passes live cells.
     let (receiver, track, transceiver) = unsafe {
         (

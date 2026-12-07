@@ -8,8 +8,6 @@
 
 #include <AK/TypeCasts.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/Event.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -60,9 +58,9 @@ static_assert(Event::Phase::AtTarget == RustFFI::EVENT_PHASE_AT_TARGET);
 static_assert(Event::Phase::BubblingPhase == RustFFI::EVENT_PHASE_BUBBLING);
 
 // https://dom.spec.whatwg.org/#concept-event-create
-GC::Ref<Event> Event::create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init)
+GC::Ref<Event> Event::create(HTML::EnvironmentSettingsObject const& relevant_settings_object, Utf16FlyString const& event_name, EventInit const& event_init)
 {
-    return create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object));
+    return create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_settings_object));
 }
 
 // https://dom.spec.whatwg.org/#concept-event-create
@@ -204,7 +202,7 @@ extern "C" {
 FlatPtr web_dom_event_type(Event*);
 double web_dom_event_time_stamp(Event*);
 void web_dom_event_steps(Event*, EventSteps, bool value);
-JSObject* web_dom_event_window_value(EventTarget&, JS::Realm&, EventWindowValue);
+HTML::WindowProxy* web_dom_event_window_proxy(EventTarget&, EventWindowValue);
 void web_dom_event_init_event(Event*, FlatPtr type, bool bubbles, bool cancelable);
 }
 
@@ -240,16 +238,16 @@ void web_dom_event_steps(Event* event, EventSteps which, bool value)
     VERIFY_NOT_REACHED();
 }
 
-// NB: A Window as the bindings convert it to a JS value for an event in the realm: the WindowProxy of its browsing
-//     context. A Window without one is its own wrapper as the target or in the composed path, and the WindowProxy of
-//     its relevant realm as the currentTarget.
-JSObject* web_dom_event_window_value(EventTarget& target, JS::Realm& realm, EventWindowValue which)
+// NB: The WindowProxy that the bindings convert a Window to for an event, which they map into the world of the realm of
+//     the call: that of its browsing context. A Window without one is its own wrapper as the target or in the composed
+//     path, and its WindowProxy as the currentTarget.
+HTML::WindowProxy* web_dom_event_window_proxy(EventTarget& target, EventWindowValue which)
 {
     auto& window = as<HTML::Window>(target);
     if (auto browsing_context = window.browsing_context())
-        return JS::HostABI::object_to_abi(&browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(realm), realm)->object());
+        return browsing_context->window_proxy();
     if (which == EventWindowValue::CurrentTarget)
-        return JS::HostABI::object_to_abi(&window.window()->object());
+        return window.window().ptr();
     // NB: The Rust bindings wrap the Window.
     return nullptr;
 }

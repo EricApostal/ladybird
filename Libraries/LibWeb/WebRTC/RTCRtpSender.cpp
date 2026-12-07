@@ -53,11 +53,6 @@ void RTCRtpSender::set_ssrc(u32 ssrc)
 
 RTCRtpSender::~RTCRtpSender() = default;
 
-JS::Realm& RTCRtpSender::relevant_realm() const
-{
-    return m_connection->relevant_realm();
-}
-
 void RTCRtpSender::visit_edges(JS::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
@@ -119,21 +114,20 @@ WebIDL::ExceptionOr<void> RTCRtpSender::set_transform(RTCRtpSenderTransform valu
 
 GC::Ref<WebIDL::Promise> RTCRtpSender::replace_track(GC::Ptr<MediaCapture::MediaStreamTrack> with_track)
 {
-    auto& realm = relevant_realm();
-    auto promise = WebIDL::create_promise(realm);
+    auto promise = WebIDL::create_promise_for(m_connection->relevant_settings_object());
     if (m_connection->is_closed()) {
-        WebIDL::reject_promise(realm, promise, WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16));
+        WebIDL::reject_promise(m_connection->relevant_settings_object(), promise, WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16));
         return promise;
     }
     for (auto const& transceiver : m_connection->get_transceivers()) {
         if (transceiver->sender().ptr() != this)
             continue;
         if (transceiver->is_stopping() || transceiver->is_stopped()) {
-            WebIDL::reject_promise(realm, promise, WebIDL::InvalidStateError::create("Transceiver is stopped"_utf16));
+            WebIDL::reject_promise(m_connection->relevant_settings_object(), promise, WebIDL::InvalidStateError::create("Transceiver is stopped"_utf16));
             return promise;
         }
         if (with_track && with_track->track_kind() != transceiver->receiver()->track()->track_kind()) {
-            WebIDL::reject_promise_with_exception(realm, promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Replacement track has a different kind"_utf16 });
+            WebIDL::reject_promise_with_exception(m_connection->relevant_settings_object(), promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Replacement track has a different kind"_utf16 });
             return promise;
         }
     }
@@ -159,15 +153,14 @@ GC::Ref<WebIDL::Promise> RTCRtpSender::set_parameters(RTCRtpSendParameters const
     // FIXME: 6. Validate parameters by running the setParameters validation steps.
 
     // 7. Let p be a new promise.
-    auto p = WebIDL::create_promise(relevant_realm());
+    auto p = WebIDL::create_promise_for(m_connection->relevant_settings_object());
 
     // 8. In parallel, configure the media stack to use parameters to transmit sender.[[SenderTrack]].
     //    FIXME: actually wire `parameters` into the media stack (bitrate caps, encoding rid, etc).
     HTML::queue_a_task(HTML::Task::Source::Networking, nullptr, nullptr, GC::create_function(heap(), GC::captures(*this, p, parameters), [](auto& self, auto& p, auto& parameters) {
         // Promise resolution calls into JS and needs a running execution context on the VM stack; tasks don't
         // come with one by default.
-        auto& realm = self.relevant_realm();
-        HTML::TemporaryExecutionContext context(realm);
+        HTML::TemporaryExecutionContext context(self.m_connection->relevant_settings_object());
         // 8.1. If the media stack is successfully configured with parameters, queue a task to run the following steps:
         //   8.1.1. Set sender.[[LastReturnedParameters]] to null.
         self.m_last_returned_parameters = {};

@@ -349,7 +349,7 @@ private:
     WeakPtr<FetchController> m_fetch;
 };
 
-NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web::Fetch::Infrastructure::Request> request, NonnullRefPtr<NetworkLoader> network_loader, FetchController::FetchAlgorithms algorithms)
+NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web::Fetch::Infrastructure::Request> request, NonnullRefPtr<NetworkLoader> network_loader, FetchController::ResponseBody response_body, FetchController::ManualRedirects manual_redirects, FetchController::FetchAlgorithms algorithms)
 {
     (void)request->ensure_network_observation();
 
@@ -399,8 +399,8 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     // NB: The UI process keeps no registry of controllers, so the fetch has no controller token.
     auto fetch_params = Web::Fetch::Infrastructure::FetchParams::create({}, Web::Fetch::Infrastructure::FetchControlBlock::create(), request, move(timing_info), network_loader->loader_config());
     fetch_params->set_cross_origin_isolated_capability(cross_origin_isolated_capability);
-    // NB: The body of an HTTP(S) response stays in RequestServer for the document or download that adopts it.
-    fetch_params->set_has_response_body_transfer_lease(true);
+    fetch_params->set_has_response_body_transfer_lease(response_body == FetchController::ResponseBody::LeftInRequestServer);
+    fetch_params->set_caller_processes_manual_redirects(manual_redirects == FetchController::ManualRedirects::Processed);
     auto controller = adopt_ref(*new FetchController(session, fetch_params, move(algorithms)));
 
     // 9. If request's body is a byte sequence, then set request's body to request's body as a body.
@@ -499,6 +499,20 @@ JsonValue FetchController::webdriver_bidi_network_response(Web::Fetch::Infrastru
     return result.release_value();
 }
 
+void FetchController::did_read_response_body(Web::Fetch::Infrastructure::Response const& response)
+{
+    auto* bidi = WebDriverBiDi::the();
+    if (m_cancelled || !bidi)
+        return;
+    auto const& timing_info = m_fetch_params->timing_info();
+    Web::Fetch::Engine::Event::FetchNetworkActivity activity {
+        .cors_preflight_id = {},
+        .request = Web::Fetch::Fetching::observed_request(*m_fetch_params->request(), timing_info),
+        .activity = Web::Fetch::Engine::Event::FetchNetworkActivity::ResponseCompleted { Web::Fetch::Fetching::observed_response(response) },
+    };
+    bidi->receive_network_activity(*m_bidi_observation, activity, Web::WebDriver::BiDi::end_time_of(m_fetch_params->control_block(), activity));
+}
+
 void FetchController::resolve_network_interception(Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Function<void(bool was_taken)> on_answered)
 {
     auto session = m_session.strong_ref();
@@ -547,6 +561,28 @@ void FetchController::handle_event(Web::Fetch::Engine::EngineEvent event)
         [&](Web::Fetch::Engine::Event::TransportActivity const& activity) {
             if (m_algorithms.on_transport_activity)
                 m_algorithms.on_transport_activity(activity);
+        },
+        [&](Web::Fetch::Engine::Event::HandleFetch& offer) {
+            // https://fetch.spec.whatwg.org/#concept-http-fetch
+            // 3.4. Let fetchResponse be the result of invoking handle fetch for requestForServiceWorker, with
+            //      fetchParams's controller and fetchParams's cross-origin isolated capability.
+            auto resolve = [weak_this = make_weak_ptr(), continuation_id = offer.continuation_id](RefPtr<Web::Fetch::Infrastructure::Response> response) {
+                auto self = weak_this.strong_ref();
+                if (!self || self->m_cancelled)
+                    return;
+                auto session = self->m_session.strong_ref();
+                if (!session)
+                    return;
+                fetch_executor(*session).post(Web::Fetch::Engine::Command::ResolveHandleFetch {
+                    .fetch_id = self->m_fetch_id,
+                    .continuation_id = continuation_id,
+                    .response = move(response),
+                });
+            };
+            if (m_algorithms.handle_fetch)
+                m_algorithms.handle_fetch(move(offer.request), move(resolve));
+            else
+                resolve(nullptr);
         },
         [&](Web::Fetch::Engine::Event::ViolationReport& report) {
             // NB: Main fetch's response check reports a violation through the engine.

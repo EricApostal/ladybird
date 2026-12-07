@@ -220,11 +220,21 @@ Node::Node(RustMadePrefix prefix)
 {
 }
 
+// NB: libweb_rust skips this for a node whose object it defines whole, and that has neither event target data nor rare
+//     data, once it has released the weak reference to the node's wrapper itself (see NodePrefix::needs_cxx_destroy()
+//     in Rust/src/dom/prefix.rs). A member added to Node, or to a class it derives from, with anything to release must
+//     be added to that check.
 Node::~Node() = default;
 
 // https://drafts.csswg.org/css-ui/#propdef-user-select
 CSS::UserSelect Node::user_select_used_value() const
 {
+    // https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
+    // NB: The user can't select the text of inert nodes. The inert flags of HTML elements tell inertness, which a
+    //     modal dialog escapes, so it doesn't pass down to children the way user-select: none does.
+    if (is_inert())
+        return CSS::UserSelect::None;
+
     auto const* element = as_if<Element>(*this);
     if (!element) {
         if (!is_text())
@@ -252,7 +262,7 @@ CSS::UserSelect used_user_select_for_element(Element const& element, UsedUserSel
         return computed_value;
 
     if (auto parent_element = element.element_to_inherit_style_from({})) {
-        auto parent_used_value = parent_element == inherited.element ? inherited.value : parent_element->user_select_used_value();
+        auto parent_used_value = parent_element == inherited.element ? inherited.value : used_user_select_for_element(*parent_element);
         if (parent_used_value == CSS::UserSelect::All || parent_used_value == CSS::UserSelect::None)
             return parent_used_value;
     }
@@ -294,6 +304,9 @@ Node::RareData& Node::ensure_rare_data() const
     return *m_rare_data;
 }
 
+// NB: libweb_rust skips this for a node without a node directory slot, and DOM::Element::finalize() for an element
+//     without one and without animations (see Rust/src/dom/node_objects.rs and Rust/src/dom/prefix.rs). Anything
+//     added here must be added to those checks.
 void Node::finalize()
 {
     Base::finalize();
@@ -776,6 +789,61 @@ void Node::update_layout_tree_for_removal(Node& parent)
     else if (auto const* text = as_if<Text>(*this); text && text->has_assigned_slot())
         text->assigned_slot_internal()->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
     parent.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
+}
+
+// Whether the removal of all children of `parent` can be reported to layout and the style engine at once, before the
+// first child leaves. A child stands where it did until its own turn as long as no child is assigned to a slot, and no
+// slots are assigned again as one child leaves in a way that moves where another stands: so for a parent outside any
+// shadow tree that is no shadow host.
+static bool removal_of_all_children_can_be_reported_at_once(Node& parent)
+{
+    if (is<ShadowRoot>(parent.root()))
+        return false;
+    auto const* parent_element = as_if<Element>(parent);
+    return !parent_element || !parent_element->is_shadow_host();
+}
+
+// OPTIMIZATION: The removal of all children of `parent` reports what each child's removal reports, see
+//               Node::update_layout_tree_for_removal() and Node::report_removal_to_style_engine(), for a run of them
+//               at once, from the first child on: the parent is marked for a layout tree update once, one walk gathers
+//               the nodes of every child's subtree, layout detaches them in one go, and the style engine hears of the
+//               children leaving one after another in tree order, while each is still linked to the parent and to its
+//               siblings. Nothing the steps between the removals of two children do reads what is reported here, see
+//               removal_of_all_children_can_be_reported_at_once(). The removing steps of a navigable container can run
+//               script, which could read the children after it, so the run ends with the first child whose subtree
+//               holds one. Returns how many children the run has.
+static size_t report_removal_of_children(Node& parent)
+{
+    GC::RootVector<GC::Ref<Node>, 64> nodes;
+    bool a_child_contributes_to_layout_tree = false;
+    size_t child_count = 0;
+    for (auto* child = parent.first_child(); child; child = child->next_sibling()) {
+        ++child_count;
+        if (!a_child_contributes_to_layout_tree)
+            a_child_contributes_to_layout_tree = node_contributes_to_layout_tree(*child);
+        bool holds_a_navigable_container = false;
+        child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
+            nodes.append(node);
+            if (node.is_navigable_container())
+                holds_a_navigable_container = true;
+            return TraversalDecision::Continue;
+        });
+        if (holds_a_navigable_container)
+            break;
+    }
+
+    // NB: No child is assigned to a slot, so each child's box leaves the child list of the parent's.
+    if (a_child_contributes_to_layout_tree)
+        parent.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
+
+    // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
+    detach_remaining_layout_nodes(parent.document(), [&](auto const& visit) {
+        for (auto node : nodes)
+            visit(*node);
+    });
+
+    CSS::record_first_children_disconnecting(parent, nodes.span());
+    return child_count;
 }
 
 void Node::detach_remaining_layout_nodes_for_removal()
@@ -1463,10 +1531,11 @@ void Node::inserted()
     //     Rust/src/dom/insert.rs. It leaves out the call for a Text node below the root of a subtree whose insertion
     //     steps a SubtreeInsertionScope serves where these steps have nothing to do for it, as
     //     connecting_text_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, and likewise for a plain
-    //     HTML element, as connecting_element_insertion_steps_do_nothing() works out, which a change to these steps
-    //     must keep in step.
+    //     HTML element in such a subtree, its root among them, as connecting_element_insertion_steps_do_nothing() works
+    //     out, which a change to these steps must keep in step.
     // OPTIMIZATION: The DOM's insertions into a connected parent run the insertion steps of the subtree they connect in
-    //               a SubtreeInsertionScope that names its root, and the page hears of the change from the root alone.
+    //               a SubtreeInsertionScope that names its root, and the page hears of the change from the root alone,
+    //               which RustDOMHooks::inserted_into_connected_children() tells it of before these steps run.
     //               What the page checks for a node below the root, it has checked for the root already:
     //               - Its scroll target is below the node only if it is below the root.
     //               - The node is not in the event path it took, which holds only nodes that were connected then, and
@@ -1476,7 +1545,7 @@ void Node::inserted()
     //                 to either from the steps that make it.
     auto const* subtree_insertion_scope = is_connected() ? document().subtree_insertion_scope() : nullptr;
     auto is_subtree_insertion_root = subtree_insertion_scope && &subtree_insertion_scope->node() == this;
-    if (is_connected() && (!subtree_insertion_scope || is_subtree_insertion_root))
+    if (is_connected() && !subtree_insertion_scope)
         document().page().keyboard_scroll_dom_tree_changed(*this);
     // OPTIMIZATION: A node that is not in an editable subtree stays out of one where its parent is not in one either,
     //               unless it is an HTML element whose contenteditable state can make it editable on its own. So the
@@ -1558,7 +1627,7 @@ void Node::inserted()
     }
 }
 
-void Node::removed_from(IsSubtreeRoot, Node* old_parent, Node&)
+void Node::removed_from(IsSubtreeRoot, Node* old_parent, Node& old_root)
 {
     // The text is out of the tree now, so a dir=auto ancestor that was reading it resolves to
     // something else. This has to happen after the removal, unlike the emptiness the removal steps
@@ -1584,6 +1653,12 @@ void Node::removed_from(IsSubtreeRoot, Node* old_parent, Node&)
     // 2. If document's focused area is removedNode, then set document's focused area to document's viewport, and set
     //    document's relevant global object's navigation API's focus changed during ongoing navigation to false.
     if (document.focused_area().ptr() == this) {
+        // NB: The shadow hosts that had the focus as removedNode was in their shadow trees no longer have it, which the
+        //     focused area no longer tells as it has left their trees.
+        if (auto* shadow_root = as_if<ShadowRoot>(old_root); shadow_root && shadow_root->host()) {
+            for (auto const& host : SelectorMatching::elements_that_have_the_focus(shadow_root->host()))
+                CSS::record_element_state_changed(*host, CSS::PseudoClass::Focus, false);
+        }
         document.set_focused_area(nullptr);
         HTML::relevant_window(document).navigation()->set_focus_changed_during_ongoing_navigation(false);
     }
@@ -2176,10 +2251,18 @@ bool Node::is_inert() const
     if (auto* html_element = as_if<HTML::HTMLElement>(*this))
         return html_element->is_inert();
 
-    if (auto* enclosing_html_element = this->enclosing_html_element())
-        return enclosing_html_element->is_inert();
+    // NB: Inertness passes down the flat tree, so a node that a slot shows takes the inertness of the slot.
+    for (auto const* parent = flat_tree_parent(); parent; parent = parent->flat_tree_parent()) {
+        if (auto const* html_element = as_if<HTML::HTMLElement>(*parent))
+            return html_element->is_inert();
+        // NB: A node connected to a document blocked by a modal dialog is inert, whether or not an HTML element is above
+        //     it, as in a document whose document element is an svg element.
+        if (auto const* document = as_if<Document>(*parent))
+            return HTML::HTMLElement::blocking_modal_dialog(*document);
+    }
 
-    return false;
+    // NB: The flat tree of a slottable that no slot shows ends short of the document, which a modal dialog still blocks.
+    return parent() && is_connected() && HTML::HTMLElement::blocking_modal_dialog(document());
 }
 
 // https://dom.spec.whatwg.org/#in-a-document-tree
@@ -2301,6 +2384,12 @@ void Node::set_needs_layout_update(SetNeedsLayoutReason reason)
 
 void Node::build_accessibility_tree(AccessibilityTreeNode& parent)
 {
+    // NB: What the walk computes for the nodes before this one, such as roles and accessible names, can leave layout
+    //     out of date, and this node's checks read it. Only layout known to be stale is updated, as asking per node
+    //     must stay cheap on a large tree.
+    if (document().layout_is_known_stale())
+        document().update_layout(UpdateLayoutReason::InspectAccessibilityTree);
+
     if (is_uninteresting_whitespace_node())
         return;
 
@@ -2546,8 +2635,26 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
-    // NB: Only the DOM's insertions into a connected parent call this, see Rust/src/dom/insert.rs.
-    static void inserted_into_connected_children(Node* parent, Node* node, bool* any_node_has_post_connection_steps)
+    // NB: Only the DOM's insertions into a connected parent call this, once for all of the subtrees they insert, see
+    //     Rust/src/dom/insert.rs. The scope lives in this frame, and serves the insertion steps of each subtree as
+    //     inserted_into_connected_children() runs them.
+    static void with_subtree_insertion_scope(Node* parent, void* context, void (*steps)(void* context, void* scope, bool content_blocker_has_cosmetic_rules))
+    {
+        SubtreeInsertionScope subtree_insertion_scope { *parent };
+
+        // NB: libweb_rust leaves out the insertion steps of plain HTML elements in each subtree where they have
+        //     nothing to do, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs. Whether
+        //     those of an element with classes do depends on the content blocker, which is read once for all of the
+        //     subtrees, as the walk over each subtree reads it once for all of its elements.
+        auto content_blocker_has_cosmetic_rules = ContentBlocker::the().has_cosmetic_rules();
+
+        steps(context, &subtree_insertion_scope, content_blocker_has_cosmetic_rules);
+    }
+
+    // https://dom.spec.whatwg.org/#concept-node-insert
+    // NB: Only the DOM's insertions into a connected parent call this, inside the scope that
+    //     with_subtree_insertion_scope() opened, see Rust/src/dom/insert.rs.
+    static void inserted_into_connected_children(void* scope, bool content_blocker_has_cosmetic_rules, Node* parent, Node* node, bool* any_node_has_post_connection_steps)
     {
         // NB: libweb_rust can leave the nodes below node with the root they had until the walk of step 7 below gives
         //     them theirs, see subtree_roots_for_insertion() in Rust/src/dom/insert.rs. The steps before the walk read
@@ -2567,15 +2674,23 @@ public:
 
         CSS::record_subtree_connecting(*node);
 
-        SubtreeInsertionScope subtree_insertion_scope { *parent, *node };
+        // NB: The page hears of the change from the root of the subtree alone, here rather than from its insertion
+        //     steps, which libweb_rust can leave out, see Node::inserted(). Nothing the page reads changes before they
+        //     would run. A node that the document does not allow as its child joins no tree.
+        if (node->parent() == parent)
+            document.page().keyboard_scroll_dom_tree_changed(*node);
 
-        // NB: libweb_rust leaves out the insertion steps of plain HTML elements below node where they have nothing to
-        //     do, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs. Whether those of an
-        //     element with classes do depends on the content blocker, which is read once for the walk.
-        auto content_blocker_has_cosmetic_rules = ContentBlocker::the().has_cosmetic_rules();
+        auto& subtree_insertion_scope = *static_cast<SubtreeInsertionScope*>(scope);
+        VERIFY(&subtree_insertion_scope.parent() == parent);
+        subtree_insertion_scope.enter(*node);
 
         // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
-        RustFFI::rust_dom_run_insertion_steps(node, content_blocker_has_cosmetic_rules, any_node_has_post_connection_steps);
+        // NB: libweb_rust leaves out the insertion steps of a plain HTML element at the root of the subtree where they
+        //     have nothing to do, which they only have where its arrival was not recorded above, see Node::inserted()
+        //     and connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs.
+        RustFFI::rust_dom_run_insertion_steps(node, content_blocker_has_cosmetic_rules, node->style_arrival_pending(), any_node_has_post_connection_steps);
+
+        subtree_insertion_scope.leave();
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -2764,7 +2879,13 @@ public:
             facts.holds_a_propagating_state_source = children_removal->a_child_holds_a_propagating_state_source && CSS::Invalidation::holds_a_propagating_state_source(*node);
         }
 
-        if (facts.was_tracked_by_style_engine) {
+        // NB: Where all children are removed, a child's turn can report the removal of a run of children from it on,
+        //     see report_removal_of_children(). No script runs before the removing steps of the last child of the run.
+        if (children_removal && children_removal->children_already_reported == 0 && facts.was_tracked_by_style_engine && removal_of_all_children_can_be_reported_at_once(*parent))
+            children_removal->children_already_reported = report_removal_of_children(*parent);
+        if (children_removal && children_removal->children_already_reported > 0) {
+            --children_removal->children_already_reported;
+        } else if (facts.was_tracked_by_style_engine) {
             // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
             node->update_layout_tree_for_removal(*parent);
             node->report_removal_to_style_engine(*parent);
@@ -2935,9 +3056,11 @@ public:
         if (auto* element = as_if<Element>(*slottable)) {
             SlottableMixin::set_assigned_slot(*element, new_slot_element);
             CSS::record_element_assigned_slot_changed(*element, static_cast<Element*>(old_slot));
+            HTML::HTMLElement::update_inertness_after_assigned_slot_change(*element, old_slot, new_slot);
             return;
         }
         SlottableMixin::set_assigned_slot(*slottable, new_slot_element);
+        HTML::HTMLElement::update_inertness_after_assigned_slot_change(*slottable, old_slot, new_slot);
     }
 
     static void slot_changed(Node* slot, u8 steps)
@@ -3608,12 +3731,13 @@ public:
     static void set_slider_fill_width(Node* fill, bool has_width, double percentage)
     {
         auto& fill_element = as<Element>(*fill);
+        // NB: The fill grows along the inline axis, so it follows the writing mode of its gauge.
         if (!has_width) {
-            (void)MUST(fill_element.style()->remove_property(CSS::PropertyID::Width));
+            (void)MUST(fill_element.style()->remove_property(CSS::PropertyID::InlineSize));
             return;
         }
         auto width = Utf16String::formatted("{}%", percentage);
-        MUST(fill_element.style()->set_property(CSS::PropertyID::Width, width.utf16_view()));
+        MUST(fill_element.style()->set_property(CSS::PropertyID::InlineSize, width.utf16_view()));
     }
 
     static void meter_value_state_changed(Node* meter)
@@ -3686,17 +3810,17 @@ public:
         switch (step) {
         case RustFFI::FormStep::FireSubmitEvent: {
             auto& form = as<HTML::HTMLFormElement>(*target);
-            auto submit_event = HTML::create_submit_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(form)), HTML::EventNames::submit, { .bubbles = true, .cancelable = true }, other ? &as<HTML::HTMLElement>(*other) : nullptr);
+            auto submit_event = HTML::create_submit_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(form)), HTML::EventNames::submit, { .bubbles = true, .cancelable = true }, other ? &as<HTML::HTMLElement>(*other) : nullptr);
             return form.dispatch_event(*submit_event);
         }
         case RustFFI::FormStep::FireResetEvent: {
-            auto reset_event = Event::create(HTML::EventNames::reset, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*target)));
+            auto reset_event = Event::create(HTML::EventNames::reset, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*target)));
             reset_event->set_bubbles(true);
             reset_event->set_cancelable(true);
             return target->dispatch_event(reset_event);
         }
         case RustFFI::FormStep::FireInvalidEvent:
-            return target->dispatch_event(Event::create(HTML::EventNames::invalid, { .cancelable = true }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*target))));
+            return target->dispatch_event(Event::create(HTML::EventNames::invalid, { .cancelable = true }, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*target))));
         case RustFFI::FormStep::ShowValidationMessage:
             return as<HTML::HTMLElement>(*target).show_validation_message();
         case RustFFI::FormStep::SetUserValidity:
@@ -3793,7 +3917,7 @@ public:
     {
         auto command = Utf16String::adopt_raw(raw_command);
         auto& source_element = as<Element>(*source);
-        auto event = HTML::create_command_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(source_element)), HTML::EventNames::command, { .cancelable = true }, source_element, command);
+        auto event = HTML::create_command_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(source_element)), HTML::EventNames::command, { .cancelable = true }, source_element, command);
         return target->dispatch_event(event);
     }
 
@@ -3855,7 +3979,7 @@ public:
         auto& element = as<HTML::HTMLElement>(*node);
         auto old_state = old_state_is_open ? "open"_utf16_fly_string : "closed"_utf16_fly_string;
         auto new_state = old_state_is_open ? "closed"_utf16_fly_string : "open"_utf16_fly_string;
-        return element.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element)), HTML::EventNames::beforetoggle, { .cancelable = cancelable }, old_state, new_state, as_if<HTML::HTMLElement>(source)));
+        return element.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)), HTML::EventNames::beforetoggle, { .cancelable = cancelable }, old_state, new_state, as_if<HTML::HTMLElement>(source)));
     }
 
     static RustFFI::CloseWatcherManagerField* close_watcher_manager(EventTarget* window)
@@ -3884,7 +4008,7 @@ public:
 
     static bool fire_cancel_event(Node* dialog, bool cancelable)
     {
-        return dialog->dispatch_event(Event::create(HTML::EventNames::cancel, { .cancelable = cancelable }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*dialog))));
+        return dialog->dispatch_event(Event::create(HTML::EventNames::cancel, { .cancelable = cancelable }, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*dialog))));
     }
 
     static bool is_editable_or_editing_host(Node* element)
@@ -3943,12 +4067,12 @@ public:
         case RustFFI::FullscreenStep::FireChangeEvent:
             node->dispatch_event(Event::create_bubbling_composed(
                 flag ? HTML::EventNames::webkitfullscreenchange : HTML::EventNames::fullscreenchange,
-                HighResolutionTime::current_high_resolution_time(relevant_global_object(node->document()))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(node->document()))));
             return false;
         case RustFFI::FullscreenStep::FireErrorEvent:
             node->dispatch_event(Event::create_bubbling_composed(
                 flag ? HTML::EventNames::webkitfullscreenerror : HTML::EventNames::fullscreenerror,
-                HighResolutionTime::current_high_resolution_time(relevant_global_object(node->document()))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(node->document()))));
             return false;
         case RustFFI::FullscreenStep::RunRemainingExitStepsInParallel: {
             auto& document = as<Document>(*node);
@@ -3981,12 +4105,15 @@ public:
         case RustFFI::DialogStep::ModalStateChanged:
             CSS::Invalidation::invalidate_style_after_modal_state_change(element, flag);
             return;
+        case RustFFI::DialogStep::BlockingChanged:
+            HTML::HTMLElement::update_inertness_after_modal_blocking_change(element);
+            return;
         case RustFFI::DialogStep::OpenStateChanged:
             CSS::Invalidation::invalidate_style_after_open_state_change(element, flag);
             return;
         case RustFFI::DialogStep::QueueCloseEventTask:
             element.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
-                auto close_event = Event::create(HTML::EventNames::close, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self)));
+                auto close_event = Event::create(HTML::EventNames::close, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)));
                 self.dispatch_event(close_event);
             }));
             return;
@@ -4094,10 +4221,11 @@ public:
             // - The first child element is a slot that is expected to take the details element's first summary
             //   element child, if any. This element has a single child summary element called the default summary
             //   which has text content that is implementation-defined (and probably locale-specific).
+            // OPTIMIZATION: Nearly every details element has a summary element child, which takes the place of the
+            //               default summary. So the default summary and the style element that styles it are made
+            //               only for an element that has no summary element child as it is prepared for style
+            //               computation, see CreateDefaultSummary below.
             auto summary_slot = MUST(create_element(document, HTML::TagNames::slot, Namespace::HTML));
-            auto default_summary = MUST(create_element(document, HTML::TagNames::summary, Namespace::HTML));
-            MUST(default_summary->append_child(Text::create(document, "Details"_utf16)));
-            MUST(summary_slot->append_child(default_summary));
             MUST(shadow_root->append_child(summary_slot));
 
             // - The second child element is a slot that is expected to take the details element's remaining
@@ -4106,6 +4234,16 @@ public:
             auto descendants_slot = MUST(create_element(document, HTML::TagNames::slot, Namespace::HTML));
             MUST(shadow_root->append_child(descendants_slot));
             descendants_slot->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::DetailsContent);
+            return summary_slot.ptr();
+        }
+        case RustFFI::DetailsStep::CreateDefaultSummary: {
+            // NB: The default summary is the child of the first child element of the internal shadow tree, the slot
+            //     that takes the summary.
+            auto shadow_root = element.shadow_root();
+            auto& summary_slot = as<Element>(*shadow_root->first_child());
+            auto default_summary = MUST(create_element(document, HTML::TagNames::summary, Namespace::HTML));
+            MUST(default_summary->append_child(Text::create(document, "Details"_utf16)));
+            MUST(summary_slot.append_child(default_summary));
 
             // - The third child element is either a link or style element with the following styles for the default
             //   summary:
@@ -4122,8 +4260,14 @@ public:
     )~~~"_utf16);
             MUST(style->append_child(style_text));
             MUST(shadow_root->append_child(style));
-            return summary_slot.ptr();
+            return nullptr;
         }
+        case RustFFI::DetailsStep::DefaultSummaryMayBeNeeded:
+            // NB: An element that has not arrived in the style engine yet is prepared for style computation as it
+            //     arrives, see HTMLElement::prepare_for_style_computation().
+            if (element.is_connected() && element.style_node_id() != 0)
+                document.style_computer().style_engine().note_element_awaiting_preparation_for_style_computation(element);
+            return nullptr;
         case RustFFI::DetailsStep::UpdateShadowTreeStyle: {
             // https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements:the-details-element-6
             // This element is expected to have its style attribute set to "display: block; content-visibility: hidden;"
@@ -4163,7 +4307,7 @@ public:
             // 1. Fire an event named toggle at element, using ToggleEvent, with the oldState attribute initialized to
             //    oldState, the newState attribute initialized to newState, and the source attribute initialized to
             //    source.
-            self.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self)), HTML::EventNames::toggle, {}, old_state, new_state, source));
+            self.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), HTML::EventNames::toggle, {}, old_state, new_state, source));
 
             // 2. Set element's popover toggle task tracker to null.
             // NB: libweb_rust sets the details or popover toggle task tracker that `tracker` names to null.
@@ -4288,7 +4432,7 @@ public:
         }
 
         auto& control_element = as<HTML::HTMLElement>(*control);
-        auto click_event = UIEvents::create_mouse_event_from_mouse_event(mouse_event, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*label)));
+        auto click_event = UIEvents::create_mouse_event_from_mouse_event(mouse_event, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*label)));
 
         // NB: Ensure layout is up to date before accessing the control's committed box.
         Layout::ForcedReadScope read { document };
@@ -4370,6 +4514,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Dom>,
     .parser_insertion = s_rust_insertion_hooks<RustFFI::InsertionKind::Parser>,
     .begin_insertion = RustDOMHooks::begin_insertion,
+    .with_subtree_insertion_scope = RustDOMHooks::with_subtree_insertion_scope,
     .inserted_into_connected_children = RustDOMHooks::inserted_into_connected_children,
     .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
     .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,
@@ -4417,7 +4562,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
     .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
     .construct_shadow_root = RustDOMHooks::construct_shadow_root,
-    .drop_hook_exception = [](RustFFI::HookException* exception) { (void)take_hook_exception(*exception); },
+    .drop_hook_exception = [](RustFFI::HookException* exception) { WebIDL::discard_exception(take_hook_exception(*exception)); },
     .presentational_hints = {
         .is_presentational_hint = RustDOMHooks::is_presentational_hint,
         .apply_presentational_hints = RustDOMHooks::apply_presentational_hints,
@@ -4544,7 +4689,7 @@ WebIDL::ExceptionOr<void> before_html_unsafe(DOM::Node& node, Variant<GC::Ref<Tr
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node beforeHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(node),
+        HTML::relevant_settings_object(node),
         html,
         options,
         TrustedTypes::InjectionSink::Node_beforeHTMLUnsafe));
@@ -4566,7 +4711,7 @@ WebIDL::ExceptionOr<void> after_html_unsafe(DOM::Node& node, Variant<GC::Ref<Tru
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node afterHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(node),
+        HTML::relevant_settings_object(node),
         html,
         options,
         TrustedTypes::InjectionSink::Node_afterHTMLUnsafe));
@@ -4588,7 +4733,7 @@ WebIDL::ExceptionOr<void> replace_with_html_unsafe(DOM::Node& node, Variant<GC::
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node replaceWithHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(node),
+        HTML::relevant_settings_object(node),
         html,
         options,
         TrustedTypes::InjectionSink::Node_replaceWithHTMLUnsafe));

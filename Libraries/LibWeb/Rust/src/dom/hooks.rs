@@ -107,6 +107,9 @@ pub struct ChildrenRemoval {
     pub a_child_holds_a_propagating_state_source: bool,
     /// Whether a removed child has scheduled the renumbering of its list owner's list, which every child shares.
     pub list_owner_renumber_scheduled: bool,
+    /// How many children, from the next one to leave on, have had their removal reported to layout and the style
+    /// engine already, which a child's turn can do for it and the children after it.
+    pub children_already_reported: usize,
 }
 
 /// What the C++ side of moving a node keeps across the move, opaque to Rust: DOM::MoveScope, which lives in the C++ frame
@@ -297,9 +300,24 @@ pub struct DomHooks {
     pub parser_insertion: InsertionHooks,
     /// See [`begin_insertion`].
     pub begin_insertion: unsafe extern "C" fn(parent: RawNodeRef, node: RawNullableNodeRef),
+    /// See [`with_subtree_insertion_scope`].
+    pub with_subtree_insertion_scope: unsafe extern "C" fn(
+        parent: RawNodeRef,
+        context: *mut c_void,
+        steps: unsafe extern "C" fn(
+            context: *mut c_void,
+            scope: NonNull<c_void>,
+            content_blocker_has_cosmetic_rules: bool,
+        ),
+    ),
     /// See [`inserted_into_connected_children`].
-    pub inserted_into_connected_children:
-        unsafe extern "C" fn(parent: RawNodeRef, node: RawNodeRef, any_node_has_post_connection_steps: &mut bool),
+    pub inserted_into_connected_children: unsafe extern "C" fn(
+        scope: NonNull<c_void>,
+        content_blocker_has_cosmetic_rules: bool,
+        parent: RawNodeRef,
+        node: RawNodeRef,
+        any_node_has_post_connection_steps: &mut bool,
+    ),
     /// See [`run_post_connection_steps`].
     pub run_post_connection_steps: unsafe extern "C" fn(nodes: ak::Span<'_, NodeRef>),
     /// See [`schedule_list_item_renumbering`].
@@ -1040,6 +1058,9 @@ pub enum InputStep {
     ForgetUndoHistory,
     /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
     UpdateTextInputDecorations,
+    /// Makes the text node of the editor of the target, a text input, where it has an editor but no text node yet, so
+    /// that the node can hold the raw text that is about to be written.
+    EnsureTextNode,
     /// Whether the value of the target parses as a URL.
     ValueParsesAsAURL,
     /// Whether the target shows the fields of a date and time control.
@@ -1704,6 +1725,13 @@ pub enum DetailsStep {
     /// tree, the slot that takes the summary, whose next sibling is the slot that takes the other children.
     /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
     CreateShadowTree,
+    /// Gives the slot of the internal shadow tree that takes the summary the default summary, which it does not have
+    /// yet, and gives the tree the style element that styles the default summary.
+    /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements
+    CreateDefaultSummary,
+    /// Has the element prepared for style computation, which gives it its default summary if it still needs one then,
+    /// as it has no summary element child and no default summary.
+    DefaultSummaryMayBeNeeded,
     /// Has the slot of the internal shadow tree that takes the other children show them where the flag is true, the
     /// element being open, and hide them otherwise.
     UpdateShadowTreeStyle,
@@ -2234,6 +2262,9 @@ pub enum DialogStep {
     /// Has the style engine restyle the element, whose open attribute was set where the flag is true, and removed
     /// otherwise, and the elements whose style depends on it.
     OpenStateChanged,
+    /// Updates the inertness that a modal dialog blocking the element's node document gives, as the element's is modal
+    /// flag changed to the flag, once the top layer of the document is up to date with it.
+    BlockingChanged,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }
@@ -3250,22 +3281,82 @@ pub(crate) fn first_base_elements_changed(
     }
 }
 
+/// The C++ scope that serves the insertion steps of the subtrees that join the children of one connected parent in one
+/// insertion, DOM::SubtreeInsertionScope, which lives in the C++ frame below the Rust code that inserts them, see
+/// with_subtree_insertion_scope(). It remembers the form and fieldset ancestors of the parent as they are first asked
+/// for, and says whether the content blocker has cosmetic rules, which it reads as it opens.
+#[derive(Clone, Copy)]
+pub(crate) struct SubtreeInsertionScope {
+    scope: NonNull<c_void>,
+    content_blocker_has_cosmetic_rules: bool,
+}
+
+/// The callback of with_subtree_insertion_scope() that runs its steps, whose closure, of type `C`, is the context.
+///
+/// # Safety
+///
+/// The context must point to a live closure of type `C`, which nothing else uses for the call.
+unsafe extern "C" fn run_steps_in_subtree_insertion_scope<C: FnMut(SubtreeInsertionScope)>(
+    context: *mut c_void,
+    scope: NonNull<c_void>,
+    content_blocker_has_cosmetic_rules: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { &mut *context.cast::<C>() };
+    steps(SubtreeInsertionScope {
+        scope,
+        content_blocker_has_cosmetic_rules,
+    });
+}
+
+/// The callback that runs the closure `steps` with its scope, see run_steps_in_subtree_insertion_scope().
+fn subtree_insertion_scope_steps_of<C: FnMut(SubtreeInsertionScope)>(
+    _steps: &C,
+) -> unsafe extern "C" fn(context: *mut c_void, scope: NonNull<c_void>, content_blocker_has_cosmetic_rules: bool) {
+    run_steps_in_subtree_insertion_scope::<C>
+}
+
+/// Runs `steps` once, inside a C++ scope that serves the insertion steps of the subtrees that join the children of
+/// `parent`, which is connected, see inserted_into_connected_children(). The scope serves no other steps.
+///
+/// Can run script, allocate and change the tree, as `steps` can.
+pub(crate) fn with_subtree_insertion_scope<'host>(
+    main_thread: &mut MainThread<'host>,
+    parent: NodeRef,
+    mut steps: impl FnMut(&mut MainThread<'host>, SubtreeInsertionScope),
+) {
+    let hooks = hooks(main_thread);
+    let mut run_steps = |scope: SubtreeInsertionScope| steps(main_thread, scope);
+    let callback = subtree_insertion_scope_steps_of(&run_steps);
+    // SAFETY: The callback is called on the main thread with a live node, and calls `callback` once, with the closure
+    //         as the context, which lives for the call, and a scope that lives for that call.
+    unsafe { (hooks.with_subtree_insertion_scope)(parent, (&raw mut run_steps).cast(), callback) }
+}
+
 /// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
 /// which is connected, or not where `parent` does not allow it: brings the state of the focused area to the ancestors
 /// of a subtree that holds it, records the arrival of the subtree for the style engine, and runs step 7.7 through
-/// rust_dom_run_insertion_steps(), inside a C++ scope that serves the insertion steps of the subtree.
+/// rust_dom_run_insertion_steps(), inside `scope`, which serves the insertion steps of the subtree while they run.
 ///
 /// Can run script, allocate and change the tree.
 #[inline]
 pub(crate) fn inserted_into_connected_children(
     main_thread: &mut MainThread<'_>,
+    scope: SubtreeInsertionScope,
     parent: NodeRef,
     node: NodeRef,
     any_node_has_post_connection_steps: &mut bool,
 ) {
-    // SAFETY: The callback is called on the main thread with live nodes.
+    // SAFETY: The callback is called on the main thread with live nodes, inside the call of the callback that opened
+    //         the scope.
     unsafe {
-        (hooks(main_thread).inserted_into_connected_children)(parent, node, any_node_has_post_connection_steps);
+        (hooks(main_thread).inserted_into_connected_children)(
+            scope.scope,
+            scope.content_blocker_has_cosmetic_rules,
+            parent,
+            node,
+            any_node_has_post_connection_steps,
+        );
     }
 }
 
@@ -3314,6 +3405,7 @@ pub(crate) fn begin_removing_all_children(main_thread: &mut MainThread<'_>, pare
         return ChildrenRemoval {
             a_child_holds_a_propagating_state_source: false,
             list_owner_renumber_scheduled: false,
+            children_already_reported: 0,
         };
     }
     // SAFETY: The callback is called on the main thread with a live node.

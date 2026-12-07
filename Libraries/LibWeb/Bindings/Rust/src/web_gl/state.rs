@@ -43,7 +43,7 @@ use super::web_gl_sampler::WebGLSampler;
 use super::web_gl_texture::WebGLTexture;
 use super::web_gl_transform_feedback::{TransformFeedbackActivity, WebGLTransformFeedback};
 use super::web_gl_uniform_location::WebGLUniformLocation;
-use super::web_gl_vertex_array_object::WebGLVertexArrayObject;
+use super::web_gl_vertex_array_object::{VertexArrayState, WebGLVertexArrayObject};
 use super::web_gl_vertex_array_object_oes::WebGLVertexArrayObjectOES;
 use crate::bindings::interface::{Inherits, Interface, Ref, Wrappable};
 use crate::bindings::{Exception, WebIdlResult};
@@ -156,6 +156,14 @@ pub(crate) enum TextureTargets {
     Texture3D,
 }
 
+/// Where a texture upload reads its pixels from.
+#[derive(Clone, Copy)]
+pub(crate) enum UploadSource<'a> {
+    ArrayBufferView,
+    PixelUnpackBuffer(i64),
+    Image(&'a TexImageSource),
+}
+
 #[derive(Trace)]
 pub(crate) struct ContextState {
     #[gc(untraced)]
@@ -203,10 +211,7 @@ pub(crate) struct ContextState {
     pub(crate) enabled_empty_extensions: RefCell<Vec<EnabledEmptyExtension>>,
 
     pub(crate) array_buffer_binding: Binding<WebGLBuffer>,
-    /// NB: ELEMENT_ARRAY_BUFFER_BINDING is state of the bound vertex array object, so this is that of the default one.
-    default_vertex_array_element_array_buffer_binding: Binding<WebGLBuffer>,
-    /// NB: VERTEX_ATTRIB_ARRAY_BUFFER_BINDING is state of the bound vertex array object too.
-    default_vertex_array_attribute_buffer_bindings: IndexedBindings<WebGLBuffer>,
+    default_vertex_array: VertexArrayState,
     pub(crate) current_program: Binding<WebGLProgram>,
     // NB: FRAMEBUFFER_BINDING and DRAW_FRAMEBUFFER_BINDING are the same enum, and WebGL 1 has only that binding.
     pub(crate) draw_framebuffer_binding: Binding<WebGLFramebuffer>,
@@ -292,8 +297,7 @@ impl ContextState {
             enabled_extensions: GcRefCell::new(Vec::new()),
             enabled_empty_extensions: RefCell::new(Vec::new()),
             array_buffer_binding: Cell::new(None),
-            default_vertex_array_element_array_buffer_binding: Cell::new(None),
-            default_vertex_array_attribute_buffer_bindings: IndexedBindings::new(defer_gc),
+            default_vertex_array: VertexArrayState::new(defer_gc),
             current_program: Cell::new(None),
             draw_framebuffer_binding: Cell::new(None),
             renderbuffer_binding: Cell::new(None),
@@ -558,8 +562,6 @@ impl ContextState {
         format: u32,
         r#type: u32,
     ) -> WebIdlResult<Option<(Frame, FrameUpload)>> {
-        reject_texture_image_source_that_is_not_origin_clean(source)?;
-
         let format_and_type_upload_images = texture_export_format(format, r#type).is_some();
         // https://registry.khronos.org/webgl/extensions/OES_texture_float/
         // When this extension is enabled:
@@ -646,36 +648,6 @@ impl ContextState {
         true
     }
 
-    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
-    /// The check that an upload from client-side data or from a TexImageSource makes:
-    /// If a WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
-    pub(crate) fn no_pixel_unpack_buffer_is_bound(&self) -> bool {
-        if self.pixel_unpack_buffer_binding.get().is_some() {
-            self.set_error(GL_INVALID_OPERATION);
-            return false;
-        }
-        true
-    }
-
-    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
-    /// Whether an upload from the WebGLBuffer bound to the PIXEL_UNPACK_BUFFER target can go ahead, generating the error
-    /// where it can't.
-    pub(crate) fn pixel_unpack_buffer_allows_upload(&self, offset: i64) -> bool {
-        // If no WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
-        if self.pixel_unpack_buffer_binding.get().is_none() {
-            self.set_error(GL_INVALID_OPERATION);
-            return false;
-        }
-
-        // offset is the byte offset into the WebGLBuffer's data store; generates an INVALID_VALUE error if it's less
-        // than 0.
-        if offset < 0 {
-            self.set_error(GL_INVALID_VALUE);
-            return false;
-        }
-        true
-    }
-
     pub(crate) fn uniform_location_handle(&self, location: Ref<WebGLUniformLocation>) -> Option<i32> {
         let handle = location.handle(self.current_program.get()).ok();
         if handle.is_none() {
@@ -710,25 +682,37 @@ impl ContextState {
         send(&self.proxy, location_handle, count, values.as_bytes());
     }
 
-    pub(crate) fn element_array_buffer_binding(&self) -> Option<Ref<WebGLBuffer>> {
+    /// The state of the bound vertex array object.
+    fn vertex_array<R>(&self, f: impl FnOnce(&VertexArrayState) -> R) -> R {
         match self.current_vertex_array.get() {
-            Some(VertexArrayBinding::WebGL2(array)) => array.element_array_buffer_binding.get(),
-            Some(VertexArrayBinding::Oes(array)) => array.element_array_buffer_binding.get(),
-            None => self.default_vertex_array_element_array_buffer_binding.get(),
+            Some(VertexArrayBinding::WebGL2(array)) => f(&array.state),
+            Some(VertexArrayBinding::Oes(array)) => f(&array.state),
+            None => f(&self.default_vertex_array),
         }
     }
 
+    pub(crate) fn element_array_buffer_binding(&self) -> Option<Ref<WebGLBuffer>> {
+        self.vertex_array(|array| array.element_array_buffer_binding.get())
+    }
+
     pub(crate) fn set_element_array_buffer_binding(&self, buffer: Option<Ref<WebGLBuffer>>) {
-        match self.current_vertex_array.get() {
-            Some(VertexArrayBinding::WebGL2(array)) => array.element_array_buffer_binding.set(buffer),
-            Some(VertexArrayBinding::Oes(array)) => array.element_array_buffer_binding.set(buffer),
-            None => self.default_vertex_array_element_array_buffer_binding.set(buffer),
-        }
+        self.vertex_array(|array| array.element_array_buffer_binding.set(buffer));
     }
 
     /// The texture of the active texture unit in texture bindings of a target.
     pub(crate) fn bound_texture(&self, units: &IndexedBindings<WebGLTexture>) -> Option<Ref<WebGLTexture>> {
         units.get(self.active_texture_unit.get())
+    }
+
+    /// The texture bindings of a target that bindTexture() takes.
+    pub(crate) fn texture_units(&self, target: u32) -> Option<&IndexedBindings<WebGLTexture>> {
+        match target {
+            GL_TEXTURE_2D => Some(&self.texture_2d_units),
+            GL_TEXTURE_CUBE_MAP => Some(&self.texture_cube_map_units),
+            GL_TEXTURE_2D_ARRAY if self.is_webgl2() => Some(&self.texture_2d_array_units),
+            GL_TEXTURE_3D if self.is_webgl2() => Some(&self.texture_3d_units),
+            _ => None,
+        }
     }
 
     /// https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.8
@@ -738,19 +722,18 @@ impl ContextState {
     /// Generates that error, and returns false, when `target` is one that a function of `targets` takes, and no texture
     /// is bound to it. Any other target is left for GL to reject.
     pub(crate) fn has_texture_bound_to(&self, target: u32, targets: TextureTargets) -> bool {
-        let units = match (targets, target) {
-            (TextureTargets::Texture | TextureTargets::Texture2D | TextureTargets::Image2D, GL_TEXTURE_2D) => {
-                &self.texture_2d_units
+        let bind_target = match (targets, target) {
+            (TextureTargets::Texture, _)
+            | (TextureTargets::Texture2D, GL_TEXTURE_2D | GL_TEXTURE_CUBE_MAP)
+            | (TextureTargets::Image2D, GL_TEXTURE_2D)
+            | (TextureTargets::Texture3D, GL_TEXTURE_2D_ARRAY | GL_TEXTURE_3D) => target,
+            (TextureTargets::Image2D, GL_TEXTURE_CUBE_MAP_POSITIVE_X..=GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) => {
+                GL_TEXTURE_CUBE_MAP
             }
-            (TextureTargets::Texture | TextureTargets::Texture2D, GL_TEXTURE_CUBE_MAP)
-            | (TextureTargets::Image2D, GL_TEXTURE_CUBE_MAP_POSITIVE_X..=GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) => {
-                &self.texture_cube_map_units
-            }
-            (TextureTargets::Texture, GL_TEXTURE_2D_ARRAY) if self.is_webgl2() => &self.texture_2d_array_units,
-            (TextureTargets::Texture, GL_TEXTURE_3D) if self.is_webgl2() => &self.texture_3d_units,
-            (TextureTargets::Texture3D, GL_TEXTURE_2D_ARRAY) => &self.texture_2d_array_units,
-            (TextureTargets::Texture3D, GL_TEXTURE_3D) => &self.texture_3d_units,
             _ => return true,
+        };
+        let Some(units) = self.texture_units(bind_target) else {
+            return true;
         };
         if self.bound_texture(units).is_some() {
             return true;
@@ -759,24 +742,46 @@ impl ContextState {
         false
     }
 
-    /// has_texture_bound_to(), for a function that uploads `source`: A source that isn't origin-clean throws first.
-    pub(crate) fn has_texture_bound_to_upload(
+    /// Whether `format` is a compressed texture format of an enabled extension, generating the error if not.
+    pub(crate) fn compressed_texture_format_is_enabled(&self, format: u32) -> bool {
+        if self.enabled_compressed_texture_formats.borrow().contains(&format) {
+            return true;
+        }
+        self.set_error(GL_INVALID_ENUM);
+        false
+    }
+
+    /// The pixel unpack buffer, origin-clean and bound texture checks that every texture upload makes first.
+    pub(crate) fn allows_texture_upload(
         &self,
         target: u32,
         targets: TextureTargets,
-        source: &TexImageSource,
+        source: UploadSource,
     ) -> WebIdlResult<bool> {
-        reject_texture_image_source_that_is_not_origin_clean(source)?;
+        // https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
+        let error = match (source, self.pixel_unpack_buffer_binding.get().is_some()) {
+            // If no WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
+            (UploadSource::PixelUnpackBuffer(_), false) => Some(GL_INVALID_OPERATION),
+            // offset is the byte offset into the WebGLBuffer's data store; generates an INVALID_VALUE error if it's less
+            // than 0.
+            (UploadSource::PixelUnpackBuffer(offset), true) if offset < 0 => Some(GL_INVALID_VALUE),
+            // If a WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target, generates an INVALID_OPERATION error.
+            (UploadSource::ArrayBufferView | UploadSource::Image(_), true) => Some(GL_INVALID_OPERATION),
+            _ => None,
+        };
+        if let Some(error) = error {
+            self.set_error(error);
+            return Ok(false);
+        }
+        if let UploadSource::Image(image) = source {
+            reject_texture_image_source_that_is_not_origin_clean(image)?;
+        }
         Ok(self.has_texture_bound_to(target, targets))
     }
 
     /// The buffers of the vertex attributes of the bound vertex array object.
     pub(crate) fn attribute_buffer_bindings<R>(&self, f: impl FnOnce(&IndexedBindings<WebGLBuffer>) -> R) -> R {
-        match self.current_vertex_array.get() {
-            Some(VertexArrayBinding::WebGL2(array)) => f(&array.attribute_buffer_bindings),
-            Some(VertexArrayBinding::Oes(array)) => f(&array.attribute_buffer_bindings),
-            None => f(&self.default_vertex_array_attribute_buffer_bindings),
-        }
+        self.vertex_array(|array| f(&array.attribute_buffer_bindings))
     }
 
     /// The indexed TRANSFORM_FEEDBACK_BUFFER bindings of the bound transform feedback object.
@@ -840,7 +845,7 @@ impl ContextState {
 
     fn reset_client_side_state(&self) {
         self.array_buffer_binding.set(None);
-        self.default_vertex_array_element_array_buffer_binding.set(None);
+        self.default_vertex_array.element_array_buffer_binding.set(None);
         self.current_program.set(None);
         self.draw_framebuffer_binding.set(None);
         self.renderbuffer_binding.set(None);
@@ -863,7 +868,7 @@ impl ContextState {
         self.max_uniform_buffer_bindings.set(None);
         self.max_transform_feedback_separate_attribs.set(None);
         self.uniform_buffer_offset_alignment.set(None);
-        self.default_vertex_array_attribute_buffer_bindings.clear();
+        self.default_vertex_array.attribute_buffer_bindings.clear();
         self.default_transform_feedback_buffer_bindings.clear();
         self.default_transform_feedback_activity.reset();
         self.uniform_buffer_bindings.clear();
@@ -875,7 +880,6 @@ impl ContextState {
     }
 }
 
-/// https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument-is-not-origin-clean
 // If this function is called with an HTMLImageElement or HTMLVideoElement whose origin differs from the origin of the
 // containing Document, or with an HTMLCanvasElement, ImageBitmap or OffscreenCanvas whose bitmap's origin-clean flag is
 // set to false, a SECURITY_ERR exception must be thrown. See Origin Restrictions.
@@ -890,6 +894,7 @@ fn reject_texture_image_source_that_is_not_origin_clean(source: &TexImageSource)
     Ok(())
 }
 
+/// https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument-is-not-origin-clean
 fn tex_image_source_is_not_origin_clean(source: &TexImageSource) -> bool {
     match *source {
         TexImageSource::ImageBitmap(image_bitmap) => !image_bitmap.origin_clean(),

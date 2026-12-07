@@ -38,16 +38,11 @@ struct SetHTMLUnsafeOptions;
 WEB_API HTML::Window* window_from_callback(WebIDL::CallbackType&);
 
 WEB_API GC::Ref<CSS::StyleSheetList> style_sheets(DOM::Document&);
-WEB_API WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(JS::Realm&, TrustedTypes::TrustedHTMLOrString const&, Variant<ParseHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const&);
-WEB_API WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html(JS::Object&, Utf16String const&, SetHTMLOptions const&);
-inline WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html(JS::Realm& realm, Utf16String const& html, SetHTMLOptions const& options)
-{
-    return parse_html(realm.global_object(), html, options);
-}
+WEB_API WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(HTML::EnvironmentSettingsObject&, TrustedTypes::TrustedHTMLOrString const&, Variant<ParseHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const&);
+WEB_API WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html(HTML::EnvironmentSettingsObject&, Utf16String const&, SetHTMLOptions const&);
 WEB_API WebIDL::ExceptionOr<void> write(DOM::Document&, ReadonlySpan<TrustedTypes::TrustedHTML*>, ReadonlySpan<Utf16String>);
 WEB_API WebIDL::ExceptionOr<void> writeln(DOM::Document&, ReadonlySpan<TrustedTypes::TrustedHTML*>, ReadonlySpan<Utf16String>);
 WEB_API GC::Ptr<ViewTransition::ViewTransition> start_view_transition(DOM::Document&, GC::Ptr<WebIDL::CallbackType> update_callback);
-WEB_API JS::Value document_named_item_value(JS::Realm&, DOM::Document const&, Utf16FlyString const& name);
 
 WEB_API WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::ShadowRoot&);
 WEB_API WebIDL::ExceptionOr<void> set_inner_html(DOM::ShadowRoot&, TrustedTypes::TrustedHTMLOrString const&);

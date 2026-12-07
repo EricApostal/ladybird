@@ -110,6 +110,7 @@
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/PixelUnits.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
@@ -138,6 +139,16 @@ class ActiveMediaSessionTracker;
 struct MediaSessionState;
 
 }
+
+enum class ScreenshotOrigin : u8 {
+    Document,
+    Viewport,
+};
+
+enum class HubWillReply : u8 {
+    No,
+    Yes,
+};
 
 class WEB_API Page final : public GC::Cell {
     GC_CELL(Page, GC::Cell);
@@ -205,10 +216,6 @@ public:
 
     PictureInPicture::PictureInPictureController& picture_in_picture_controller() const { return *m_picture_in_picture_controller; }
 
-    // https://w3c.github.io/pointerlock/ The element every mouse event goes to, if one holds the lock.
-    GC::Ptr<DOM::Element> pointer_lock_element() const { return m_pointer_lock_element; }
-    void set_pointer_lock_element(GC::Ptr<DOM::Element> element) { m_pointer_lock_element = element; }
-
     GC::Ptr<HTML::Navigable> focused_navigable() const;
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
     void set_focused_navigable(HTML::Navigable&);
@@ -216,7 +223,7 @@ public:
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
-    void queue_screenshot_task(Optional<UniqueNodeID> node_id);
+    void queue_screenshot_task(Optional<UniqueNodeID> node_id, ScreenshotOrigin = ScreenshotOrigin::Document);
     void process_screenshot_requests();
 
     CSSPixelPoint device_to_css_point(DevicePixelPoint) const;
@@ -308,6 +315,12 @@ public:
     void set_middle_button_scrolling_navigable(Badge<EventHandler>, GC::Ptr<HTML::LocalNavigable>);
     GC::Ptr<HTML::LocalNavigable> middle_button_scrolling_navigable() const { return m_middle_button_scrolling_navigable.ptr(); }
     bool press_ends_a_middle_button_scroll() const { return m_press_ends_a_middle_button_scroll; }
+
+    void did_lock_pointer(DOM::Document&);
+    void did_unlock_pointer(DOM::Document&);
+    // How far the locked pointer moved with the mouse event that is handled now.
+    CSSPixelPoint& locked_pointer_movement(Badge<HTML::EventLoop>) { return m_locked_pointer_movement; }
+    CSSPixelPoint locked_pointer_movement() const { return m_locked_pointer_movement; }
 
     Gfx::Cursor current_cursor() const { return m_cursor->current(); }
     PageCursor& cursor() { return *m_cursor; }
@@ -529,6 +542,10 @@ public:
     // The routing decisions this process makes for input events, which a test can trace.
     InputTraceRecorder& input_trace() { return m_input_trace; }
 
+    // The image of the last image context menu, whose pixels its Copy Image action reads when it is chosen.
+    void did_request_image_context_menu(UniqueNodeID image_id) { m_image_context_menu_element_id = image_id; }
+    void copy_context_menu_image();
+
     using MediaContextMenu = Web::MediaContextMenu;
     void did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, CSSPixelPoint, ByteString const& target, unsigned modifiers, MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>);
     void toggle_media_play_state();
@@ -644,9 +661,18 @@ private:
     GC::Ref<PageClient> m_client;
 
     GC::Weak<HTML::Navigable> m_focused_navigable;
+
+    struct MousePointer {
+        EventHandler& event_handler;
+        CSSPixelPoint position;
+        CSSPixelPoint screen_position;
+    };
+    MousePointer mouse_pointer(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position);
+
     // Mouse events are hit-tested independently, so a release can target an ancestor document after a press began in
     // a child navigable. Retain the interaction owner separately from focus to clear its non-DOM input state.
     GC::Weak<HTML::LocalNavigable> m_mouse_event_tracking_navigable;
+    CSSPixelPoint m_locked_pointer_movement;
     // The navigable whose event handler reported the hovered link or tooltip the client shows, while it shows one. Only
     // that handler ends the hover when its document is replaced; another navigable's replacement (an iframe the pointer
     // once passed through, e.g.) leaves the report standing.
@@ -667,10 +693,10 @@ private:
 
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
     GC::Ref<PictureInPicture::PictureInPictureController> m_picture_in_picture_controller;
-    GC::Ptr<DOM::Element> m_pointer_lock_element;
 
     struct ScreenshotTask {
         Optional<UniqueNodeID> node_id;
+        ScreenshotOrigin origin { ScreenshotOrigin::Document };
     };
     Queue<ScreenshotTask> m_screenshot_tasks;
 
@@ -782,6 +808,7 @@ private:
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
     Optional<UniqueNodeID> m_media_context_menu_element_id;
+    Optional<UniqueNodeID> m_image_context_menu_element_id;
 
     Optional<ContextMenuRequest> m_context_menu_request;
     InputTraceRecorder m_input_trace;
@@ -944,8 +971,6 @@ public:
     // Fired when a document's focused area changes, so the UI process can re-push the input method state (and with it
     // the caret rect) for a field that was focused without the user touching it, e.g. autofocus.
     virtual void page_did_change_focused_editable_element() { }
-    // The embedder is to hide the system's pointer and report how the mouse moves, or to give the pointer back.
-    virtual void page_did_change_pointer_lock(bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_certificate_warning(URL::URL const&, HTML::CrossProcessId) { }
     virtual void page_did_request_resize_window(Gfx::IntSize, u64) { }
@@ -957,6 +982,8 @@ public:
     virtual void page_did_request_exit_fullscreen() { }
     virtual void page_did_exit_picture_in_picture() { }
     virtual void page_did_change_picture_in_picture_video_size(Gfx::IntSize) { }
+    virtual void page_did_request_pointer_lock([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool has_transient_activation) { }
+    virtual void page_did_release_pointer_lock([[maybe_unused]] bool released_by_document) { }
     virtual void page_did_change_picture_in_picture_player_controls_visibility(bool) { }
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) { }
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) { }
@@ -967,7 +994,7 @@ public:
     virtual void page_did_change_accessibility_focus(Web::UniqueNodeID) { }
     virtual void page_did_request_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, ContextMenuForInputEventsTarget, [[maybe_unused]] Optional<Utf16String> misspelled_word, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
     virtual void page_did_request_link_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
-    virtual void page_did_request_image_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, Optional<Gfx::Bitmap const*>, [[maybe_unused]] Optional<HTML::PreparedNavigationDescriptor> link_navigation, [[maybe_unused]] Optional<String> image_mime_type) { }
+    virtual void page_did_request_image_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] bool image_can_be_copied, [[maybe_unused]] Optional<HTML::PreparedNavigationDescriptor> link_navigation, [[maybe_unused]] Optional<String> image_mime_type) { }
     virtual void page_did_request_media_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, Page::MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>) { }
     virtual void page_did_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
     virtual void page_did_middle_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
@@ -997,6 +1024,8 @@ public:
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<WebIDL::Promise>) { }
     virtual void page_did_lose_request_server_connection([[maybe_unused]] Optional<Utf16String> const& top_level_site) { }
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
+    virtual void page_did_request_service_worker_termination_for_testing([[maybe_unused]] ServiceWorker::ServiceWorkerId service_worker_id, [[maybe_unused]] bool kill_process) { }
+    virtual void page_did_request_reload_of_stored_service_worker_registrations_for_testing() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
     virtual ByteString page_did_request_media_device_salt([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
@@ -1165,6 +1194,28 @@ public:
     virtual void page_did_register_javascript_source([[maybe_unused]] DOM::Document&, [[maybe_unused]] HTML::ScriptRegistry::Description const&) { }
     virtual void page_did_post_broadcast_channel_message([[maybe_unused]] HTML::PostedBroadcastChannelMessage const& message) { }
     virtual void page_did_close_shared_worker() { }
+    virtual void page_did_schedule_service_worker_job([[maybe_unused]] ServiceWorker::ServiceWorkerJobRequest const& request) { }
+    virtual void page_did_request_service_worker_registration([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] URL::URL const& client_url) { }
+    virtual void page_did_request_service_worker_registrations([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id) { }
+    virtual void page_did_dispatch_dom_content_loaded_for_service_worker_jobs([[maybe_unused]] HTML::EnvironmentId const& environment_id) { }
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-execution-ready-flag
+    virtual void page_did_set_execution_ready_flag([[maybe_unused]] HTML::EnvironmentId const& environment_id) { }
+    virtual void page_did_request_service_worker_ready([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] URL::URL const& creation_url) { }
+    virtual void page_did_call_service_worker_skip_waiting([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id) { }
+    virtual void page_did_import_service_worker_script([[maybe_unused]] ServiceWorker::ServiceWorkerScriptResource const& script) { }
+    virtual void page_did_use_service_worker_script([[maybe_unused]] URL::URL const& url) { }
+    virtual void page_did_fetch_imported_service_worker_script_from_network() { }
+    virtual void page_did_post_message_to_service_worker([[maybe_unused]] ServiceWorker::ServiceWorkerClientSnapshot source, [[maybe_unused]] ServiceWorker::ServiceWorkerId service_worker_id, [[maybe_unused]] HTML::SerializedTransferRecord message) { }
+    virtual void page_did_post_message_to_service_worker_client([[maybe_unused]] String client_id, [[maybe_unused]] HTML::SerializedTransferRecord message) { }
+    virtual void page_did_request_navigation_preload([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] ServiceWorker::ServiceWorkerRegistrationId registration_id, [[maybe_unused]] ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, [[maybe_unused]] ByteString header_value) { }
+    virtual void page_did_release_cache_objects([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] Vector<u64> const& cache_ids) { }
+    virtual HubWillReply page_did_request_cache_storage_operation([[maybe_unused]] HTML::EnvironmentId const& environment_id, [[maybe_unused]] u64 request_id, [[maybe_unused]] ServiceWorker::CacheStorageRequest const& request) { return HubWillReply::No; }
+    virtual void page_did_request_service_worker_clients([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] String client_id, [[maybe_unused]] bool is_get, [[maybe_unused]] bool include_uncontrolled, [[maybe_unused]] Bindings::ClientType type) { }
+    virtual HubWillReply page_did_request_service_worker_match([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] HTML::EnvironmentId const& reserved_client, [[maybe_unused]] URL::URL const& url) { return HubWillReply::No; }
+    virtual void page_did_request_service_worker_claim([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id) { }
+    virtual void page_did_fetch_subresource_with_service_worker([[maybe_unused]] HTML::EnvironmentId const& client, [[maybe_unused]] ServiceWorker::ServiceWorkerId service_worker_id) { }
+    virtual void page_did_request_service_worker_client_navigation([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] String client_id, [[maybe_unused]] URL::URL url) { }
+    virtual HubWillReply page_did_request_service_worker_fetch_channel([[maybe_unused]] ServiceWorker::ServiceWorkerRequestId request_id, [[maybe_unused]] HTML::EnvironmentId const& client, [[maybe_unused]] ServiceWorker::ServiceWorkerId service_worker_id) { return HubWillReply::No; }
 
     struct StartedWorkerAgent {
         HTML::WorkerAgentId agent_id { 0 };

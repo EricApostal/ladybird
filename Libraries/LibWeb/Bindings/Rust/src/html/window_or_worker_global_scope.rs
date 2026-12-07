@@ -14,9 +14,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, JSObject, MarkedVec, Object, Trace, Value, Vm, object_from_abi,
-};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, Trace, Value, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 
 use crate::bindings::callback::CallbackFunction;
@@ -24,6 +22,9 @@ use crate::bindings::conversions::{ByteString, UsvString};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::dom_node::{hook_exception, wrap_wrappable};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
+};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::promise::{pending_steps, run_pending_steps};
@@ -39,12 +40,12 @@ use crate::trusted_types::trusted_type_policy_factory::TrustedTypePolicyFactory;
 
 unsafe extern "C" {
     fn web_html_window_or_worker_global_scope_run_steps_after_a_timeout(
-        global_object: *mut c_void,
+        global_settings_object: *mut c_void,
         milliseconds: u64,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
-    fn web_html_window_or_worker_global_scope_trusted_types(global_object: *mut c_void) -> *mut c_void;
+    fn web_html_window_or_worker_global_scope_trusted_types(global_settings_object: *mut c_void) -> *mut c_void;
 }
 
 // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
@@ -62,10 +63,11 @@ pub(crate) fn structured_clone(cx: &CallContext, value: Value, transfer: &[Gc<Ob
 
 // https://w3c.github.io/trusted-types/dist/spec/#dom-windoworworkerglobalscope-trustedtypes
 pub(crate) fn trusted_types(global_object: Gc<Object>) -> Ref<TrustedTypePolicyFactory> {
-    // SAFETY: The global object is a live Window or WorkerGlobalScope, whose live factory LibWeb returns.
+    let global_settings_object = relevant_settings_object(global_object);
+    // SAFETY: The settings object is that of a live Window or WorkerGlobalScope, whose live factory LibWeb returns.
     unsafe {
         cell_from_abi(web_html_window_or_worker_global_scope_trusted_types(
-            global_object.as_ptr().cast(),
+            global_settings_object.as_ptr(),
         ))
     }
 }
@@ -84,11 +86,12 @@ impl CppWindowOrWorkerGlobalScope {
         steps: fn(&Vm, C),
     ) {
         let cell = pending_steps(vm, captures, steps);
-        // SAFETY: The global object is a live Window or WorkerGlobalScope, and LibWeb keeps the steps alive until the
-        // timeout completes.
+        let global_settings_object = relevant_settings_object(self.0);
+        // SAFETY: The settings object is that of a live Window or WorkerGlobalScope, and LibWeb keeps the steps alive
+        // until the timeout completes.
         unsafe {
             web_html_window_or_worker_global_scope_run_steps_after_a_timeout(
-                self.0.as_ptr().cast(),
+                global_settings_object.as_ptr(),
                 milliseconds,
                 cell,
                 run_pending_steps,
@@ -135,6 +138,9 @@ pub(crate) enum GlobalScopeObject {
     WorkerNavigator = 24,
     ServiceWorkerCookieStore = 25,
     Document = 26,
+    ServiceWorkerRegistration = 27,
+    ServiceWorker = 28,
+    ServiceWorkerClients = 29,
 }
 
 /// The strings of a Window or a worker global scope that web_html_global_scope_string() reads.
@@ -191,7 +197,7 @@ unsafe extern "C" {
         is_window: bool,
         handle: u32,
     ) -> bool;
-    fn web_html_global_scope_relevant_global_object(global_scope: *mut c_void, is_window: bool) -> *mut JSObject;
+    fn web_html_global_scope_relevant_settings_object(global_scope: *mut c_void, is_window: bool) -> *mut c_void;
     fn web_html_global_scope_btoa(
         exception: *mut HookException,
         global_scope: *mut c_void,
@@ -329,8 +335,11 @@ pub(crate) fn cross_origin_isolated(this: &DomEventTarget, _: &mut CallContext) 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
 pub(crate) fn report_error(this: &DomEventTarget, cx: &mut CallContext, e: Value) -> WebIdlResult<()> {
     let (global_scope, is_window) = window_or_worker(this);
-    // SAFETY: The global scope is live, and LibWeb returns its live relevant global object.
-    let global = unsafe { object_from_abi(web_html_global_scope_relevant_global_object(global_scope, is_window)) };
+    // SAFETY: The global scope is live, and LibWeb returns its live relevant settings object.
+    let global = unsafe {
+        CppEnvironmentSettingsObject::from_raw(web_html_global_scope_relevant_settings_object(global_scope, is_window))
+    }
+    .global_object();
     // The reportError(e) method steps are to report an exception e for this.
     report_an_exception(cx.vm(), global, e, None, OmitError::No, None);
     Ok(())
@@ -463,14 +472,24 @@ pub unsafe extern "C" fn web_html_invoke_timer_handler(
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that
     //    corresponds to global.
     // NB: That is the this value of the global environment of the relevant realm of global.
-    // SAFETY: Guaranteed by the caller, and LibWeb returns the live relevant global object.
+    // SAFETY: Guaranteed by the caller, and LibWeb returns the live relevant settings object.
     let global = unsafe {
-        object_from_abi(web_html_global_scope_relevant_global_object(
+        CppEnvironmentSettingsObject::from_raw(web_html_global_scope_relevant_settings_object(
             global_scope.as_ptr(),
             is_window,
         ))
+    }
+    .global_object();
+    // NB: A handler of another world than the main one, such as that of a browser extension, gets the WindowProxy that
+    //     script of its world sees, which is the this value of the global environment of its realm for global.
+    let global_realm = global.shape().realm();
+    let callback_realm = callback.callback_realm();
+    let realm = if settings_object_of_realm(vm, callback_realm).realm() == global_realm {
+        callback_realm
+    } else {
+        global_realm
     };
-    let this_value = global.shape().realm().global_environment().global_this_value();
+    let this_value = realm.global_environment().global_this_value();
 
     let arguments = NonNull::new(arguments).map(|arguments| {
         // SAFETY: Guaranteed by the caller.

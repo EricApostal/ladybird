@@ -17,6 +17,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -81,6 +82,22 @@ void CanonicalTraversable::set_has_system_focus(bool has_system_focus, RefPtr<We
 {
     m_has_system_focus = has_system_focus;
 
+    if (has_system_focus) {
+        auto focused_navigable = m_focused_navigable_id.has_value() ? find(*m_focused_navigable_id) : Optional<CanonicalNavigable&> {};
+        if (focused_navigable.has_value())
+            focused_navigable->did_gain_focus();
+        else
+            did_gain_focus();
+    }
+
+    // https://w3c.github.io/pointerlock/#requirements
+    // Pointer lock must be exited if the pointer-lock target becomes disconnected, or the user agent, window, or tab
+    // loses focus.
+    if (!has_system_focus) {
+        if (auto view = this->view(); view.has_value())
+            view->exit_pointer_lock();
+    }
+
     // NB: Every page holding part of the tab answers for the traversable's system focus. A page asking for the change
     //     made it when it asked.
     for_each_hosting_page([&](WebContentPage& page) {
@@ -105,6 +122,8 @@ void CanonicalTraversable::set_focused_navigable(CanonicalNavigable& navigable, 
     if (m_focused_navigable_id == navigable.id())
         return;
     m_focused_navigable_id = navigable.id();
+    if (m_has_system_focus)
+        navigable.did_gain_focus();
 
     // The page that moved focus ran the focus update steps for the documents it hosts. The other pages run them for
     // theirs.
@@ -1674,6 +1693,7 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
         if (navigable.is_top_level_traversable())
             operation.has_unactivated_load = false;
         end_history_jobs(navigable);
+        ServiceWorkerRegistry::navigable_did_activate_document(navigable, navigation_id);
     }
 
     if (&navigable == this) {

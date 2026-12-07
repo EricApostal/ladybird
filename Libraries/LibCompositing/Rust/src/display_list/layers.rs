@@ -18,7 +18,6 @@
 //! Elsewhere it cuts nothing. Live content cuts no tile where no record of its band painted after it can show where it
 //! can.
 
-use crate::display_list::commands::ClipNodeIndex;
 use crate::display_list::commands::{EffectNodeIndex, SpatialNodeIndex};
 use crate::display_list::effect_geometry::{
     LARGEST_FILTER_READ_REACH_IN_DEVICE_PIXELS, filter_may_spread_at_some_sample,
@@ -27,8 +26,8 @@ pub use crate::display_list::placement::{
     CompositeClip, RasterSpace, RasterSpaceAnchorKind, RasterSpaceIndex, RunGroupIndex,
 };
 use crate::display_list::placement::{
-    EXTENT_LIMIT_IN_DEVICE_PIXELS, MAXIMUM_RASTER_SPACE_COUNT, enclosing_int_rect_within_extent_limit,
-    space_and_ancestors_below_viewport,
+    EXTENT_LIMIT_IN_DEVICE_PIXELS, MAXIMUM_COMPOSITE_CLIP_COUNT_OF_NODE, MAXIMUM_RASTER_SPACE_COUNT,
+    enclosing_int_rect_within_extent_limit, space_and_ancestors_below_viewport,
 };
 use crate::display_list::reach::Reach;
 use crate::display_list::storage::{DisplayListStorage, ListPosition, ListSpan};
@@ -109,7 +108,6 @@ pub enum WhyListIsOneLayer {
     EmptyDisplayList,
     SortingContext3D,
     RootIsolationEffectIsNotPlainGroup,
-    RecordsBlendWithWhatOtherLayersHoldBelowThem,
     EffectTheCompositorCannotCompositeIsComposited(WhyCompositorCannotCompositeEffect),
     CompositedEffectsNestTooDeep,
     PlanHoldsMoreThanCompositorDecodes,
@@ -132,9 +130,6 @@ impl std::fmt::Display for WhyListIsOneLayer {
                  the root group"
             }
             WhyListIsOneLayer::RootIsolationEffectIsNotPlainGroup => "root isolation effect is not a plain group",
-            WhyListIsOneLayer::RecordsBlendWithWhatOtherLayersHoldBelowThem => {
-                "records blend with what other layers hold below them"
-            }
             WhyListIsOneLayer::EffectTheCompositorCannotCompositeIsComposited(why) => {
                 return write!(formatter, "{why} is composited");
             }
@@ -296,7 +291,7 @@ pub struct LayerIndex(pub usize);
 pub struct PlacementNode {
     pub identity: PlacementNodeIdentity,
     pub raster_space_index: RasterSpaceIndex,
-    /// At most one per space, ordered by space.
+    /// Ordered by space. Of the clips of one space, at most one is without rounded corners, and it comes first.
     pub composite_clips: Vec<CompositeClip>,
     /// The effect the compositor composites the rasters of the node inside, within those it composites the parent
     /// node inside. The rasters leave it out, with the effects around it and the clips it is entered within.
@@ -793,7 +788,7 @@ pub struct LayeredPlan {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 struct NodeOfPlan {
     raster_space_index: RasterSpaceIndex,
-    #[ipc(max_size = MAXIMUM_RASTER_SPACE_COUNT)]
+    #[ipc(max_size = MAXIMUM_COMPOSITE_CLIP_COUNT_OF_NODE)]
     composite_clips: Vec<CompositeClip>,
     composited_effect: Option<EffectNodeIndex>,
     parent_index: Option<PlacementNodeIndex>,
@@ -1677,7 +1672,7 @@ impl LayerStack {
         );
         let placements = self.window_server_placements_of_media(list, tree, &world_of_frame, viewport_rect);
         let placements_of_effects =
-            self.window_server_placements_of_composited_effects(list, tree, &world_of_frame, window_server_compositing);
+            self.window_server_placements_of_composited_effects(tree, &world_of_frame, window_server_compositing);
         let composite_offsets = self.composite_offsets(scroll_offsets);
         let mut presentation = WindowServerPresentationOfMedia {
             placements,
@@ -1696,7 +1691,6 @@ impl LayerStack {
     /// with the world transforms of the tree in the frame.
     pub fn window_server_placements_of_composited_effects(
         &self,
-        list: &DisplayListStorage,
         tree: &VisualContextTree,
         world_of_frame: &WorldTransformsWorkedOutAsRead<'_>,
         window_server_compositing: WindowServerCompositing,
@@ -1704,7 +1698,6 @@ impl LayerStack {
         if self.composited_effects.is_empty() {
             return WindowServerPlacementsOfEffects::default();
         }
-        let effect_clips = list.effect_clip_plan(tree);
         let mut effect_is_composited = vec![false; tree.effect_nodes.len()];
         for composited in &self.composited_effects {
             effect_is_composited[composited.effect.0 as usize] = true;
@@ -1722,28 +1715,14 @@ impl LayerStack {
             while !effect_around.is_none() && !effect_is_composited[effect_around.0 as usize] {
                 effect_around = tree.effect_nodes[effect_around.0 as usize].parent;
             }
-            let clip_entered_outside_effect = if effect_around.is_none() {
-                Some(ClipNodeIndex::NONE)
-            } else {
-                effect_clips.output_clip_if_participating(effect_around)
-            };
-            let placement = match (
-                effect_clips.output_clip_if_participating(effect),
+            let clip_entered_outside_effect = tree.effect_output_clip(effect_around);
+            let placement = window_server_placement_of_effect(
+                tree,
+                world_of_frame,
+                effect,
                 clip_entered_outside_effect,
-            ) {
-                (Some(output_clip), Some(clip_entered_outside_effect)) => window_server_placement_of_effect(
-                    tree,
-                    world_of_frame,
-                    effect,
-                    output_clip,
-                    clip_entered_outside_effect,
-                    window_server_compositing.filters_what_is_below_layers,
-                ),
-                // No record of the list is inside the effect, so nothing tells the clips it is entered within.
-                _ => Err(WhyWindowServerCannotCompositeEffect::Clipped(
-                    WhyWindowServerCannotShowMedia::ClippedInSpaceTreeDoesNotHave,
-                )),
-            };
+                window_server_compositing.filters_what_is_below_layers,
+            );
             placement_by_node_index[composited.placement_node_index.0] = Some(placement);
         }
         WindowServerPlacementsOfEffects {

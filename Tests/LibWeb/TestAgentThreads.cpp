@@ -469,7 +469,7 @@ public:
 
         auto execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page));
 
-        m_global_scope = Web::Bindings::impl_from<Web::HTML::WorkerGlobalScope>(execution_context->realm()->global_object());
+        m_global_scope = &as<Web::HTML::WorkerGlobalScope>(Web::Bindings::global_of_realm_execution_context(execution_context));
         m_global_scope->set_url(url);
         m_global_scope->owner_set().append(outside.global.get<Web::HTML::SerializedWorkerGlobalScope>());
 
@@ -515,10 +515,10 @@ public:
 
         auto steps = GC::create_function(GC::Heap::the(), GC::captures(*m_settings, *m_global_scope, request, algorithms), [](auto& settings, auto& global_scope, auto& request, auto& algorithms) {
             Web::HTML::TemporaryExecutionContext execution_context { settings.realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            (void)Web::Fetch::Fetching::fetch(settings.realm(), request, algorithms);
+            (void)Web::Fetch::Fetching::fetch(settings, request, algorithms);
             as<Web::HTML::DedicatedWorkerGlobalScope>(global_scope).close();
         });
-        Web::HTML::queue_global_task(Web::HTML::Task::Source::Unspecified, m_settings->realm().global_object(), steps);
+        Web::HTML::queue_global_task(Web::HTML::Task::Source::Unspecified, *m_settings, steps);
         Core::EventLoop::current().exec();
         return request;
     }
@@ -542,7 +542,7 @@ public:
 
         {
             Web::HTML::TemporaryExecutionContext execution_context { m_settings->realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            (void)Web::Fetch::Fetching::fetch(m_settings->realm(), request, algorithms);
+            (void)Web::Fetch::Fetching::fetch(*m_settings, request, algorithms);
         }
         Web::HTML::current_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(request), [](auto& request) {
             return request->done();

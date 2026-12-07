@@ -29,10 +29,10 @@ use crate::bindings::dom_node::{
     DomNode, dom_exception, hook_exception, validate_and_extract_exception, wrap_wrappable,
 };
 use crate::bindings::interface::{Interface, Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::{WebIdlPromise, create_rejected_promise_from_exception, create_resolved_promise};
+use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::services::{
     web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
-    web_bindings_relevant_global_object_of_node_document,
+    web_bindings_relevant_settings_object_of_node_document,
 };
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::css::{
@@ -45,6 +45,7 @@ use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
 use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::environments::realm_execution_context_of_raw_settings_object;
 use crate::trusted_types::require_trusted_types_for_directive::does_sink_require_trusted_types;
 use crate::trusted_types::trusted_html::TrustedHTML;
 use crate::trusted_types::trusted_script::TrustedScript;
@@ -325,12 +326,14 @@ impl From<TrustedTypeOrDOMString> for TrustedTypeOrString {
 /// The relevant global object of the element's node document.
 pub(crate) fn relevant_global_object_of_node_document(this: &DomNode) -> Gc<Object> {
     // SAFETY: The node is live.
-    let global = unsafe {
-        web_bindings_relevant_global_object_of_node_document(core::ptr::from_ref(this.cell()).cast_mut().cast())
+    let settings_object = unsafe {
+        web_bindings_relevant_settings_object_of_node_document(core::ptr::from_ref(this.cell()).cast_mut().cast())
     };
-    let global = NonNull::new(global.cast::<Object>()).expect("a document has a relevant global object");
-    // SAFETY: LibWeb returns a live object.
-    unsafe { Gc::from_non_null(global) }
+    // SAFETY: LibWeb returns a live settings object.
+    unsafe { realm_execution_context_of_raw_settings_object(settings_object).as_ref() }
+        .realm()
+        .expect("a settings object has a realm")
+        .global_object()
 }
 
 /// Whether the CSP list of the relevant global object of the element's node document requires Trusted Types for the
@@ -670,11 +673,6 @@ pub(crate) struct ShadowRootInit {
     pub(crate) slot_assignment: SlotAssignmentMode,
 }
 
-/// https://w3c.github.io/pointerlock/#dom-pointerlockoptions
-pub(crate) struct PointerLockOptions {
-    pub(crate) unadjusted_movement: bool,
-}
-
 /// (boolean or ScrollIntoViewOptions), the argument of scrollIntoView().
 pub(crate) enum BooleanOrScrollIntoViewOptions {
     Boolean(bool),
@@ -777,11 +775,6 @@ unsafe extern "C" {
         result: *mut bool,
     ) -> bool;
     fn web_dom_element_request_fullscreen(element: *mut c_void, promise: *mut c_void);
-    fn web_dom_element_request_pointer_lock(
-        exception: *mut HookException,
-        element: *mut c_void,
-        unadjusted_movement: bool,
-    ) -> bool;
 }
 
 /// The object of the element, which is the cell of an interface implemented in Rust.
@@ -1118,17 +1111,11 @@ pub(crate) fn has_pointer_capture(this: &DomNode, cx: &mut CallContext, pointer_
 pub(crate) fn request_pointer_lock(
     this: &DomNode,
     cx: &mut CallContext,
-    options: PointerLockOptions,
-) -> WebIdlResult<WebIdlPromise> {
-    let mut exception = HookException::new();
-    // SAFETY: The slot holds no exception, and the node is a live element.
-    let completed =
-        unsafe { web_dom_element_request_pointer_lock(&raw mut exception, this.as_ptr(), options.unadjusted_movement) };
-    if !completed {
-        let exception = hook_exception(cx.vm(), &mut exception);
-        return Ok(create_rejected_promise_from_exception(cx.vm(), cx.realm(), exception));
-    }
-    Ok(create_resolved_promise(cx.vm(), cx.realm(), Value::UNDEFINED))
+    promise: WebIdlPromise,
+    options: crate::pointer_lock::pointer_lock_element_extensions::PointerLockOptions,
+) -> WebIdlResult<()> {
+    crate::pointer_lock::request_pointer_lock(cx.vm(), *this, promise, options.unadjusted_movement);
+    Ok(())
 }
 
 /// https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen

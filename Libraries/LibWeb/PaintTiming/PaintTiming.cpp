@@ -274,7 +274,8 @@ CSSPixelRect client_rect_of_box(Layout::Node const& node, Layout::RustFFI::FfiVi
 class PaintableChecker {
 public:
     explicit PaintableChecker(DOM::Document& document)
-        : m_read(document)
+        : m_document(document)
+        , m_read(document)
     {
         auto navigable = document.navigable();
         if (!navigable)
@@ -289,8 +290,6 @@ public:
         //     viewport, so client rects are offset by the viewport's scroll offset before they are compared with it.
         m_scrolling_area = Painting::scrollable_overflow_rect(*m_viewport);
         m_scroll_offset = navigable->viewport_scroll_offset();
-
-        m_viewport_mapping = Painting::viewport_mapping(document);
     }
 
     Layout::BegunRead const& read() const { return m_read; }
@@ -329,7 +328,7 @@ public:
         // - el's paintable bounding rect intersects with the scrolling area of the document.
         // https://w3c.github.io/paint-timing/#paintable-bounding-rect
         // 1. Let boundingRect be the result of running the getBoundingClientRect() on target.
-        auto bounding_rect = client_rect_of_box(node, m_viewport_mapping).translated(m_scroll_offset);
+        auto bounding_rect = client_rect_of_box(node, viewport_mapping()).translated(m_scroll_offset);
 
         // 2. Clip boundingRect with the document's scrolling area.
         // 3. Return boundingRect.
@@ -361,16 +360,27 @@ public:
         }
 
         // - el's paintable bounding rect intersects with the scrolling area of the document.
-        auto bounding_rect = client_rect_of_text_row(host, text_row, m_viewport_mapping).translated(m_scroll_offset);
+        auto bounding_rect = client_rect_of_text_row(host, text_row, viewport_mapping()).translated(m_scroll_offset);
         return bounding_rect.intersects(*m_scrolling_area);
     }
 
 private:
+    // OPTIMIZATION: Preparing the mapping brings the paint properties up to date, which a frame whose pending images
+    //               and text boxes all drop out before their rects are read does not need, so it is prepared at first
+    //               use. A frame that paints prepares them anyway, and the preparation done here stays current for it.
+    Layout::RustFFI::FfiViewportMapping const& viewport_mapping() const
+    {
+        if (!m_viewport_mapping.has_value())
+            m_viewport_mapping = Painting::viewport_mapping(*m_document);
+        return m_viewport_mapping.value();
+    }
+
+    GC::Ref<DOM::Document> m_document;
     Layout::ForcedReadScope m_read;
     Layout::Viewport const* m_viewport { nullptr };
     Optional<CSSPixelRect> m_scrolling_area;
     CSSPixelPoint m_scroll_offset;
-    Layout::RustFFI::FfiViewportMapping m_viewport_mapping {};
+    mutable Optional<Layout::RustFFI::FfiViewportMapping> m_viewport_mapping;
 };
 
 struct PaintedContent {
@@ -445,7 +455,7 @@ void process_an_image_that_finished_loading(DOM::Element& element, ImageRequestI
         return;
 
     // 3. Let now be the current high resolution time given element's relevant global object.
-    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element));
+    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element));
 
     // 4. Let record be a pending image record with element element, request imageRequest and loadTime now.
     // 5. Add record to root's images pending rendering.
@@ -524,7 +534,7 @@ void mark_paint_timing(DOM::Document& document)
     // 2. Let paintTimingInfo be a new paint timing info, whose rendering update end time is the current high
     //    resolution time given document's relevant global object.
     PaintTimingInfo paint_timing_info {
-        .rendering_update_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(document)),
+        .rendering_update_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)),
         .implementation_defined_presentation_time = {},
     };
 

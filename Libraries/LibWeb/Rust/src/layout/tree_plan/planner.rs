@@ -2395,6 +2395,19 @@ impl<'a> Planner<'a> {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
         };
+        // https://drafts.fxtf.org/css-masking/#ClipPathElement
+        // A clipPath's content is shape elements, text and use elements. Any other child, a container such as g
+        // included, gets no box and draws nothing into the clipping path. The clipPath that clips a clipPath has its
+        // box there too.
+        if self.tree.node(self.current_parent()).kind() == NodeKind::SVGClipBox
+            && type_facts & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT == 0
+            && self.engine.element_construction_facts(element)
+                & element_construction_fact::IS_SVG_CLIP_PATH_CONTENT_ELEMENT
+                == 0
+        {
+            self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
+            return;
+        }
         // NB: See plan_element_box_descendants(): a table-column-group keeps only its table-column children.
         if self.in_column_group_list && !(display.is_table_column() && box_facts & box_fact::TABLE_NON_ROOT != 0) {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
@@ -2533,9 +2546,18 @@ impl<'a> Planner<'a> {
             std::mem::replace(&mut self.in_unit_list, self.unit.is_some() && node == self.root_row);
         let has_assigned_nodes = engine.assigned_node_count(element) != 0;
         let shadow_root = engine.shadow_root_of(element);
-        let content_visibility_hidden = content_visibility == crate::css::css_enums::content_visibility::HIDDEN;
         let planned = self.tree.node(node);
         let (kind, flags, facts) = (planned.kind(), planned.flags(), planned.facts());
+        // https://drafts.csswg.org/css-contain-2/#content-visibility
+        // content-visibility applies to elements for which layout containment can apply, which an inline box is not. An
+        // inline fieldset is one, as it behaves as an inline-block, and so is any replaced box.
+        let content_visibility_hidden = content_visibility == crate::css::css_enums::content_visibility::HIDDEN
+            && self.tree.style_of(node).is_none_or(|style| {
+                crate::layout::node_facts::kind_is_replaced_box(kind)
+                    || crate::css::computed_value_views::containment_applies_to_principal_box(
+                        crate::layout::tree_builder::used_display_of_box(kind, flags, style.display()),
+                    )
+            });
         // https://drafts.csswg.org/css-tables-3/#fixup-algorithm
         // 1. Remove irrelevant boxes:
         // The following boxes are discarded as if they were display:none:
@@ -2689,6 +2711,20 @@ impl<'a> Planner<'a> {
             // NB: The box of an SVG resource a graphics element references is built again with the element's list.
             let in_unit_list = std::mem::take(&mut self.in_unit_list);
             self.plan_svg_resources(element, node, *svg_attributes);
+            self.in_unit_list = in_unit_list;
+        } else if self.engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
+            && let Some(clip_path) = self
+                .arena
+                .element_by_svg_reference(element, svg_attributes.clip_path_reference_atom)
+                .filter(|&resolved| {
+                    self.engine.element_adjustment_facts(resolved) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT
+                        != 0
+                })
+        {
+            // NB: A <clipPath> is clipped by the clipping path its own clip-path references.
+            //     https://drafts.fxtf.org/css-masking/#ClipPathElement
+            let in_unit_list = std::mem::take(&mut self.in_unit_list);
+            self.plan_svg_mask_or_clip_path(element, node, clip_path);
             self.in_unit_list = in_unit_list;
         }
         if can_have_children && !children_are_discarded && !self.has_svg_root && !plans_window {
@@ -3883,11 +3919,10 @@ impl<'a> Planner<'a> {
     fn has_unrendered_flat_tree_ancestor(&self, element: StyleNodeID) -> bool {
         let mut ancestor = self.arena.flat_tree_parent(element);
         while let Some(current) = ancestor {
-            if !self
-                .engine
-                .element_published_box_facts(current)
-                .is_some_and(|facts| !facts.display.is_none())
-            {
+            let Some(facts) = self.engine.element_published_box_facts(current) else {
+                return true;
+            };
+            if facts.display.is_none() || crate::layout::tree_builder::skips_contents(facts) {
                 return true;
             }
             ancestor = self.arena.flat_tree_parent(current);

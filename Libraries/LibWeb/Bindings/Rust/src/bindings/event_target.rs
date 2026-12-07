@@ -19,7 +19,7 @@ use crate::bindings::CallContext;
 use crate::bindings::callback::CallbackInterface;
 use crate::bindings::conversions::{CppInterface, window_proxy_cell};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{Interface, InterfaceCell, Ref, Wrappable, cell_from_abi, cell_into_abi};
 use crate::dom::event_handlers::{UncompiledEventHandler, event_handler_idl_attribute_value};
 use crate::webidl::callback_type::web_bindings_create_callback_with_context;
@@ -68,7 +68,7 @@ unsafe extern "C" {
         composed: bool,
         time_stamp: f64,
     ) -> *mut c_void;
-    fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
+    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
     fn web_bindings_set_has_pending_activity(
         settings_object: *mut c_void,
         event_target: *mut c_void,
@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn web_bindings_event_set_related_target(event: *mut c_void, related_target: *mut c_void);
     fn web_bindings_event_set_is_trusted(event: *mut c_void, is_trusted: bool);
     pub(crate) fn web_bindings_dispatch_event(target: *mut c_void, event: *mut c_void) -> bool;
+    fn web_bindings_event_stop_immediate_propagation(event: *mut c_void);
     fn web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(
         target: *mut c_void,
         event: *mut c_void,
@@ -117,7 +118,9 @@ unsafe extern "C" {
 /// created in the realm. https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
 pub(crate) fn current_high_resolution_time(realm: Gc<Realm>) -> f64 {
     // SAFETY: The realm and its global object are live.
-    unsafe { web_high_resolution_time_current_high_resolution_time(realm.global_object().as_ptr().cast()) }
+    unsafe {
+        web_high_resolution_time_current_high_resolution_time(relevant_settings_object(realm.global_object()).as_ptr())
+    }
 }
 
 /// The kind of a RustUIEvent, by which C++ tells mouse and pointer events apart, Bindings::RustUIEvent::Kind.
@@ -222,6 +225,7 @@ impl CppEventTarget {
             CppCell::from_raw(web_bindings_create_callback_with_context(
                 callback.as_ptr().cast(),
                 settings_object.as_ptr(),
+                false,
             ))
         };
         // SAFETY: The EventTarget and the callback are live, and the type is lent for the call.
@@ -496,6 +500,12 @@ impl CppEvent {
                 object.as_ptr(),
             ))
         }
+    }
+
+    /// Sets the event's stop propagation flag and stop immediate propagation flag.
+    pub(crate) fn stop_immediate_propagation(&self) {
+        // SAFETY: The event is live.
+        unsafe { web_bindings_event_stop_immediate_propagation(self.as_ptr()) };
     }
 
     /// https://dom.spec.whatwg.org/#canceled-flag

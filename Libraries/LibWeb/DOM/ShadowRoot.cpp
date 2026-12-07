@@ -25,7 +25,6 @@
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
@@ -70,6 +69,8 @@ void ShadowRoot::adopted_from(Document& old_document)
     // tree-scoped name lookups), so adoption has to move this shadow root to the new document's list.
     old_document.unregister_shadow_root({}, *this);
     document().register_shadow_root({}, *this);
+    // NB: Unlike a new root, this one may bring sheets along.
+    document().note_style_sheet_set_change();
     if (m_shadow_root_core.flags & RustFFI::SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT) {
         old_document.remove_shadow_root_needing_slot_assignment({}, *this);
         document().add_shadow_root_needing_slot_assignment({}, *this);
@@ -91,11 +92,6 @@ void ShadowRoot::set_style_node_id(CSS::StyleNodeID style_node_id)
     // the node that held it before left behind.
     if (auto* arena = document().layout_node_arena_if_created(); arena && style_node_id != 0)
         Layout::RustFFI::render_state_clear_layout_tree_update_marks(arena->host(), style_node_id.value());
-}
-
-GC::Ptr<Element> ShadowRoot::retargeted_pointer_lock_element() const
-{
-    return PointerLock::retargeted_element(const_cast<ShadowRoot&>(*this));
 }
 
 // https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
@@ -380,7 +376,7 @@ WebIDL::ExceptionOr<void> set_html_unsafe(DOM::ShadowRoot& shadow_root, Variant<
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot setHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_setHTMLUnsafe));
@@ -395,7 +391,7 @@ WebIDL::ExceptionOr<void> append_html_unsafe(DOM::ShadowRoot& shadow_root, Varia
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot appendHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_appendHTMLUnsafe));
@@ -410,7 +406,7 @@ WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::ShadowRoot& shadow_root, Vari
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot prependHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_prependHTMLUnsafe));

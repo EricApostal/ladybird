@@ -258,7 +258,7 @@ def write_dictionary_conversion(
     includes.add("LibJS/Runtime/VM.h")
     includes.add("LibJS/Runtime/Value.h")
     includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    includes.add("LibJS/Runtime/VM.h")
 
     parent_dictionary = context.dictionary_parent(dictionary)
 
@@ -301,7 +301,7 @@ JS::ThrowCompletionOr<{dictionary.name}> {converter_function_name(dictionary)}(J
             // 4. If jsMemberValue is not undefined, then:
             if (!js_member_value.is_undefined()) {{
                 // 1. Let idlMemberValue be the result of converting jsMemberValue to an IDL value whose type is the type member is declared to be of.
-                auto idl_member_value = TRY(WebIDL::throw_dom_exception_if_needed(*vm.current_realm(), [&] {{ return {conversion}; }}));
+                auto idl_member_value = TRY(JS::ThrowCompletionOr {{ {conversion} }});
 
                 // 2. Set idlDict[key] to idlMemberValue.
                 return idl_member_value;
@@ -585,7 +585,7 @@ def interface_to_idl_value(
         if (!{value_name}.is_object())
             return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface_like_type.name}");
 
-        if (auto* window_proxy = {interface_like_type.fully_qualified_name}::from_object({value_name}.as_object()))
+        if (auto* window_proxy = HTML::web_html_window_proxy_of_object(JS::HostABI::object_to_abi(&{value_name}.as_object())))
             return GC::Ref {{ *window_proxy }};
         return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface_like_type.name}");
     }}()"""
@@ -613,7 +613,7 @@ def callback_interface_to_idl_value(
     includes.add("LibJS/Runtime/Error.h")
     includes.add("LibJS/Runtime/Value.h")
     includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    includes.add("LibJS/Runtime/VM.h")
     includes.add("LibWeb/HTML/Scripting/Environments.h")
     includes.add("LibWeb/WebIDL/CallbackType.h")
     includes.add(implementation_header_for_interface(interface))
@@ -777,7 +777,7 @@ def sequence_to_idl_value(
     includes.add("LibJS/Runtime/Iterator.h")
     includes.add("LibJS/Runtime/Value.h")
     includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    includes.add("LibJS/Runtime/VM.h")
 
     element_type = sequence_type.parameters[0]
     element_cpp_type = cpp_type_for_idl_type_details(element_type, context)
@@ -812,7 +812,7 @@ def create_sequence_from_iterable(
     includes.add("LibJS/Runtime/Iterator.h")
     includes.add("LibJS/Runtime/Value.h")
     includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    includes.add("LibJS/Runtime/VM.h")
 
     element_type = sequence_type.parameters[0]
     element_cpp_type = cpp_type_for_idl_type_details(element_type, context)
@@ -837,7 +837,7 @@ def create_sequence_from_iterable(
 
             // 3. Initialize Si to the result of converting next to an IDL value of type T.
             auto next_value = next.release_value();
-            auto sequence_item = TRY(WebIDL::throw_dom_exception_if_needed(*vm.current_realm(), [&] {{ return {to_idl_value_from_type(element_type, identifier, {}, "next_value", includes, context)}; }}));
+            auto sequence_item = TRY(JS::ThrowCompletionOr {{ {to_idl_value_from_type(element_type, identifier, {}, "next_value", includes, context)} }});
 
             // 4. Set i to i + 1.
             sequence.append(sequence_item);
@@ -1000,7 +1000,7 @@ def union_to_idl_value(
             includes.add(interface_like_type.implementation_header)
             if interface_like_type.name == "WindowProxy":
                 append(f"""
-                if (auto* window_proxy = {platform_object_cpp_type}::from_object(object))
+                if (auto* window_proxy = HTML::web_html_window_proxy_of_object(JS::HostABI::object_to_abi(&object)))
                     return {variant_type} {{ GC::Ref {{ *window_proxy }} }};
 """)
                 continue

@@ -49,12 +49,7 @@ namespace Web::Bindings {
 
 class WrapperWorld;
 
-WEB_API HTML::Window* window_from_global_object(JS::Object&);
-WEB_API HTML::Window const* window_from_global_object(JS::Object const&);
-WEB_API JS::HostObject& platform_object_for_window(HTML::Window&, JS::Realm&);
 WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&);
-WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&, JS::Realm&);
-WEB_API JS::Value window_named_item_value(JS::Realm&, HTML::Window const&, Utf16FlyString const&);
 
 }
 
@@ -83,6 +78,14 @@ struct SpecifierResolution {
     bool specifier_is_null_or_url_like_that_is_special { false };
 };
 
+// The kind of a named item of a Window or a Document that C++ hands the Rust bindings, see
+// Bindings/Rust/src/html/named_items.rs.
+enum class NamedItemKind : u8 {
+    None,
+    WindowProxy,
+    Wrappable,
+};
+
 class WEB_API AK_COMPACT_EMPTY_BASES Window final
     : public DOM::EventTarget
     , public GlobalEventHandlers
@@ -91,7 +94,6 @@ class WEB_API AK_COMPACT_EMPTY_BASES Window final
     GC_DECLARE_ALLOCATOR(Window);
 
     friend WebIDL::ExceptionOr<void> Bindings::initialize_window_web_interfaces(Window&);
-    friend WebIDL::ExceptionOr<void> Bindings::initialize_window_web_interfaces(Window&, JS::Realm&);
 
 public:
     [[nodiscard]] static GC::Ref<Window> create();

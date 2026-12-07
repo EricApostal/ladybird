@@ -150,6 +150,8 @@ pub(crate) mod html_base_element;
 #[cfg(not(test))]
 pub(crate) mod html_button_element;
 #[cfg(not(test))]
+pub(crate) mod html_canvas_element;
+#[cfg(not(test))]
 pub(crate) mod html_data_list_element;
 #[cfg(not(test))]
 pub(crate) mod html_dialog_element;
@@ -228,11 +230,15 @@ pub(crate) mod image_bitmap;
 #[cfg(not(test))]
 pub(crate) mod image_bitmap_rendering_context;
 #[cfg(not(test))]
+pub(crate) mod image_bitmap_rendering_context_settings;
+#[cfg(not(test))]
 pub(crate) mod image_data;
 #[cfg(not(test))]
 pub(crate) mod import_map;
 #[cfg(not(test))]
 pub(crate) mod import_meta;
+#[cfg(not(test))]
+pub(crate) mod javascript_tokens;
 #[cfg(not(test))]
 pub(crate) mod location;
 #[cfg(not(test))]
@@ -255,6 +261,8 @@ pub(crate) mod mime_type;
 pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod module_loading;
+#[cfg(not(test))]
+pub(crate) mod named_items;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
@@ -286,6 +294,8 @@ pub(crate) mod numbers;
 #[cfg(not(test))]
 pub(crate) mod offscreen_canvas;
 #[cfg(not(test))]
+pub(crate) mod offscreen_canvas_base;
+#[cfg(not(test))]
 pub(crate) mod offscreen_canvas_rendering_context2d;
 #[cfg(not(test))]
 pub(crate) mod page_swap_event;
@@ -315,6 +325,14 @@ pub(crate) mod running_scripts;
 pub(crate) mod sanitizer;
 #[cfg(not(test))]
 pub(crate) mod sanitizer_configuration;
+#[cfg(not(test))]
+pub(crate) mod script_compilation;
+#[cfg(not(test))]
+pub(crate) mod script_interrupter;
+#[cfg(not(test))]
+pub(crate) mod script_registry;
+#[cfg(not(test))]
+pub(crate) mod scripts;
 #[cfg(not(test))]
 pub(crate) mod session_history_entry;
 #[cfg(not(test))]
@@ -369,6 +387,8 @@ pub(crate) mod window_or_worker_global_scope;
 pub(crate) mod window_proxy;
 #[cfg(not(test))]
 pub(crate) mod worker;
+#[cfg(not(test))]
+pub(crate) mod worker_debug_console_client;
 #[cfg(not(test))]
 pub(crate) mod worker_global_scope;
 #[cfg(not(test))]

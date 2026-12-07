@@ -33,7 +33,7 @@ add_dependencies(requestserver_service-test AK LibUnicode LibURL)
 
 add_executable(RequestServer main.cpp)
 if (LINUX)
-    target_sources(RequestServer PRIVATE SandboxLinux.cpp)
+    target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp)
 elseif (APPLE AND NOT IOS)
     target_sources(RequestServer PRIVATE SandboxMacOS.cpp)
 elseif (ANDROID)

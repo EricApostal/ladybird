@@ -41,8 +41,8 @@ public:
     //     enough memory for it.
     using FontFaceSource = Variant<Utf16String, ErrorOr<ByteBuffer>>;
 
-    [[nodiscard]] static GC::Ref<FontFace> create_for_constructor(JS::Object&, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors);
-    [[nodiscard]] static NonnullRefPtr<FontFaceState> create_css_connected(JS::Realm&, u64 rule_identity, StyleSheetState&);
+    [[nodiscard]] static GC::Ref<FontFace> create_for_constructor(HTML::EnvironmentSettingsObject&, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors);
+    [[nodiscard]] static NonnullRefPtr<FontFaceState> create_css_connected(HTML::EnvironmentSettingsObject&, u64 rule_identity, StyleSheetState&);
     ~FontFaceState();
     FontFace& cssom_font_face() const;
     void visit_edges(GC::Cell::Visitor&);
@@ -125,7 +125,6 @@ public:
 private:
     explicit FontFaceState(GC::Ref<HTML::EnvironmentSettingsObject>);
 
-    JS::Object& task_global_object() const;
     void reject_status_promise(WebIDL::Exception);
     void did_load(RefPtr<Gfx::Typeface const>);
     void did_finish_loading_in_containing_sets(bool succeeded);

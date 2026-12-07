@@ -42,12 +42,21 @@ interface Internals {
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
     unsigned long long discardDecodedImageFrames();
+    // The size of the frame an image element is shown with, as "<width>x<height>", or the empty string if it has none.
+    DOMString decodedImageFrameSize(Element image);
+    // How long an image is drawn smaller than its frame before it is decoded smaller, where zero decodes it smaller
+    // right away. The next test has the default again.
+    undefined setDelayBeforeDecodingImagesSmaller(unsigned long milliseconds);
     // Clears a named environment binding and forces its current cell to be treated as garbage.
     // This does not work for values stored only in optimized locals or registers.
-    undefined markAsGarbage(DOMString variableName);
+    [ImplementedIn=Rust] undefined markAsGarbage(DOMString variableName);
     [ImplementedIn=Rust] boolean wrapperIsPreserved(object object);
+    // Runs the script in the realm that the window of this document has in the world of the given name, which is a
+    // world other than the main one, as that of a browser extension, made on first use. Returns the completion value
+    // of the script as it is, or throws what the script throws.
+    [ImplementedIn=Rust] any evaluateInWorld(DOMString worldName, DOMString source);
     // Asks the global of the given document, or else the global of the object's realm.
-    boolean hasPendingActivity(object object, optional Document document);
+    [ImplementedIn=Rust] boolean hasPendingActivity(object object, optional Document document);
     unsigned long long messagePortPendingOutgoingMessageCount(MessagePort port);
     // Whether the collection holds the elements it collected, which a mutation that may change them discards.
     boolean htmlCollectionHasValidCache(HTMLCollection collection);
@@ -61,6 +70,8 @@ interface Internals {
     [ImplementedIn=Rust] object? takeContextMenuRequest();
     // Selects the word at the point for a dictionary lookup, as a long press or a Look Up tap does on macOS.
     boolean selectWordForDictionaryLookup(double x, double y);
+    // Copies the image of the image context menu, as the menu's Copy Image item does.
+    undefined copyContextMenuImage();
     // Enters or exits Picture-in-Picture for the media context menu's video, as the menu's item does.
     undefined toggleMediaContextMenuPictureInPicture();
     // Sets the playback rate of the media context menu's element, as the menu's speed slider does.
@@ -173,7 +184,7 @@ interface Internals {
     DOMString devtoolsLoggedProperties(unsigned long long objectId);
     [ImplementedIn=Rust] DOMString devtoolsLogTable(object tableData);
     // Whether errors keep long stack traces, as they do while a DevTools client or a WebDriver BiDi session is attached.
-    undefined setLongStackTracesEnabled(boolean enabled);
+    [ImplementedIn=Rust] undefined setLongStackTracesEnabled(boolean enabled);
     sequence<DOMString>? completeConsoleInput(DOMString input);
 
     // Drive marked/preedit-text composition via the same path platform input methods use. setMarkedTextFromInputMethod
@@ -215,12 +226,15 @@ interface Internals {
 
     boolean setHttpMemoryCacheEnabled(boolean enabled);
     // Whether two functions run the same compiled code, which compiles them if they did not run yet.
-    boolean functionsShareCode(any a, any b);
+    [ImplementedIn=Rust] boolean functionsShareCode(any a, any b);
     // Whether a classic script from the given URL is in the compiled script cache for this window's partition.
     boolean compiledScriptCacheContains(DOMString url);
     boolean setDiskCacheEnabledForNavigations(boolean enabled);
     undefined simulateRequestServerConnectionLoss();
     undefined simulateWorkerRequestServerConnectionLoss();
+    undefined terminateServiceWorker(ServiceWorker worker);
+    undefined killServiceWorkerProcess(ServiceWorker worker);
+    undefined reloadStoredServiceWorkerRegistrations();
     undefined sendBadIpcMessageForTesting(DOMString kind);
     undefined setContentBlockers(DOMString patterns);
     undefined setSiteCompatibilityData(DOMString source);
@@ -320,7 +334,7 @@ interface Internals {
     // The URLs of the documents this process has not collected yet, whether or not they are still displayed.
     sequence<USVString> documentsInThisProcess();
     // Whether the object lives in the realm of a window whose document has been destroyed, which the object keeps alive.
-    boolean isInRealmOfDestroyedDocument(object object);
+    [ImplementedIn=Rust] boolean isInRealmOfDestroyedDocument(object object);
     // Closes this tab as the browser's close button does when it has no beforeunload check to run.
     undefined closeTabThroughUIProcess();
     // Stops loading and reloads as the browser's Stop and Reload buttons do.
@@ -546,8 +560,8 @@ interface Internals {
     // hidden for the grace period, and that grace period, both in milliseconds (60000 ms and 300000 ms by default).
     undefined setHiddenDocumentIntensiveTimerThrottling(double wakeUpInterval, double gracePeriodOnceLoaded, double gracePeriodWhileLoading);
     // Returns how many timers are armed on the given window (a Window or WindowProxy object).
-    unsigned long long activeTimerCount(object window);
-    sequence<long> activeTimerIds(object window);
+    [ImplementedIn=Rust] unsigned long long activeTimerCount(object window);
+    [ImplementedIn=Rust] sequence<long> activeTimerIds(object window);
     // Returns how many tasks sit in the main thread event loop's task queue, runnable or not.
     unsigned long long taskQueueLength();
     DOMString canvasColorScheme();
@@ -559,9 +573,9 @@ interface Internals {
     boolean mediaElementIsPlayingAudio(HTMLMediaElement element);
     [ImplementedIn=Rust] any activeMediaSessionState();
     [ImplementedIn=Rust] any nowPlayingStateForTesting();
-    undefined triggerNowPlayingActionForTesting(MediaSessionAction action, optional object? details = null);
+    undefined triggerNowPlayingActionForTesting(MediaSessionAction action, optional InternalMediaSessionActionDetails details = {});
     Promise<undefined> waitForMediaSessionArtwork();
-    undefined triggerMediaSessionAction(MediaSessionAction action, optional object? details = null);
+    undefined triggerMediaSessionAction(MediaSessionAction action, optional InternalMediaSessionActionDetails details = {});
     boolean documentIsPlayingAudio(Document document);
     // Whether the UI process shows this window's tab as playing audio: while the AudioServer has recently heard the tab,
     // and for a while after.
@@ -631,6 +645,13 @@ dictionary LayoutTraceOptions {
     boolean treeBuilds = false;
 };
 
+// The members of a MediaSessionActionDetails that a media session action passes on.
+dictionary InternalMediaSessionActionDetails {
+    double seekOffset;
+    double seekTime;
+    boolean fastSeek;
+};
+
 // How many wheel ticks a wheel step amounts to on each axis. By default, they are counted from the pixel delta.
 dictionary WheelTicks {
     double x;
@@ -659,4 +680,11 @@ dictionary MouseEventThroughUIProcessOptions {
     unsigned short buttons;
     unsigned short modifiers = 0;
     unsigned short clickCount = 1;
+    // How far the pointer moved, in CSS pixels, as a UI that has the pointer locked tells of it.
+    LockedPointerMovement lockedPointerMovement;
+};
+
+dictionary LockedPointerMovement {
+    double x = 0;
+    double y = 0;
 };

@@ -2023,6 +2023,8 @@ impl<'pass> BlockFormattingContext<'pass> {
             },
             block_alignment: AxisEdge::Start,
             alignment_derives_from_own_computed_values: false,
+            inline_safe_fallback: None,
+            block_safe_fallback: None,
         };
         formatting_context::register_contained_abspos_child(
             &self.run.pass,
@@ -5063,6 +5065,8 @@ impl<'pass> BlockFormattingContext<'pass> {
                     } else {
                         geometry::PackedOptionalCssPixels::from(None)
                     },
+                    table_ignores_specified_block_size: is_table_formatting_context
+                        && input.sizing.table_ignores_specified_block_size,
                     forced_table_box_border_box_inline_size: if is_table_formatting_context {
                         input.sizing.forced_table_box_border_box_inline_size
                     } else {
@@ -8575,7 +8579,18 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.outside_marker_line_box_block_size_of_root
                 .set(children_summary.outside_marker_line_box_block_size);
         }
-        let baselines = children_summary.baselines;
+        let mut baselines = children_summary.baselines;
+        // NB: The box that holds the editable text of a text input has no text in it before the input has a value. It
+        //     has the baselines of the one empty line that text would make, which the input takes its own from.
+        if baselines.first.is_none() && root_facts.produces_line_box_fragment_when_empty() {
+            let style = self.style(self.run.box_);
+            let baseline = line_builder::LineBuilder::baseline_for_style(style, style.line_height());
+            baselines = DerivedBaselines {
+                first: Some(baseline),
+                last: Some(baseline),
+                inline_alignment: Some(baseline),
+            };
+        }
         self.record_derived_baselines_of_root_box(baselines);
 
         // Fieldsets without a rendered legend skip collapsed margin assignment.

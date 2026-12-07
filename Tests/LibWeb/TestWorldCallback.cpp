@@ -18,12 +18,13 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 static void install_test_host_defined(JS::Realm& realm, Web::Bindings::WrapperWorld::Type world_type, JS::Realm& principal_realm)
 {
     auto wrapper_world = realm.heap().allocate<Web::Bindings::WrapperWorld>(world_type);
-    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, principal_realm));
+    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, Web::Bindings::host_defined_of(principal_realm).principal_host_defined()));
 }
 
 // A realm with an ordinary global object, as the realm of an extension world.
@@ -51,13 +52,13 @@ TEST_CASE(extension_world_callback_uses_principal_settings_object)
 
     auto callback_function = JS::NativeFunction::create(extension_realm, [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> { return JS::js_undefined(); }, 0);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
+    auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, Web::HTML::principal_realm_settings_object(extension_realm));
     EXPECT(callback->callback_context.ptr() == &principal_settings);
 
     auto* popped_extension_execution_context = vm.pop_execution_context();
     EXPECT(popped_extension_execution_context == extension_execution_context.ptr());
     auto* popped_principal_execution_context = vm.pop_execution_context();
-    EXPECT(popped_principal_execution_context == &principal_settings.realm_execution_context());
+    EXPECT(popped_principal_execution_context->realm().ptr() == principal_realm.ptr());
 }
 
 TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
@@ -91,7 +92,7 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 
         return JS::js_undefined(); }), 1);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
+    auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, Web::HTML::principal_realm_settings_object(extension_realm));
     EXPECT(callback->callback_context.ptr() == &principal_settings);
     auto listener = Web::DOM::IDLEventListener::create(*callback);
     event_target->add_event_listener("world-callback-test"_utf16_fly_string, listener, {});
@@ -103,5 +104,5 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
     auto* popped_extension_execution_context = vm.pop_execution_context();
     EXPECT(popped_extension_execution_context == extension_execution_context.ptr());
     auto* popped_principal_execution_context = vm.pop_execution_context();
-    EXPECT(popped_principal_execution_context == &principal_settings.realm_execution_context());
+    EXPECT(popped_principal_execution_context->realm().ptr() == principal_realm.ptr());
 }

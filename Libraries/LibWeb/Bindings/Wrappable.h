@@ -12,10 +12,10 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Value.h>
@@ -63,10 +63,6 @@ decltype(auto) invoke_first_available_static(FirstCall&& first_call, SecondCall&
 // Wrapper identity is keyed by the caller's WrapperWorld.
 WEB_API GC::Ref<JS::HostObject> create_wrapper_for_wrappable(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
 
-// Preserves the wrapper, as script made its identity outlive the references to it: it lives as long as its wrappable
-// from now on. Defined in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
-extern "C" void web_bindings_preserve_identity_of_platform_object(JSObject* wrapper);
-
 // What C++ asks of the wrapper of a wrappable in the main world, which the Rust bindings own, see
 // Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
@@ -80,7 +76,6 @@ JSCompletion web_bindings_set_prototype_of_main_world_wrapper(Wrappable*, JSObje
 #    define WEB_WRAPPABLE(class_, base_class)                                               \
         GC_CELL(class_, base_class)                                                         \
     public:                                                                                 \
-        using Base::initialize;                                                             \
         static constexpr auto s_interface_name = Bindings::InterfaceName::class_;           \
         virtual Bindings::InterfaceName interface_name() const override                     \
         {                                                                                   \
@@ -106,14 +101,13 @@ JSCompletion web_bindings_set_prototype_of_main_world_wrapper(Wrappable*, JSObje
 #ifndef WEB_NON_IDL_WRAPPABLE
 #    define WEB_NON_IDL_WRAPPABLE(class_, base_class) \
         GC_CELL(class_, base_class)                   \
-    public:                                           \
-        using Base::initialize;
+    public:
 #endif
 
 // Base class for internal implementation objects that can be reflected into JS
 // by a wrapper, a host object that holds the implementation object in its wrappable slot.
-class WEB_API Wrappable : public JS::Cell {
-    GC_CELL(Wrappable, JS::Cell);
+class WEB_API Wrappable : public GC::Cell {
+    GC_CELL(Wrappable, GC::Cell);
 
 public:
     using JSValueConversionIsForbidden = void;
@@ -244,13 +238,10 @@ extern "C" JS::Object* web_bindings_wrap(void* realm, Wrappable* wrappable);
 // The same, for the code outside of LibWeb, which cannot call the Rust bindings directly on every platform.
 WEB_API JS::Object& wrap(JS::Realm&, Wrappable&);
 
-// Give the new wrapper of an object of an interface implemented in C++ the prototype of its construction, from the
-// prototype that the Rust bindings found, or else from the new target of an [HTMLConstructor]. Defined in
-// Libraries/LibWeb/Bindings/Rust/src/bindings/interface.rs.
-extern "C" JSCompletion web_bindings_set_prototype_of_constructed_wrapper(JSObject* wrapper, JSObject* prototype, u16 interface_name);
+// Give the new wrapper of an object of an interface implemented in C++ the prototype of its construction, from the new
+// target of an [HTMLConstructor]. Defined in Libraries/LibWeb/Bindings/Rust/src/bindings/interface.rs.
 extern "C" JSCompletion web_bindings_set_prototype_from_new_target(JSObject* wrapper, JSObject* new_target, u16 interface_name);
 
-WEB_API void cache_global_object_wrapper(JS::Realm&);
 WEB_API Wrappable* wrappable_impl_from(JS::Object*);
 WEB_API Wrappable const* wrappable_impl_from(JS::Object const*);
 

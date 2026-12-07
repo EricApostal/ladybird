@@ -53,10 +53,12 @@
 
 namespace Web::Bindings {
 
+// Defined in Libraries/LibWeb/Bindings/Rust/src/bindings/callback.rs.
+extern "C" HTML::Window* web_bindings_callback_associated_window(WebIDL::CallbackType&);
+
 HTML::Window* window_from_callback(WebIDL::CallbackType& callback)
 {
-    auto& realm = callback.associated_realm();
-    return HTML::window_from_global_object(realm.global_object());
+    return web_bindings_callback_associated_window(callback);
 }
 
 }
@@ -880,6 +882,16 @@ bool EventTarget::has_event_listener(Utf16FlyString const& type) const
     if (!may_have_event_listener(event_type_summary_bit(type)))
         return false;
     return any_of(event_listeners(), [&type](auto const& listener) { return listener->type == type; });
+}
+
+Vector<Utf16FlyString> EventTarget::event_types_of_event_listeners() const
+{
+    Vector<Utf16FlyString> types;
+    for (auto const& listener : event_listeners()) {
+        if (!types.contains_slow(listener->type))
+            types.append(listener->type);
+    }
+    return types;
 }
 
 bool EventTarget::has_blocking_wheel_event_listener() const

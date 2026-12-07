@@ -258,6 +258,9 @@ bool FormAssociatedTextControlElement::selection_applies() const
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
 WebIDL::ExceptionOr<void> FormAssociatedTextControlElement::set_range_text(Utf16View replacement, WebIDL::UnsignedLong start, WebIDL::UnsignedLong end, Bindings::SelectionMode selection_mode, SelectionSource selection_source)
 {
+    // NB: The steps write the new value into the text node that shows it.
+    if (!replacement.is_empty())
+        ensure_text_node();
     if (!DOM::RustFFI::rust_html_text_control_set_range_text(&text_control_to_html_element(), Utf16String::from_utf16(replacement).into_raw(), start, end, static_cast<DOM::RustFFI::SelectionMode>(selection_mode), static_cast<DOM::RustFFI::SelectionSource>(selection_source)))
         return WebIDL::IndexSizeError::create("The start argument must be less than or equal to the end argument"_utf16);
     return {};
@@ -301,7 +304,7 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
                 auto select_event = DOM::Event::create(
                     EventNames::select,
                     { .bubbles = true },
-                    HighResolutionTime::current_high_resolution_time(relevant_global_object(html_element)));
+                    HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(html_element)));
                 static_cast<DOM::EventTarget*>(&html_element)->dispatch_event(select_event);
             }));
         }
@@ -374,7 +377,7 @@ void FormAssociatedTextControlElement::set_line_move_inline_coordinate(Optional<
 
 void FormAssociatedTextControlElement::handle_insert(Utf16FlyString const& input_type, Utf16View data)
 {
-    auto text_node = form_associated_element_to_text_node();
+    auto text_node = ensure_text_node();
     if (!text_node || !static_cast<FormAssociatedElement&>(text_control_to_html_element()).is_mutable())
         return;
 

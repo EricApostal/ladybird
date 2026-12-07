@@ -112,23 +112,41 @@ class WEBVIEW_API FetchController
 public:
     struct FetchAlgorithms {
         // https://fetch.spec.whatwg.org/#process-response
-        // Runs for each response, including a manual redirect, which the navigation answers with
-        // process_the_next_manual_redirect(), accept_redirect_as_final() or abandon_redirect().
+        // Runs for each response, including a manual redirect that the fetch's owner processes, which it answers
+        // with process_the_next_manual_redirect(), accept_redirect_as_final() or abandon_redirect().
         Function<void(NonnullRefPtr<Web::Fetch::Infrastructure::Response const>, Web::Fetch::Engine::LocalBodyPresentation)> process_response;
         // A violation of a policy that main fetch checks the request or its response against.
         Function<void(Web::ContentSecurityPolicy::RequestViolation)> on_violation;
         Function<void(Web::Fetch::Engine::Event::TransportActivity const&)> on_transport_activity;
+        // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+        Function<void(NonnullRefPtr<Web::Fetch::Infrastructure::Request>, Function<void(RefPtr<Web::Fetch::Infrastructure::Response>)>)> handle_fetch {};
+    };
+
+    // Where the body of an HTTP(S) response goes: it stays in RequestServer for a document or download to adopt, or it
+    // is delivered to the Hub.
+    enum class ResponseBody : u8 {
+        LeftInRequestServer,
+        Delivered,
+    };
+
+    enum class ManualRedirects : u8 {
+        Processed,
+        NotProcessed,
     };
 
     ~FetchController();
 
-    friend WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchAlgorithms);
+    friend WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, ResponseBody, ManualRedirects, FetchAlgorithms);
 
     Web::Fetch::Infrastructure::FetchTimingInfo const& timing_info() const { return m_fetch_params->timing_info(); }
     Optional<Web::FileAPI::SerializedBlobURLEntry> const& blob_url_entry() const { return m_fetch_params->blob_url_entry(); }
 
     // What the process populating the navigation's document reports the response's completion to WebDriver BiDi with.
     JsonValue webdriver_bidi_network_response(Web::Fetch::Infrastructure::Response const&);
+
+    // Reports the response's completion to WebDriver BiDi. The owner of a fetch whose response body is delivered calls
+    // this once it has read the body to its end.
+    void did_read_response_body(Web::Fetch::Infrastructure::Response const&);
 
     void process_the_next_manual_redirect();
     void accept_redirect_as_final();
@@ -156,6 +174,6 @@ private:
 };
 
 // https://fetch.spec.whatwg.org/#concept-fetch
-WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchController::FetchAlgorithms);
+WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchController::ResponseBody, FetchController::ManualRedirects, FetchController::FetchAlgorithms);
 
 }

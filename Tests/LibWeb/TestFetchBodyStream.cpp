@@ -98,7 +98,7 @@ struct BodyStreamHarness {
     void create_stream(FetchByteChannel::Watermarks watermarks = { .low = 16, .high = 64 })
     {
         channel = FetchByteChannel::create(watermarks, adopt_ref(*new IgnoringProducerSink));
-        body = Web::Fetch::Fetching::create_body_from_channel(*realm, fetch_controller, *channel);
+        body = Web::Fetch::Fetching::create_body_from_channel(Web::Streams::ReadableStream::create(Web::HTML::principal_realm_settings_object(*realm)), fetch_controller, *channel);
         stream = body->stream();
     }
 
@@ -250,7 +250,7 @@ TEST_CASE(bytes_reach_a_stream_while_the_event_loop_is_paused)
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     harness.fetch_controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
     harness.fetch_params = create_sync_xhr_fetch_params(*harness.fetch_controller);
     auto pause = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
@@ -448,7 +448,7 @@ TEST_CASE(a_body_over_bytes_sniffs_at_once)
     auto& heap = harness.realm->heap();
 
     auto bytes = make_bytes(2000, 0);
-    auto body = Body::create_over_bytes(*harness.realm, bytes);
+    auto body = Body::create_over_bytes(Web::Streams::ReadableStream::create(Web::HTML::principal_realm_settings_object(*harness.realm)), bytes);
     auto sniff_bytes = body->sniff_bytes_if_available();
     EXPECT(sniff_bytes.has_value());
     EXPECT_EQ(sniff_bytes->bytes, bytes.bytes().trim(MAX_SNIFF_BYTES));
@@ -514,7 +514,7 @@ TEST_CASE(the_end_of_a_body_runs_only_the_steps_awaited_for_its_delivery)
     install_font_plugin();
     BodyStreamHarness harness;
     auto& heap = harness.realm->heap();
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     auto controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
 
     // A later delivery's steps replace an earlier delivery's, and run once, given the body's end time.
@@ -569,7 +569,7 @@ TEST_CASE(a_body_records_its_sizes_in_its_response_before_its_end_reaches_the_ag
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     auto controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
     auto fetch_params = create_sync_xhr_fetch_params(*controller);
     auto response = Response::create();
@@ -603,7 +603,7 @@ TEST_CASE(cancelling_an_incremental_read_from_outside_any_script_closes_the_stre
     {
         Web::HTML::TemporaryExecutionContext execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         auto channel = FetchByteChannel::create({ .low = 16, .high = 64 }, adopt_ref(*new IgnoringProducerSink));
-        auto body = Web::Fetch::Fetching::create_body_from_channel(realm, nullptr, *channel);
+        auto body = Web::Fetch::Fetching::create_body_from_channel(Web::Streams::ReadableStream::create(Web::HTML::principal_realm_settings_object(realm)), nullptr, *channel);
         stream = body->stream();
         reader = MUST(stream->get_a_reader());
     }

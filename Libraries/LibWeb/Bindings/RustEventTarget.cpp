@@ -173,7 +173,7 @@ bool web_bindings_has_event_listener(DOM::EventTarget*, ReadonlyBytes type);
 bool web_bindings_has_event_listeners(DOM::EventTarget*);
 WebIDL::CallbackType* web_bindings_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, DOM::UncompiledEventHandler*);
 void web_bindings_set_event_handler_attribute(RustEventTarget*, ReadonlyBytes name, JSObject* value);
-void* web_bindings_create_callback_function(JSObject* callable, bool returns_promise);
+WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context, bool returns_promise);
 void web_bindings_add_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget*, ReadonlyBytes type, WebIDL::CallbackType*);
 DOM::Event* web_bindings_create_event(ReadonlyBytes type, bool bubbles, bool cancelable, bool composed, HighResolutionTime::DOMHighResTimeStamp time_stamp);
@@ -187,6 +187,7 @@ void web_bindings_event_set_target(DOM::Event*, DOM::EventTarget* target);
 DOM::EventTarget* web_bindings_event_related_target(DOM::Event*);
 void web_bindings_event_set_related_target(DOM::Event*, Wrappable* related_target);
 void web_bindings_event_set_is_trusted(DOM::Event*, bool is_trusted);
+void web_bindings_event_stop_immediate_propagation(DOM::Event*);
 bool web_bindings_dispatch_event(DOM::EventTarget*, DOM::Event*);
 bool web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(DOM::EventTarget*, DOM::Event*);
 bool web_bindings_event_canceled(DOM::Event*);
@@ -239,7 +240,7 @@ void web_bindings_set_event_handler_attribute(RustEventTarget* event_target, Rea
 {
     GC::Ptr<WebIDL::CallbackType> callback;
     if (value)
-        callback = static_cast<WebIDL::CallbackType*>(web_bindings_create_callback_function(value, false));
+        callback = web_bindings_create_callback_with_context(value, &HTML::incumbent_settings_object(), false);
     event_target->set_event_handler_attribute(Utf16FlyString::from_utf8_without_validation(name), callback);
 }
 
@@ -319,6 +320,11 @@ void web_bindings_event_set_is_trusted(DOM::Event* event, bool is_trusted)
     event->set_is_trusted(is_trusted);
 }
 
+void web_bindings_event_stop_immediate_propagation(DOM::Event* event)
+{
+    event->stop_immediate_propagation();
+}
+
 bool web_bindings_dispatch_event(DOM::EventTarget* target, DOM::Event* event)
 {
     return target->dispatch_event(*event);
@@ -382,7 +388,7 @@ extern "C" {
 
 DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy&);
 DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::WindowProxy&, HTML::RemoteWindow** remote_window);
-void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
+void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, WebIDL::CallbackType* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
 }
 
 DOM::EventTarget* web_bindings_window_of_window_proxy(HTML::WindowProxy& window_proxy)
@@ -400,17 +406,11 @@ DOM::EventTarget* web_bindings_window_or_remote_window_of_window_proxy(HTML::Win
     return window_proxy.window().ptr();
 }
 
-void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
+void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, WebIDL::CallbackType* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
 {
-    // NB: This makes the IDL callback interface type value of the callback that the bindings converted the callback
-    //     argument to, with the incumbent settings object as its callback context, which is the one that was incumbent
-    //     then.
-    //     https://webidl.spec.whatwg.org/#js-callback-interface
-    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_settings_object());
-
     auto listener = GC::Heap::the().allocate<DOM::DOMEventListener>();
     listener->type = Utf16FlyString::from_raw(static_cast<FlatPtr>(type));
-    listener->callback = DOM::IDLEventListener::create(callback_type);
+    listener->callback = DOM::IDLEventListener::create(*callback);
     listener->signal = signal;
     listener->set_capture(capture);
     listener->set_passive(passive);

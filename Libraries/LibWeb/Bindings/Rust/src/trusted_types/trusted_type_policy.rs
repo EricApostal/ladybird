@@ -22,6 +22,7 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, cell_into_abi, create_dictionary_object, wrap};
+use crate::bindings::pending_exception::set_pending_exception;
 use crate::bindings::services::web_bindings_a_require_trusted_types_for_directive_was_made;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::element::relevant_global_object_of_node_document;
@@ -840,7 +841,8 @@ pub(crate) fn element_interface(local_name: &Utf16String, element_ns: Option<&Ut
     }
 }
 
-/// What a Rust export of the algorithms tells C++: a string, a thrown value, or the message of a TypeError.
+/// What a Rust export of the algorithms tells C++: a string, that a thrown value is pending, or the message of a
+/// TypeError.
 #[repr(u8)]
 enum AlgorithmResultAbi {
     Normal = 0,
@@ -848,15 +850,15 @@ enum AlgorithmResultAbi {
     TypeError = 2,
 }
 
-/// The result, written to `string` (a raw AK::Utf16String handed over) or `exception`.
-fn result_into_abi(result: WebIdlResult<Utf16String>, string: &mut usize, exception: &mut u64) -> u8 {
+/// The result, written to `string` (a raw AK::Utf16String handed over), or made the pending exception.
+fn result_into_abi(result: WebIdlResult<Utf16String>, string: &mut usize) -> u8 {
     match result {
         Ok(value) => {
             *string = value.into_raw();
             AlgorithmResultAbi::Normal as u8
         }
         Err(Exception::Thrown(throw)) => {
-            *exception = throw.value().to_raw();
+            set_pending_exception(throw.value());
             AlgorithmResultAbi::Thrown as u8
         }
         Err(Exception::TypeError(message)) => {
@@ -890,16 +892,16 @@ fn trusted_type_or_string_from_abi(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_trusted_types_get_trusted_type_compliant_string(
     expected_type: u8,
-    global: Gc<Object>,
+    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     input_kind: u8,
     input_cell: Option<&InterfaceCell>,
     input_string: Option<Utf16String>,
     sink: Utf16String,
     sink_group: Utf16String,
     string: &mut usize,
-    exception: &mut u64,
 ) -> u8 {
-    let vm = Vm::of_this_thread();
+    let vm = global_settings_object.vm();
+    let global = CppEnvironmentSettingsObject::from_lent(global_settings_object).global_object();
     let input = trusted_type_or_string_from_abi(input_kind, input_cell, input_string);
     let result = get_trusted_type_compliant_string(
         vm,
@@ -909,7 +911,7 @@ pub extern "C" fn web_rust_trusted_types_get_trusted_type_compliant_string(
         &sink,
         &sink_group,
     );
-    result_into_abi(result, string, exception)
+    result_into_abi(result, string)
 }
 
 /// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
@@ -919,14 +921,14 @@ pub extern "C" fn web_rust_trusted_types_get_trusted_types_compliant_attribute_v
     attribute_ns: Option<Utf16String>,
     element_local_name: Utf16String,
     element_namespace: Option<Utf16String>,
-    global: Gc<Object>,
+    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     input_kind: u8,
     input_cell: Option<&InterfaceCell>,
     input_string: Option<Utf16String>,
     string: &mut usize,
-    exception: &mut u64,
 ) -> u8 {
-    let vm = Vm::of_this_thread();
+    let vm = global_settings_object.vm();
+    let global = CppEnvironmentSettingsObject::from_lent(global_settings_object).global_object();
     let input = trusted_type_or_string_from_abi(input_kind, input_cell, input_string);
     let result = get_trusted_types_compliant_attribute_value(
         vm,
@@ -937,7 +939,7 @@ pub extern "C" fn web_rust_trusted_types_get_trusted_types_compliant_attribute_v
         global,
         &input,
     );
-    result_into_abi(result, string, exception)
+    result_into_abi(result, string)
 }
 
 /// https://w3c.github.io/trusted-types/dist/spec/#process-value-with-a-default-policy-algorithm
@@ -950,7 +952,6 @@ pub extern "C" fn web_rust_trusted_types_process_value_with_a_default_policy(
     input_string: Option<Utf16String>,
     sink: Utf16String,
     result: &mut *mut c_void,
-    exception: &mut u64,
 ) -> bool {
     let vm = global_settings_object.vm();
     let global = CppEnvironmentSettingsObject::from_lent(global_settings_object).global_object();
@@ -968,7 +969,7 @@ pub extern "C" fn web_rust_trusted_types_process_value_with_a_default_policy(
             false
         }
         Err(Exception::Thrown(throw)) => {
-            *exception = throw.value().to_raw();
+            set_pending_exception(throw.value());
             true
         }
         Err(_) => unreachable!("process value with a default policy throws only what the policy throws"),
@@ -1000,16 +1001,16 @@ pub(crate) enum CompliantParserOptionsResultAbi {
 /// What `input` points to must be live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_trusted_types_get_trusted_type_compliant_parser_options(
-    global: Gc<Object>,
+    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     input: &ParserOptionsInputAbi,
     throw_if_missing: bool,
     sink: Utf16String,
     options_from_author: bool,
     options: &mut *mut c_void,
     message: &mut usize,
-    exception: &mut u64,
 ) -> CompliantParserOptionsResultAbi {
-    let vm = Vm::of_this_thread();
+    let vm = global_settings_object.vm();
+    let global = CppEnvironmentSettingsObject::from_lent(global_settings_object).global_object();
     let sanitizer = match input.sanitizer_kind {
         SanitizerInputKind::None => None,
         // SAFETY: C++ lends the sanitizer input of the kind for the call.
@@ -1027,7 +1028,7 @@ pub unsafe extern "C" fn web_rust_trusted_types_get_trusted_type_compliant_parse
             CompliantParserOptionsResultAbi::TrustedHTMLParserOptions
         }
         Err(Exception::Thrown(throw)) => {
-            *exception = throw.value().to_raw();
+            set_pending_exception(throw.value());
             CompliantParserOptionsResultAbi::Thrown
         }
         Err(Exception::TypeError(type_error)) => {

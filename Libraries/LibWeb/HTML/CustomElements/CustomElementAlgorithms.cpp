@@ -4,11 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/NeverDestroyed.h>
 #include <AK/TypeCasts.h>
-#include <AK/Vector.h>
-#include <LibGC/WeakInlines.h>
-#include <LibJS/Runtime/FunctionObject.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -18,71 +14,15 @@
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/Namespace.h>
 
 namespace Web::Bindings {
 
-struct CustomElementDefinitionPrototypeCacheEntry {
-    GC::Weak<HTML::CustomElementDefinition> definition;
-    GC::Weak<JS::Object> prototype;
-};
-
-static Vector<CustomElementDefinitionPrototypeCacheEntry>& custom_element_definition_prototype_cache()
-{
-    static NeverDestroyed<Vector<CustomElementDefinitionPrototypeCacheEntry>> cache;
-    return *cache;
-}
-
-static void prune_custom_element_definition_prototype_cache()
-{
-    custom_element_definition_prototype_cache().remove_all_matching([](auto const& entry) {
-        return !entry.definition || !entry.prototype;
-    });
-}
-
-void remember_custom_element_definition_prototype(HTML::CustomElementDefinition& definition, JS::Object& prototype)
-{
-    auto& cache = custom_element_definition_prototype_cache();
-    prune_custom_element_definition_prototype_cache();
-
-    for (auto& entry : cache) {
-        if (entry.definition.ptr().ptr() == &definition && entry.prototype && &entry.prototype->shape().realm() == &prototype.shape().realm()) {
-            entry.prototype = prototype;
-            return;
-        }
-    }
-
-    cache.append({ definition, prototype });
-}
-
-static GC::Ptr<JS::Object> custom_element_definition_prototype(HTML::CustomElementDefinition& definition, JS::Realm& realm)
-{
-    prune_custom_element_definition_prototype_cache();
-
-    for (auto const& entry : custom_element_definition_prototype_cache()) {
-        if (entry.definition.ptr().ptr() == &definition && entry.prototype && &entry.prototype->shape().realm() == &realm)
-            return entry.prototype.ptr();
-    }
-
-    return nullptr;
-}
-
-void set_prototype_from_custom_element_definition_if_needed(DOM::Element& element, JS::HostObject& wrapper)
+GC::Ptr<HTML::CustomElementDefinition> custom_element_definition_of_custom_element(DOM::Element const& element)
 {
     if (!element.is_custom())
-        return;
-
-    auto definition = element.custom_element_definition();
-    if (!definition)
-        return;
-
-    auto prototype = custom_element_definition_prototype(*definition, wrapper.shape().realm());
-    if (!prototype)
-        return;
-
-    auto did_set_prototype = MUST(wrapper.internal_set_prototype_of(prototype.ptr()));
-    VERIFY(did_set_prototype);
+        return nullptr;
+    return element.custom_element_definition();
 }
 
 }
@@ -108,10 +48,8 @@ extern "C" {
 
 WEB_API bool web_html_custom_element_upgrade_begin(DOM::Element*, CustomElementDefinition*);
 WEB_API CustomElementRegistry* web_html_element_custom_element_registry(DOM::Element*);
-WEB_API SimilarOriginWindowAgent* web_html_set_active_custom_element_constructor(DOM::Node*, JS::FunctionObject* constructor, CustomElementRegistry*);
-WEB_API void web_html_remove_active_custom_element_constructor(SimilarOriginWindowAgent*, JS::FunctionObject* constructor);
 WEB_API void web_html_set_custom_element_state_precustomized(DOM::Element*);
-WEB_API void* web_html_document_relevant_realm(DOM::Document*);
+WEB_API EnvironmentSettingsObject* web_html_document_relevant_settings_object(DOM::Document*);
 WEB_API DOM::Document* web_html_node_document(DOM::Node*);
 WEB_API void web_html_custom_element_upgrade_failed(DOM::Element*);
 WEB_API void web_html_custom_element_upgrade_finish(DOM::Element*);
@@ -155,26 +93,14 @@ CustomElementRegistry* web_html_element_custom_element_registry(DOM::Element* el
     return element->custom_element_registry().ptr();
 }
 
-SimilarOriginWindowAgent* web_html_set_active_custom_element_constructor(DOM::Node* node, JS::FunctionObject* constructor, CustomElementRegistry* registry)
-{
-    auto& surrounding_agent = relevant_similar_origin_window_agent(*node);
-    surrounding_agent.active_custom_element_constructor_map.set(*constructor, registry);
-    return &surrounding_agent;
-}
-
-void web_html_remove_active_custom_element_constructor(SimilarOriginWindowAgent* surrounding_agent, JS::FunctionObject* constructor)
-{
-    surrounding_agent->active_custom_element_constructor_map.remove(*constructor);
-}
-
 void web_html_set_custom_element_state_precustomized(DOM::Element* element)
 {
     element->set_custom_element_state(DOM::CustomElementState::Precustomized);
 }
 
-void* web_html_document_relevant_realm(DOM::Document* document)
+EnvironmentSettingsObject* web_html_document_relevant_settings_object(DOM::Document* document)
 {
-    return &document->relevant_settings_object().realm();
+    return &document->relevant_settings_object();
 }
 
 DOM::Document* web_html_node_document(DOM::Node* node)

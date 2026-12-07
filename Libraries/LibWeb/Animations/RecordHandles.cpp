@@ -331,8 +331,8 @@ enum class StyleUpdateScope : u8 {
     Document,
 };
 void web_animation_update_style_of_element(DOM::Element*, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope);
-void* web_animation_realm_of_element(DOM::Element*);
-void* web_animation_realm_of_document(DOM::Document*);
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_element(DOM::Element*);
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_document(DOM::Document*);
 void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp);
 void web_animation_event_set_time_stamp(DOM::Event*, double time_stamp);
 }
@@ -349,14 +349,14 @@ void web_animation_update_style_of_element(DOM::Element* element, bool has_pseud
     element->document().update_style_for_element(owning_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
-void* web_animation_realm_of_element(DOM::Element* element)
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_element(DOM::Element* element)
 {
-    return &HTML::relevant_realm(element->document());
+    return &element->document().relevant_settings_object();
 }
 
-void* web_animation_realm_of_document(DOM::Document* document)
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_document(DOM::Document* document)
 {
-    return &HTML::relevant_realm(*document);
+    return &document->relevant_settings_object();
 }
 
 void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp)
@@ -445,7 +445,9 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         // NB: The task runs whether or not the animation has an object, as the finish notification steps note that the
         //     animation finished.
         auto& settings_object = relevant_settings_object_of(animation);
-        auto& document = HTML::relevant_window(settings_object.global_object()).associated_document();
+        auto* window = as_if<HTML::Window>(settings_object.global_object_impl());
+        VERIFY(window);
+        auto& document = window->associated_document();
         auto task = HTML::Task::create(HTML::Task::Source::DOMManipulation, &document, GC::create_function(GC::Heap::the(), GC::captures(animation, settings_object), [](AnimationRef const& animation, HTML::EnvironmentSettingsObject& settings_object) {
             HTML::TemporaryExecutionContext context { settings_object };
             RustFFI::animations_animation_run_finish_notification_steps(&animation.record(), web_animation_perform_host_effect);
@@ -519,12 +521,11 @@ RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* do
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
 {
     auto& settings = document->relevant_settings_object();
-    auto& global = settings.global_object();
     return {
-        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), global),
+        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), settings),
         .task_generation = settings.responsible_event_loop().task_generation(),
         .timeline_start_time = document->last_animation_frame_timestamp().value_or_lazy_evaluated([&] {
-            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, global);
+            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
         }),
     };
 }

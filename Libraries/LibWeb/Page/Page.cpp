@@ -17,6 +17,7 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -37,6 +38,7 @@
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
@@ -64,6 +66,7 @@
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -169,7 +172,6 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_navigables_being_destroyed);
     visitor.visit(m_history_executor);
     visitor.visit(m_picture_in_picture_controller);
-    visitor.visit(m_pointer_lock_element);
     visitor.visit(m_client);
     m_active_media_session_tracker->visit_edges(visitor);
     visitor.visit(m_window_rect_observer);
@@ -319,9 +321,9 @@ void Page::navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigab
         m_mouse_event_tracking_navigable = nullptr;
 }
 
-void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id)
+void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id, ScreenshotOrigin origin)
 {
-    m_screenshot_tasks.enqueue({ node_id });
+    m_screenshot_tasks.enqueue({ node_id, origin });
     local_traversable()->set_needs_repaint();
     client().request_frame();
 }
@@ -333,6 +335,10 @@ void Page::process_screenshot_requests()
         return;
     auto& client = this->client();
     auto navigable = local_traversable();
+    // The compositor measures a screenshot's origin from the viewport's corner, and these rects from the document's.
+    auto screenshot_origin = [&](DevicePixelRect const& rect) {
+        return (rect.location() - enclosing_device_rect(navigable->viewport_rect()).location()).to_type<int>();
+    };
     while (!m_screenshot_tasks.is_empty()) {
         auto task = m_screenshot_tasks.dequeue();
         if (task.node_id.has_value()) {
@@ -350,6 +356,10 @@ void Page::process_screenshot_requests()
                 continue;
             }
             auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
+            // The box's client rect is where it shows in the viewport, past every scroll that moves it (or none, for a
+            // fixed box).
+            auto client_rect = Painting::bounding_client_rect(*layout_node, Painting::viewport_mapping(layout_node->document()));
+            auto origin = enclosing_device_rect(client_rect).location().to_type<int>();
             auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
@@ -357,13 +367,14 @@ void Page::process_screenshot_requests()
             }
             auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
-            navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
+            auto on_screenshot = [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            };
+            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
@@ -371,6 +382,7 @@ void Page::process_screenshot_requests()
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
             auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
+            auto origin = task.origin == ScreenshotOrigin::Viewport ? Gfx::IntPoint {} : screenshot_origin(rect);
             auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
@@ -378,13 +390,14 @@ void Page::process_screenshot_requests()
             }
             auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
-            navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
+            auto on_screenshot = [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            };
+            navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), origin);
         }
     }
 }
@@ -524,6 +537,18 @@ ChromeMetrics Page::chrome_metrics() const
     return ChromeMetrics { m_client->zoom_level() };
 }
 
+// https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
+// NB: A locked pointer stays where it was locked, in the document of the pointer-lock target, whose event handler makes
+//     that target the target of the pointer's events. So the events of a locked pointer take the path of any other.
+Page::MousePointer Page::mouse_pointer(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position)
+{
+    if (auto locked_pointer = PointerLock::locked_pointer(*this); locked_pointer.has_value()) {
+        if (auto navigable = locked_pointer->target->document().navigable())
+            return { navigable->event_handler(), locked_pointer->visual_viewport_position, locked_pointer->screen_position };
+    }
+    return { root.event_handler(), device_to_css_point(position), device_to_css_point(screen_position) };
+}
+
 EventResult Page::handle_mouseup(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
     // INTEROP: Releasing outside an iframe still ends selection and drag tracking in the child document where the
@@ -535,7 +560,8 @@ EventResult Page::handle_mouseup(HTML::LocalNavigable& root, DevicePixelPoint po
         }
     };
     GC::Ptr<HTML::LocalNavigable> middle_button_scrolling_navigable = m_middle_button_scrolling_navigable.ptr();
-    auto result = root.event_handler().handle_mouseup(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    auto result = pointer.event_handler.handle_mouseup(pointer.position, pointer.screen_position, button, buttons, modifiers, remote_target);
     if (middle_button_scrolling_navigable && !middle_button_scrolling_navigable->has_been_destroyed())
         middle_button_scrolling_navigable->event_handler().end_middle_button_scroll_after_release_elsewhere({}, button);
     return result;
@@ -557,7 +583,8 @@ EventResult Page::handle_mousedown(HTML::LocalNavigable& root, DevicePixelPoint 
     //     default actions there, so it can't start a scroll of its own.
     GC::Ptr<HTML::LocalNavigable> middle_button_scrolling_navigable = m_middle_button_scrolling_navigable.ptr();
     m_press_ends_a_middle_button_scroll = middle_button_scrolling_navigable && !middle_button_scrolling_navigable->has_been_destroyed();
-    auto result = root.event_handler().handle_mousedown(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, click_count, scrollbar_dragged_by_compositor, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    auto result = pointer.event_handler.handle_mousedown(pointer.position, pointer.screen_position, button, buttons, modifiers, click_count, scrollbar_dragged_by_compositor, remote_target);
     if (m_press_ends_a_middle_button_scroll && !middle_button_scrolling_navigable->has_been_destroyed())
         middle_button_scrolling_navigable->event_handler().end_middle_button_scroll_for_press({});
     m_press_ends_a_middle_button_scroll = false;
@@ -584,12 +611,27 @@ void Page::set_middle_button_scrolling_navigable(Badge<EventHandler>, GC::Ptr<HT
     m_middle_button_scrolling_navigable = navigable;
 }
 
+// NB: A pointer capture ends as the pointer is locked, as if the page released it.
+void Page::did_lock_pointer(DOM::Document& document)
+{
+    if (auto navigable = document.navigable())
+        navigable->event_handler().release_mouse_pointer_capture({});
+}
+
+// NB: The hover catches up with where the pointer rests, which it did not follow while the pointer was locked.
+void Page::did_unlock_pointer(DOM::Document& document)
+{
+    if (auto navigable = document.navigable())
+        navigable->local_root()->event_handler().note_hover_may_be_stale_after_pointer_lock({});
+}
+
 EventResult Page::handle_mousemove(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
     // A middle button scroll follows the pointer wherever it moves, whichever document the move goes to.
     if (auto navigable = m_middle_button_scrolling_navigable; navigable && !navigable->has_been_destroyed())
         navigable->event_handler().update_middle_button_scroll({}, device_to_css_point(screen_position));
-    return root.event_handler().handle_mousemove(device_to_css_point(position), device_to_css_point(screen_position), buttons, modifiers, remote_target);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    return pointer.event_handler.handle_mousemove(pointer.position, pointer.screen_position, buttons, modifiers, remote_target);
 }
 
 EventResult Page::handle_mousemove(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned buttons, unsigned modifiers)
@@ -649,7 +691,8 @@ UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
 
 EventResult Page::handle_mousewheel(HTML::LocalNavigable& root, DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::WheelGestureMark> wheel_gesture_mark)
 {
-    return root.event_handler().handle_mousewheel(device_to_css_point(position), device_to_css_point(screen_position), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark);
+    auto pointer = mouse_pointer(root, position, screen_position);
+    return pointer.event_handler.handle_mousewheel(pointer.position, pointer.screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark);
 }
 
 EventResult Page::handle_mousewheel(DevicePixelPoint position, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation)
@@ -2067,7 +2110,7 @@ void Page::handle_media_session_action(Bindings::MediaSessionAction action, Opti
     auto document = m_active_media_session_tracker->active_document();
     if (!document)
         return;
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_global_object(*document), GC::create_function(heap(), GC::captures(*this, action, seek_offset, seek_time, fast_seek), [](auto& page, auto action, auto seek_offset, auto seek_time, auto fast_seek) {
+    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*this, action, seek_offset, seek_time, fast_seek), [](auto& page, auto action, auto seek_offset, auto seek_time, auto fast_seek) {
         page.active_media_session_tracker().handle_action(action, seek_offset, seek_time, fast_seek);
     }));
 }
@@ -2240,6 +2283,27 @@ Optional<Page::ContextMenuRequest> Page::take_context_menu_request()
     return request;
 }
 
+void Page::copy_context_menu_image()
+{
+    if (!m_image_context_menu_element_id.has_value())
+        return;
+    auto* image_element = as_if<HTML::HTMLImageElement>(DOM::Node::from_unique_id(*m_image_context_menu_element_id));
+    if (!image_element)
+        return;
+    // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
+    //     is decoded at its full size, so that waits until the copy is asked for.
+    auto frame = image_element->default_image_frame();
+    if (!frame.has_value())
+        return;
+    auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
+    if (encoded.is_error())
+        return;
+    Vector<Clipboard::SystemClipboardRepresentation> representations;
+    representations.empend("image/png"_string, ByteString { encoded.value().bytes() });
+    // NB: The user copies the image, not the page, so the copy is not attributed to it.
+    client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
+}
+
 void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation)
 {
     m_media_context_menu_element_id = media_id;
@@ -2329,7 +2393,9 @@ void Page::toggle_media_picture_in_picture_state()
     HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object() };
 
     // The request is the page's own, so a page that has changed since the menu opened can still reject it.
-    WebIDL::mark_promise_as_handled(video_element->request_picture_in_picture());
+    auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
+    WebIDL::mark_promise_as_handled(promise);
+    video_element->request_picture_in_picture(promise);
 }
 
 GC::Ptr<HTML::HTMLVideoElement> Page::video_in_picture_in_picture()
@@ -3038,8 +3104,7 @@ void Page::process_pending_fullscreen_operations()
                 if (enter.container_chain == ContainerChain::InAnotherProcess)
                     return false;
 
-                auto& realm = HTML::relevant_realm(*enter.pending_doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(enter.pending_doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 if (enter.container_chain == ContainerChain::NotStarted) {
                     // 8. If error is false, then resize pendingDoc's node navigable's top-level traversable's
@@ -3072,7 +3137,7 @@ void Page::process_pending_fullscreen_operations()
 
                         // 2. Reject promise with a TypeError exception and terminate these steps.
                         if (enter.promise)
-                            WebIDL::reject_promise(realm, *enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
+                            WebIDL::reject_promise(*enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
                         return true;
                     }
 
@@ -3092,8 +3157,7 @@ void Page::process_pending_fullscreen_operations()
                 return true;
             },
             [&](PendingFullscreenExit& exit) -> bool {
-                auto& realm = HTML::relevant_realm(*exit.doc);
-                HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+                HTML::TemporaryExecutionContext context(exit.doc->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
                 // https://fullscreen.spec.whatwg.org/#exit-fullscreen
 

@@ -241,17 +241,6 @@ impl Generator<'_> {
         let dst = self.temporary();
         let held = self.hold_registers();
         let environment = self.begin_class_scope(data.name);
-        if data.name.is_none() && lhs_name.is_none() && computed_name.is_none() {
-            // NB: An anonymous class binds an empty name, which an environment shape cannot hold.
-            let identifier = self.intern_identifier_text(crate::utf16::Utf16View::Ascii(b""));
-            self.put(op::CreateVariable {
-                identifier,
-                mode: libjs_abi::EnvironmentMode::Lexical as u8,
-                is_immutable: true,
-                is_global: false,
-                is_strict: true,
-            });
-        }
 
         let raw_super_class = tree.extra_at(tree.node_b(class));
         let mut row = first_row;
@@ -765,12 +754,16 @@ impl Generator<'_> {
 
         let mut row = first_row;
         if init != 0 {
-            self.sweep_rows(row, init as usize + 1)?;
-            row = init as usize + 1;
-            if !matches!(
+            let is_expression = !matches!(
                 tree.node_tag(NodeId(init)),
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING
-            ) {
+            );
+            if is_expression {
+                self.set_unused_value_row(init);
+            }
+            self.sweep_rows(row, init as usize + 1)?;
+            row = init as usize + 1;
+            if is_expression {
                 self.drop_value();
             }
             self.end_of_statement();
@@ -1012,7 +1005,7 @@ impl Generator<'_> {
         let mut row = first_row;
         if let Some(parameter) = parameter {
             let position = self.current_source_offset;
-            self.declare_target_names(parameter, DeclarationKind::Let)?;
+            self.declare_target_names(parameter, DeclarationKind::Let);
             self.current_source_offset = position;
             if matches!(tree.node_tag(parameter), tag::IDENT) {
                 self.note_catch_parameter(Name(tree.node_a(parameter)));
@@ -1143,7 +1136,7 @@ impl Generator<'_> {
         let environment = self.begin_scope(position, false);
         self.push_control(Control::Block { environment });
         if let LoopTarget::Declared { target, kind, .. } = target {
-            self.declare_target_names(target, kind)?;
+            self.declare_target_names(target, kind);
         }
         let value = self.sweep_value(tree.node_a(statement) as usize + 1, right)?;
         self.current_source_offset = SourceOffset(tree.node_pos(statement));
@@ -1179,8 +1172,8 @@ impl Generator<'_> {
             && tree.pattern_contains_expression(pattern.0)
         {
             // NB: The bindings of each iteration are new, and the code of the pattern sees them in their dead zone.
-            for_each_bound_name(tree, pattern, &mut |name| {
-                let ident = self.identifier_of(name);
+            for_each_bound_identifier(tree, pattern, &mut |identifier| {
+                let ident = self.identifier_of(Name(tree.node_a(identifier)));
                 self.put_in_dead_zone(ident);
             });
         }
@@ -1333,10 +1326,10 @@ impl Generator<'_> {
             let awaited = generate_await_of_value(self, result);
             self.put(op::ThrowIfNotObject { src: awaited });
             let done_key = self.intern_property_key_text(crate::utf16::Utf16View::Ascii(b"done"));
-            emit_get_by_key(self, done, awaited, done_key);
+            self.put_get_by_key(done, awaited, done_key);
             self.jump_if(done, end_label);
             let value_key = self.intern_property_key_text(crate::utf16::Utf16View::Ascii(b"value"));
-            emit_get_by_key(self, value, awaited, value_key);
+            self.put_get_by_key(value, awaited, value_key);
             self.release_held_registers(held);
         } else {
             self.put(op::IteratorNextUnpack {
@@ -1430,7 +1423,9 @@ impl Generator<'_> {
         } else {
             for parameter in parameters.iter() {
                 let first_name = names.len();
-                for_each_bound_name(tree, parameter, &mut |name| names.push(name));
+                for_each_bound_identifier(tree, parameter, &mut |identifier| {
+                    names.push(Name(tree.node_a(identifier)));
+                });
                 let target = match tree.node_tag(parameter) {
                     tag::REST | tag::ASSIGN_PATTERN => NodeId(tree.node_a(parameter)),
                     _ => parameter,
@@ -1524,7 +1519,7 @@ impl Generator<'_> {
         let target = NodeId(tree.node_a(declarator));
         let init = NodeId(tree.node_b(declarator));
         let position = self.current_source_offset;
-        self.declare_target_names(target, kind)?;
+        self.declare_target_names(target, kind);
         let value = self.sweep_value(target.index() + 1, init)?;
         self.current_source_offset = position;
         let mode = self.mode_of_declared_pattern(kind);
@@ -1629,36 +1624,16 @@ impl Generator<'_> {
     }
 
     /// What is bound by `target`, an identifier or a pattern, gets declared in the order of the source.
-    fn declare_target_names(&mut self, target: NodeId, kind: DeclarationKind) -> Result<(), OutOfStack> {
+    fn declare_target_names(&mut self, target: NodeId, kind: DeclarationKind) {
         let tree = self.tree;
-        match tree.node_tag(target) {
-            tag::ARRAY_PATTERN | tag::OBJECT_PATTERN => {
-                for item in tree.node_list(tree.node_a(target)).iter() {
-                    let element = match tree.node_tag(item) {
-                        tag::HOLE => continue,
-                        tag::REST => NodeId(tree.node_a(item)),
-                        tag::PROPERTY | tag::COMPUTED_PROPERTY | tag::SHORTHAND => NodeId(tree.node_b(item)),
-                        _ => item,
-                    };
-                    let element = if tree.node_tag(element) == tag::ASSIGN_PATTERN {
-                        NodeId(tree.node_a(element))
-                    } else {
-                        element
-                    };
-                    self.declare_target_names(element, kind)?;
-                }
-                Ok(())
+        for_each_bound_identifier(tree, target, &mut |identifier| {
+            self.current_source_offset = SourceOffset(tree.node_pos(identifier));
+            let ident = self.declare_binding(Name(tree.node_a(identifier)), kind);
+            // NB: Whatever a run through this code before left in a local, it is in its dead zone here.
+            if kind != DeclarationKind::Var {
+                self.put_in_dead_zone(ident);
             }
-            _ => {
-                self.current_source_offset = SourceOffset(tree.node_pos(target));
-                let ident = self.declare_binding(Name(tree.node_a(target)), kind);
-                // NB: Whatever a run through this code before left in a local, it is in its dead zone here.
-                if kind != DeclarationKind::Var {
-                    self.put_in_dead_zone(ident);
-                }
-                Ok(())
-            }
-        }
+        });
     }
 
     /// Puts a lexical binding that lives in a register back in its dead zone.
@@ -1853,7 +1828,7 @@ impl Generator<'_> {
                         self.put_get_by_id(property_value, object, Name(tree.node_a(key)));
                     } else {
                         let property_key = self.intern_property_key_text(text.view());
-                        emit_get_by_key(self, property_value, object, property_key);
+                        self.put_get_by_key(property_value, object, property_key);
                     }
                     if has_rest {
                         let name = match &text {
@@ -1884,12 +1859,10 @@ impl Generator<'_> {
     ) -> Result<(), OutOfStack> {
         let tree = self.tree;
         let held = self.hold_registers();
-        let is_exhausted = self.held_register();
-        let no = self.context.constants.add_boolean(false);
-        self.emit_mov(is_exhausted, no);
         let object = self.held_register();
         let next = self.held_register();
         let done = self.held_register();
+        let step_done = self.held_register();
         let cache = self.next_property_lookup_cache();
         self.put(op::GetIterator {
             dst_iterator_object: object,
@@ -1907,18 +1880,24 @@ impl Generator<'_> {
             label: self.new_label(),
             catches: false,
         };
+        let items = tree.node_list(tree.node_a(pattern));
+        let binds_anything = items.iter().any(|item| tree.node_tag(item) != tag::HOLE);
+        let element_handler = if binds_anything {
+            Some(close_handler)
+        } else {
+            outer_handler
+        };
         let iterator = OpenIterator {
             object,
             next,
             done,
             outer_handler,
-            may_be_done: true,
+            may_be_done: !items.is_empty(),
             is_async: false,
         };
         self.push_control(Control::Iterator(iterator));
-        self.set_handler(Some(close_handler));
+        self.set_handler(element_handler);
 
-        let items = tree.node_list(tree.node_a(pattern));
         let mut row = first_row;
         for (index, item) in items.iter().enumerate() {
             let first_temporary = self.next_temporary();
@@ -1926,16 +1905,16 @@ impl Generator<'_> {
             if tree.node_tag(item) == tag::HOLE {
                 let after_step = self.new_label();
                 if index != 0 {
-                    self.jump_if(is_exhausted, after_step);
+                    self.jump_if(done, after_step);
                 }
                 self.set_handler(outer_handler);
                 self.put(op::IteratorStep {
-                    dst_done: is_exhausted,
+                    dst_done: step_done,
                     iterator_object: object,
                     iterator_next: next,
                     iterator_done: done,
                 });
-                self.set_handler(Some(close_handler));
+                self.set_handler(element_handler);
                 self.bind_label(after_step);
                 row = item.index() + 1;
                 continue;
@@ -1947,7 +1926,7 @@ impl Generator<'_> {
                 let exhausted = self.new_label();
                 let end = self.new_label();
                 if index != 0 {
-                    self.jump_if(is_exhausted, exhausted);
+                    self.jump_if(done, exhausted);
                 }
                 self.set_handler(outer_handler);
                 self.put(op::IteratorToArray {
@@ -1956,7 +1935,7 @@ impl Generator<'_> {
                     iterator_next_method: next,
                     iterator_done_property: done,
                 });
-                self.set_handler(Some(close_handler));
+                self.set_handler(element_handler);
                 if index != 0 {
                     self.jump(end);
                     self.bind_label(exhausted);
@@ -1970,25 +1949,21 @@ impl Generator<'_> {
                 self.bind_target(NodeId(tree.node_a(item)), row, element_value, mode)?;
                 break;
             }
-            let exhausted = self.new_label();
             let have_value = self.new_label();
             if index != 0 {
-                self.jump_if(is_exhausted, exhausted);
+                let undefined = self.context.constants.add_undefined();
+                self.emit_mov(element_value, undefined);
+                self.jump_if(done, have_value);
             }
             self.set_handler(outer_handler);
             self.put(op::IteratorNextUnpack {
                 dst_value: element_value,
-                dst_done: is_exhausted,
+                dst_done: step_done,
                 iterator_object: object,
                 iterator_next: next,
                 iterator_done: done,
             });
-            self.set_handler(Some(close_handler));
-            self.jump_unless(is_exhausted, have_value);
-            self.bind_label(exhausted);
-            let undefined = self.context.constants.add_undefined();
-            self.emit_mov(element_value, undefined);
-            self.reference_label(have_value);
+            self.set_handler(element_handler);
             self.bind_label(have_value);
             self.bind_pattern_element(item, row, element_value, mode)?;
             self.release_temporaries_from(first_temporary);
@@ -1998,20 +1973,11 @@ impl Generator<'_> {
         self.pop_control();
         self.set_handler(outer_handler);
         let end_label = self.new_label();
-        self.jump_if(done, end_label);
-        let undefined = self.context.constants.add_undefined();
-        let cache = self.next_property_lookup_cache();
-        self.put(op::IteratorClose {
-            iterator_object: object,
-            iterator_next: next,
-            iterator_done: done,
-            completion_type: libjs_abi::CompletionType::Normal as u8,
-            completion_value: undefined,
-            cache,
-        });
-        self.jump(end_label);
-        self.bind_reachable_label(close_handler.label);
-        self.close_iterator_after_exception(iterator, entry_environment);
+        self.put_iterator_close(iterator, end_label);
+        if binds_anything {
+            self.bind_reachable_label(close_handler.label);
+            self.close_iterator_after_exception(iterator, entry_environment);
+        }
         self.bind_label(end_label);
         self.release_held_registers(held);
         Ok(())
@@ -2073,24 +2039,23 @@ fn parameter_has_expression(tree: &SyntaxTree<'_>, parameter: NodeId) -> bool {
         && tree.pattern_contains_expression(target.0)
 }
 
-/// Calls `callback` with each of the BoundNames of `target`, an identifier or a binding pattern, in the order of the
-/// source.
-fn for_each_bound_name(tree: &SyntaxTree<'_>, target: NodeId, callback: &mut impl FnMut(Name)) {
+/// Calls `callback` with the identifier of each of the BoundNames of `target`, an identifier or a binding pattern, in
+/// the order of the source.
+fn for_each_bound_identifier(tree: &SyntaxTree<'_>, target: NodeId, callback: &mut impl FnMut(NodeId)) {
     match tree.node_tag(target) {
         tag::ARRAY_PATTERN | tag::OBJECT_PATTERN => {
             for item in tree.node_list(tree.node_a(target)).iter() {
                 match tree.node_tag(item) {
                     tag::HOLE => {}
-                    tag::PROPERTY | tag::COMPUTED_PROPERTY => {
-                        for_each_bound_name(tree, NodeId(tree.node_b(item)), callback);
+                    tag::PROPERTY | tag::COMPUTED_PROPERTY | tag::SHORTHAND => {
+                        for_each_bound_identifier(tree, NodeId(tree.node_b(item)), callback);
                     }
-                    tag::SHORTHAND => callback(Name(tree.node_a(item))),
-                    _ => for_each_bound_name(tree, item, callback),
+                    _ => for_each_bound_identifier(tree, item, callback),
                 }
             }
         }
-        tag::REST | tag::ASSIGN_PATTERN => for_each_bound_name(tree, NodeId(tree.node_a(target)), callback),
-        _ => callback(Name(tree.node_a(target))),
+        tag::REST | tag::ASSIGN_PATTERN => for_each_bound_identifier(tree, NodeId(tree.node_a(target)), callback),
+        _ => callback(target),
     }
 }
 

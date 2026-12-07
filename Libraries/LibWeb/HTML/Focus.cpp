@@ -12,6 +12,7 @@
 #include <LibGC/RootVector.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
+#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -43,20 +44,18 @@ static void fire_a_focus_event(GC::Ptr<DOM::EventTarget> focus_event_target, GC:
     focus_event_init.composed = true;
 
     // 1. Let view be target if target is a Window object; otherwise target's node document's relevant global object.
-    auto& realm = [&]() -> JS::Realm& {
+    auto& view = [&]() -> Window& {
         if (auto* node = as_if<DOM::Node>(focus_event_target.ptr()))
-            return node->document().relevant_settings_object().realm();
+            return relevant_window(node->document());
         auto* window = as_if<Window>(focus_event_target.ptr());
         VERIFY(window);
-        return window->principal_realm();
+        return *window;
     }();
-
-    auto& global_object = realm.global_object();
-    focus_event_init.view = relevant_window(global_object).window();
+    focus_event_init.view = view.window();
 
     // 2. Fire an event named e at target, using FocusEvent, with the relatedTarget attribute initialized to
     //    relatedTarget, the view attribute initialized to view, and the composed flag set.
-    auto focus_event = UIEvents::create_focus_event(event_name, focus_event_init, related_focus_target, HighResolutionTime::current_high_resolution_time(global_object));
+    auto focus_event = UIEvents::create_focus_event(event_name, focus_event_init, related_focus_target, HighResolutionTime::current_high_resolution_time(relevant_settings_object(view)));
     focus_event_target->dispatch_event(focus_event);
 }
 
@@ -197,7 +196,8 @@ void run_focus_update_steps(Vector<GC::Root<DOM::Node>> old_chain, Vector<GC::Ro
         auto* element = as_if<DOM::Element>(focus_transition_source.ptr());
         if (!element)
             return;
-        CSS::record_element_state_changed(*element, CSS::PseudoClass::Focus, focused);
+        for (auto const& focused_element : SelectorMatching::elements_that_have_the_focus(focus_transition_source))
+            CSS::record_element_state_changed(*focused_element, CSS::PseudoClass::Focus, focused);
         if (focus_transition_source_indicated_focus)
             CSS::record_element_state_changed(*element, CSS::PseudoClass::FocusVisible, focused);
         for (auto& ancestor : old_focus_within_chain)

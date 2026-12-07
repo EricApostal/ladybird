@@ -26,6 +26,7 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebCompatReport.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
 
 namespace Hub {
@@ -453,6 +454,8 @@ void ConnectionFromUI::view_load_navigation(u64 view_id, Web::HTML::PreparedNavi
 {
     if (auto* view = find_view(view_id))
         view->load(move(navigation));
+    else
+        WebView::WebContentPage::release_held_source_of_navigation(navigation.navigation_id);
 }
 
 void ConnectionFromUI::view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -951,6 +954,11 @@ void ConnectionFromUI::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
     WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
 }
 
+void ConnectionFromUI::release_held_source_of_navigation(Utf16String navigation_id)
+{
+    WebView::WebContentPage::release_held_source_of_navigation(navigation_id);
+}
+
 Messages::HubServer::ViewHistoryStepAtDeltaResponse ConnectionFromUI::view_history_step_at_delta(u64 view_id, i32 delta)
 {
     auto* view = find_view(view_id);
@@ -1293,6 +1301,12 @@ void ConnectionFromUI::view_do_context_menu_media_action(u64 view_id, WebView::C
         view->do_context_menu_media_action(action);
 }
 
+void ConnectionFromUI::view_copy_context_menu_image(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->copy_context_menu_image();
+}
+
 void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)
 {
     if (auto* view = find_view(view_id))
@@ -1565,6 +1579,18 @@ void ConnectionFromUI::view_deny_fullscreen_window(u64 view_id)
 {
     if (auto* view = find_view(view_id))
         view->deny_fullscreen_window();
+}
+
+void ConnectionFromUI::view_exit_pointer_lock(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->exit_pointer_lock();
+}
+
+void ConnectionFromUI::view_did_capture_pointer(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->did_capture_pointer();
 }
 
 void ConnectionFromUI::view_exit_fullscreen(u64 view_id)

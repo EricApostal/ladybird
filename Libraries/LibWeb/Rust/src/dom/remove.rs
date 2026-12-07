@@ -14,12 +14,14 @@ use super::id_map;
 use super::links;
 use super::links::SubtreeRoots;
 use super::mutation_observers::add_transient_registered_observers;
+use super::mutation_observers::may_add_transient_registered_observers;
 use super::mutation_observers::queue_a_tree_mutation_record;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::range::live_range_pre_remove_steps;
 use super::range::live_range_pre_remove_steps_for_all_children;
 use super::slots::assign_slots_after_unlinking;
+use super::steps::RemovalSubtreeFacts;
 use super::steps::after_removal_unlink_does_nothing;
 use super::steps::character_data_removing_steps_do_nothing;
 use super::steps::removing_steps_do_nothing;
@@ -27,6 +29,7 @@ use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_descendant;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::bump_dom_tree_version;
+use super::tree_version::dom_tree_version;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -127,6 +130,16 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
     //     (parent, 0).
     live_range_pre_remove_steps_for_all_children(main_thread, parent);
 
+    // OPTIMIZATION: Whether step 15 may add a transient registered observer depends on the registered observers of
+    //               parent's inclusive ancestors alone, the same for every child, and step 15 adds observers only to
+    //               the removed child, which is no inclusive ancestor of parent. So it is worked out once for all of
+    //               them. Script can run as a child leaves, as that of an iframe's document can, and register an
+    //               observer or move parent, so a no is worked out again where an observer was appended or parent's
+    //               tree changed since the last child left.
+    let mut step_15_may_add_observers = may_add_transient_registered_observers(parent);
+    let mut observer_appends = parent.document_core().registered_observer_appends();
+    let mut parent_tree_version = dom_tree_version(parent);
+
     while let Some(node) = parent.first_child() {
         // 1. Let parent be node’s parent.
         // 2. Assert: parent is non-null.
@@ -172,7 +185,15 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
         );
 
         // 15. Add transient registered observers given node and parent.
-        add_transient_registered_observers(main_thread, node, parent);
+        if !step_15_may_add_observers
+            && (parent.document_core().registered_observer_appends() != observer_appends
+                || dom_tree_version(parent) != parent_tree_version)
+        {
+            step_15_may_add_observers = may_add_transient_registered_observers(parent);
+        }
+        if step_15_may_add_observers {
+            add_transient_registered_observers(main_thread, node, parent);
+        }
 
         // 16. If suppressObservers is false, then queue a tree mutation record for parent with « », « node »,
         //     oldPreviousSibling, and oldNextSibling.
@@ -186,6 +207,10 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
 
         // NB: The removed node heads a tree of its own again, see remove().
         bump_dom_tree_version(main_thread, node);
+
+        // NB: Where parent's tree is one whose root is an element, it shares its versions with that of node.
+        observer_appends = parent.document_core().registered_observer_appends();
+        parent_tree_version = dom_tree_version(parent);
     }
 
     // 17. Run the children changed steps for parent.
@@ -273,9 +298,9 @@ fn run_removing_steps_for_subtree(
     // OPTIMIZATION: The cores tell which nodes of a subtree the style engine did not track the removing steps have
     //               nothing to do for, and which character data and doctypes they have nothing to do for in any
     //               subtree, see steps.rs. Neither is such a node custom with a connected parent.
-    let steps_may_do_something = |node| {
-        (was_tracked_by_style_engine || !removing_steps_do_nothing(node, parent, parent_root))
-            && !character_data_removing_steps_do_nothing(node)
+    let steps_may_do_something = |node, facts: &RemovalSubtreeFacts| {
+        (was_tracked_by_style_engine || !removing_steps_do_nothing(node, facts))
+            && !character_data_removing_steps_do_nothing(node, facts)
     };
     // NB: A subtree that leaves a connected tree becomes disconnected as a whole, and the elements with IDs in it
     //     leave the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any removing
@@ -290,7 +315,10 @@ fn run_removing_steps_for_subtree(
             id_map::element_disconnected(main_thread, inclusive_descendant, parent_root);
         });
     }
-    if steps_may_do_something(node) {
+    // OPTIMIZATION: What the tests read that is the same for every node of the subtree is read once, and again after
+    //               each call into C++, which can change it.
+    let mut facts = RemovalSubtreeFacts::of(parent, parent_root);
+    if steps_may_do_something(node, &facts) {
         hooks::run_removing_steps(
             main_thread,
             node,
@@ -300,6 +328,7 @@ fn run_removing_steps_for_subtree(
             was_tracked_by_style_engine,
             false,
         );
+        facts = RemovalSubtreeFacts::of(parent, parent_root);
     }
     let is_parent_connected = parent.is_connected();
 
@@ -308,7 +337,7 @@ fn run_removing_steps_for_subtree(
     //        with descendant, callback name "disconnectedCallback", and « ».
     //     2. Run the removing steps with descendant, false, and parent.
     for_each_shadow_including_descendant(node, &mut |descendant| {
-        if !steps_may_do_something(descendant) {
+        if !steps_may_do_something(descendant, &facts) {
             return;
         }
         hooks::run_removing_steps(
@@ -320,6 +349,7 @@ fn run_removing_steps_for_subtree(
             was_tracked_by_style_engine,
             is_parent_connected,
         );
+        facts = RemovalSubtreeFacts::of(parent, parent_root);
     });
 }
 

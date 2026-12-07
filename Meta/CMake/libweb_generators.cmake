@@ -291,6 +291,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/includes.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/interface_declaration.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/interfaces.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/intrinsic_objects.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/intrinsics.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/json_conversions.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
@@ -322,6 +323,7 @@ function (generate_js_bindings target)
         IntrinsicDefinitions.cpp IntrinsicDefinitions.h
         AudioWorkletExposedInterfaces.cpp AudioWorkletExposedInterfaces.h
         DedicatedWorkerExposedInterfaces.cpp DedicatedWorkerExposedInterfaces.h
+        ServiceWorkerExposedInterfaces.cpp ServiceWorkerExposedInterfaces.h
         SharedWorkerExposedInterfaces.cpp SharedWorkerExposedInterfaces.h
         WindowExposedInterfaces.cpp WindowExposedInterfaces.h
         WrapperFactory.cpp)
@@ -344,6 +346,7 @@ function (generate_js_bindings target)
 
     set(GLOBAL_MIXIN_HEADERS
         "${CMAKE_CURRENT_BINARY_DIR}/Bindings/DedicatedWorkerGlobalScopeGlobalMixin.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/Bindings/ServiceWorkerGlobalScopeGlobalMixin.h"
         "${CMAKE_CURRENT_BINARY_DIR}/Bindings/SharedWorkerGlobalScopeGlobalMixin.h"
         "${CMAKE_CURRENT_BINARY_DIR}/Bindings/WindowGlobalMixin.h")
     if (ENABLE_INSTALL_HEADERS)

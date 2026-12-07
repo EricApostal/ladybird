@@ -136,9 +136,13 @@ EventResult DragAndDropEventHandler::handle_drag_start(
     //        The file's contents and name.
     for (auto& file : files) {
         auto contents = file.take_contents();
-        auto mime_type = MimeSniff::Resource::sniff(contents);
+        if (contents.is_error()) {
+            warnln("Unable to read dragged file {}: {}", file.name(), contents.error());
+            continue;
+        }
 
-        m_drag_data_store->add_file(Utf16FlyString::from_utf8(mime_type.essence()), move(contents), file.name());
+        auto mime_type = MimeSniff::Resource::sniff(contents.value());
+        m_drag_data_store->add_file(Utf16FlyString::from_utf8(mime_type.essence()), contents.release_value(), file.name());
     }
 
     // FIXME: 6. If the list of dragged nodes is not empty, then extract the microdata from those nodes into a JSON form, and
@@ -573,7 +577,7 @@ GC::Ref<DOM::Event> DragAndDropEventHandler::fire_a_drag_and_drop_event(
     event_init.button = button;
     event_init.buttons = buttons;
 
-    auto event = HTML::create_drag_event(name, event_init, page_offset.x().to_double(), page_offset.y().to_double(), offset.x().to_double(), offset.y().to_double(), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(document)), *m_drag_data_store, m_current_drag_operation);
+    auto event = HTML::create_drag_event(name, event_init, page_offset.x().to_double(), page_offset.y().to_double(), offset.x().to_double(), offset.y().to_double(), HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)), *m_drag_data_store, m_current_drag_operation);
 
     // The "create an event" AO in step 9 should set these.
     event->set_initialized(true);

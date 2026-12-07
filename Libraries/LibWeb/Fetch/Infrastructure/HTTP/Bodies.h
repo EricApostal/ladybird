@@ -58,7 +58,8 @@ public:
 
     // A body that extraction made keeps its source and length, and is never sniffed.
     [[nodiscard]] static GC::Ref<Body> create(GC::Ref<Streams::ReadableStream>, FetchBody = {});
-    [[nodiscard]] static GC::Ref<Body> create_over_bytes(JS::Realm&, Core::ImmutableBytes);
+    // The stream is a new ReadableStream, which the body sets up, in the realm that script sees the body in.
+    [[nodiscard]] static GC::Ref<Body> create_over_bytes(GC::Ref<Streams::ReadableStream>, Core::ImmutableBytes);
     // The reader reads the resource header from where the body's bytes arrive.
     [[nodiscard]] static GC::Ref<Body> create_over_arriving_bytes(GC::Ref<Streams::ReadableStream>, ResourceHeaderReader);
 
@@ -74,8 +75,8 @@ public:
 
     [[nodiscard]] GC::Ref<Body> clone(HTML::EnvironmentSettingsObject&);
 
-    void fully_read(JS::Realm&, ProcessBodyCallback process_body, ProcessBodyErrorCallback process_body_error, TaskDestination) const;
-    GC::Ref<Streams::ReadableStreamDefaultReader> incrementally_read(JS::Realm&, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination);
+    void fully_read(HTML::EnvironmentSettingsObject&, ProcessBodyCallback process_body, ProcessBodyErrorCallback process_body_error, TaskDestination) const;
+    GC::Ref<Streams::ReadableStreamDefaultReader> incrementally_read(HTML::EnvironmentSettingsObject&, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination);
     GC::Ref<Streams::ReadableStreamDefaultReader> incrementally_read(ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination);
     void incrementally_read_loop(Streams::ReadableStreamDefaultReader& reader, TaskDestination, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error);
 
@@ -114,7 +115,9 @@ struct BodyWithType {
     Optional<Utf16String> type;
 };
 
-WEB_API GC::Ref<Body> byte_sequence_as_body(JS::Realm&, ReadonlyBytes);
+// NB: The stream is that of steps 1 to 4 of extracting the bytes, a new ReadableStream set up with byte reading support
+//     in the realm of the caller.
+WEB_API GC::Ref<Body> byte_sequence_as_body(GC::Ref<Streams::ReadableStream>, ReadonlyBytes);
 WEB_API void cancel_incremental_read(Streams::ReadableStreamDefaultReader&);
 
 }

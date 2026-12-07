@@ -35,7 +35,7 @@
 namespace Web::HTML {
 
 // NB: Keep the element from growing; its state moves to Rust over time.
-static_assert(sizeof(HTMLTextAreaElement) == 280);
+static_assert(sizeof(HTMLTextAreaElement) == 256);
 
 HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
@@ -108,7 +108,7 @@ void HTMLTextAreaElement::did_lose_focus()
     // or else when the control loses focus
     auto change_event = DOM::Event::create(
         HTML::EventNames::change,
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+        HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     change_event->set_bubbles(true);
     dispatch_event(change_event);
 }
@@ -141,7 +141,7 @@ void HTMLTextAreaElement::clear_algorithm()
     // Unlike their associated reset algorithms, changes made to form controls as part of these algorithms do count as
     // changes caused by the user (and thus, e.g. do cause input events to fire).
     UIEvents::InputEventOptions input_event_init;
-    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     dispatch_event(input_event);
 }
 
@@ -305,7 +305,9 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"display: flex;"sv);
+            // NB: unicode-bidi is not inherited, but the paragraphs of the text take the textarea's, which is plaintext with
+            //     dir=auto.
+            style->set_declarations_from_text(u"display: flex; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*element, *style);
     }
@@ -316,7 +318,7 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"width: 100%;"sv);
+            style->set_declarations_from_text(u"width: 100%; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*m_inner_text_element, *style);
     }
@@ -475,7 +477,7 @@ void HTMLTextAreaElement::did_edit_text_node(Utf16FlyString const& input_type, O
     input_event_init.data = data;
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
     input_event_init.is_composing = document().is_input_method_composing();
-    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     dispatch_event(input_event);
 
     update_placeholder_visibility();

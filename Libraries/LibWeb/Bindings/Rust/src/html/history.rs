@@ -12,15 +12,16 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Trace, Value, Vm};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
 };
+use crate::bindings::world_value::value_for_world_of_call;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::html::navigate_event::dom_exception;
@@ -103,7 +104,7 @@ impl History {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-state
-    pub(crate) fn state(&self, _: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn state(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
         if !self.document.is_fully_active() {
             return Err(dom_exception(
@@ -113,7 +114,8 @@ impl History {
         }
 
         // 2. Return this's state.
-        Ok(self.state.get())
+        // NB: Script of another world than the main one sees the state in its own realm.
+        Ok(value_for_world_of_call(cx, self.state.get()))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#delta-traverse
@@ -387,10 +389,12 @@ pub extern "C" fn web_rust_history_set_state_to_null(history: &InterfaceCell) {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_history_restore_state(
     history: &InterfaceCell,
-    target_realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     classic_history_api_state: ak::Span<'_, u8>,
 ) {
-    let vm = Vm::of_this_thread();
+    let vm = settings.vm();
+    // NB: The target realm is the realm of the relevant settings object of the document.
+    let target_realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let cx = CallContext::new(vm, target_realm);
 
     // 2. Let state be StructuredDeserialize(entry's classic history API state, targetRealm). If this throws an

@@ -72,7 +72,6 @@ impl ListBeingPlaced<'_> {
                 && facts.backdrop_reader.is_none()
                 && !filter_may_spread_at_some_sample(tree, effect)
                 && facts.why_compositor_cannot_composite_it_or_effect_around.is_none()
-                && !facts.holds_records_blending_with_what_is_below_them
                 && !facts.holds_run_sorted_by_depth;
         });
         if !may_hold_content_of_several_spaces.contains(&true) {
@@ -143,13 +142,11 @@ impl ListBeingPlaced<'_> {
                     let reach_in_space_of_node = if space_of_run(run_index) == space_of_node {
                         reach_of_run
                     } else {
-                        let geometry = &self.geometries[space_of_node.0];
-                        let drawn_within = (!self.context_moves_within_space(run.context, space_of_node))
-                            .then(|| run.ink_bounds.to_float());
-                        geometry.part_of_extent_reached_by(geometry.reach_of_content(
-                            &self.filters_and_clips,
-                            drawn_within,
+                        self.geometries[space_of_node.0].part_of_extent_reached_by(self.reach_of_content_in_space(
+                            space_of_node,
+                            run.ink_bounds.to_float(),
                             run.context,
+                            self.context_moves_within_space(run.context, space_of_node),
                         ))
                     };
                     let reach = &mut reach_by_effect_index[effect.0 as usize];

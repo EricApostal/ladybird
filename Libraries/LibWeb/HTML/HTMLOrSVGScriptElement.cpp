@@ -35,7 +35,7 @@ namespace Web::HTML {
 
 static GC::Ref<DOM::Event> create_event_for_element(DOM::Element& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 static bool is_in_a_use_element_shadow_tree(DOM::Node const& node)
@@ -85,7 +85,7 @@ WebIDL::ExceptionOr<void> HTMLOrSVGScriptElement::prepare_script_text()
         //          in other engines, consistently with the script text setters.
         m_script_text = TRY(TrustedTypes::get_trusted_type_compliant_string(
             TrustedTypes::TrustedTypeName::TrustedScript,
-            HTML::relevant_global_object(element.document()),
+            HTML::relevant_settings_object(element.document()),
             element.child_text_content(),
             sink,
             TrustedTypes::Script.view()));
@@ -170,8 +170,14 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
     case Step::SetParserDocument:
         self.m_parser_document = as_if<DOM::Document>(other);
         return false;
-    case Step::PrepareScriptText:
-        return !self.prepare_script_text().is_exception();
+    case Step::PrepareScriptText: {
+        auto result = self.prepare_script_text();
+        if (result.is_exception()) {
+            WebIDL::discard_exception(result.exception());
+            return false;
+        }
+        return true;
+    }
     case Step::ScriptTextIsEmpty:
         return self.m_script_text.is_empty();
     case Step::HasSourceAttribute:
@@ -430,7 +436,7 @@ void HTMLOrSVGScriptElement::fetch_inline_module_script()
     });
 
     // 3. Fetch an inline module script graph, given source text, base URL, settings object, options, and with the following steps given result:
-    HTML::fetch_inline_module_script_graph(element.document().url().to_byte_string(), m_script_text.utf16_view(), element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
+    HTML::fetch_inline_module_script_graph(element.document().url().to_byte_string(), m_script_text, element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
 }
 
 void HTMLOrSVGScriptElement::set_script_text_from_parser()

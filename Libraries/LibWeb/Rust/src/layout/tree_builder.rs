@@ -23,13 +23,15 @@ use crate::layout::node_data::{
     GENERATED_FOR_MARKER, NodeData, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
 };
 use crate::layout::quote_depth::QuoteDepthCursor;
-use crate::layout::text_chunker::{GraphemeSegmenter, code_point_at, code_unit_length_for_code_point};
+use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork, UnplacedLayoutNode};
 use crate::layout::tree_plan::planner::StaleSubtreeScope;
 use crate::layout::tree_plan::table_fixup::{AnonymousTableBoxKind, display_for_table_fixup, is_tabular_container};
 use crate::layout::tree_update_marks::layout_tree_update_reuse_reason;
 use crate::layout::{ComputedValuesView, FfiDisplay};
 use crate::painting::paint_read::PaintRead;
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{code_point_at, code_unit_length_for_code_point};
 
 mod driver;
 mod list_unit;
@@ -379,15 +381,22 @@ fn has_unrendered_flat_tree_ancestor(host: &TreeBuilderHost<'_>, style_node: Opt
     let arena = host.arena();
     let mut ancestor = style_node.and_then(|style_node| arena.flat_tree_parent(style_node));
     while let Some(current) = ancestor {
-        if !arena
-            .published_box_facts(Some(current))
-            .is_some_and(|facts| !facts.display.is_none())
-        {
+        let Some(facts) = arena.published_box_facts(Some(current)) else {
+            return true;
+        };
+        if facts.display.is_none() || skips_contents(facts) {
             return true;
         }
         ancestor = arena.flat_tree_parent(current);
     }
     false
+}
+
+// https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+/// Whether a box with `facts` skips its contents, which keeps a top-layer element among them from rendering too.
+pub(crate) fn skips_contents(facts: crate::css::style::PublishedBoxFacts) -> bool {
+    facts.content_visibility == crate::css::css_enums::content_visibility::HIDDEN
+        && crate::css::computed_value_views::containment_applies_to_principal_box(facts.display)
 }
 
 /// A document's layout tree build, which the host sends its render state: builds or updates the
@@ -1930,7 +1939,7 @@ impl crate::layout::tree_plan::table_fixup::TableFixupTree for TreeBuilderHost<'
             .expect("text was just refreshed")
             .text
             .iter()
-            .all(|unit| matches!(unit, 0x09..=0x0d | 0x20))
+            .all(|&unit| is_ascii_space(unit))
     }
 
     fn remove(&mut self, nodes: &[LayoutNode]) {

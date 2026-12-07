@@ -57,9 +57,8 @@ static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch
     auto js_response = Fetch::Response::create(response, Fetch::Headers::Guard::Response);
 
     auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document, js_response), [](DOM::Document& document, GC::Ref<Fetch::Response>& js_response, DOM::Event*) {
-        auto& realm = document.relevant_settings_object().realm();
-        auto* detail = Bindings::web_rust_bindings_wrap(&realm, to_underlying(Fetch::Response::s_interface_name), js_response.ptr());
-        document.dispatch_event(*DOM::create_custom_event(HighResolutionTime::current_high_resolution_time(realm.global_object()), "ladybirdpdf"_utf16_fly_string, detail));
+        auto& settings_object = document.relevant_settings_object();
+        document.dispatch_event(*DOM::create_custom_event(HighResolutionTime::current_high_resolution_time(settings_object), "ladybirdpdf"_utf16_fly_string, settings_object, *js_response));
     }));
     document.add_event_listener("ladybirdviewerready"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
 }
@@ -254,8 +253,7 @@ static WebIDL::ExceptionOr<void> load_xml_document(GC::Ref<DOM::Document> docume
         dbgln("FIXME: Load html page with an error if read of body failed.");
     });
 
-    auto& realm = document->relevant_settings_object().realm();
-    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
+    navigation_params.response->body()->fully_read(document->relevant_settings_object(), process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
 
     return {};
 }
@@ -349,8 +347,7 @@ static WebIDL::ExceptionOr<void> load_text_document(GC::Ref<DOM::Document> docum
         dbgln("FIXME: Load html page with an error if read of body failed.");
     });
 
-    auto& realm = document->relevant_settings_object().realm();
-    navigation_params.response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
+    navigation_params.response->body()->fully_read(document->relevant_settings_object(), process_body, process_body_error, GC::Ref { document->relevant_settings_object() });
 
     // 6. Return document.
     return {};
@@ -422,13 +419,11 @@ static WebIDL::ExceptionOr<void> load_media_document(GC::Ref<DOM::Document> docu
         TRY(insert_title(document, url_string));
     }
 
-    auto& realm = document->relevant_settings_object().realm();
-
     // 7. Process link headers given document, navigationParams's response, and "media".
     // AD-HOC: document has no navigable until it is activated, so media queries would be evaluated against an empty
     //         viewport. Process the link headers in a networking task instead, which runs once document is fully active
     //         and before the task that step 8 queues when the body has been read.
-    HTML::queue_global_task(HTML::Task::Source::Networking, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(document, navigation_params.response->header_list(), navigation_params.response->url().value()), [](auto& document, auto& response_header_list, auto& url) {
+    HTML::queue_global_task(HTML::Task::Source::Networking, document->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document, navigation_params.response->header_list(), navigation_params.response->url().value()), [](auto& document, auto& response_header_list, auto& url) {
         HTML::HTMLLinkElement::process_link_headers(document, response_header_list, url, HTML::HTMLLinkElement::LinkHeaderPhase::Media);
     }));
 
@@ -443,7 +438,7 @@ static WebIDL::ExceptionOr<void> load_media_document(GC::Ref<DOM::Document> docu
         image_element->set_resource_from_navigation_response(HTML::SharedResourceRequest::create_from_image_response_body(document, document->url(), *navigation_params.response->body(), false, stop_parsing));
     } else {
         navigation_params.response->body()->fully_read(
-            realm,
+            document->relevant_settings_object(),
             GC::create_function(GC::Heap::the(), GC::captures(stop_parsing), [](auto& stop_parsing, ByteBuffer) { stop_parsing->function()(); }),
             GC::create_function(GC::Heap::the(), [](Streams::StreamError) { }),
             GC::Ref { document->relevant_settings_object() });

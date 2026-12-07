@@ -69,6 +69,7 @@
 #include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/InputState.h>
@@ -459,6 +460,12 @@ void PageClient::set_ongoing_navigation(Web::HTML::CrossProcessId navigable_id, 
 {
     if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr()))
         navigable->adopt_navigation_started_in_ui_process(move(navigation_id));
+}
+
+void PageClient::adopt_held_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+{
+    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr()))
+        navigable->adopt_navigation_held_in_ui_process(move(navigation_id));
 }
 
 void PageClient::navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id)
@@ -1079,11 +1086,6 @@ void PageClient::page_did_update_editing_history_state(bool can_undo, bool can_r
     client().async_did_update_editing_history_state(m_id, can_undo, can_redo);
 }
 
-void PageClient::page_did_change_pointer_lock(bool locked)
-{
-    client().async_did_change_pointer_lock(m_id, locked);
-}
-
 void PageClient::page_did_change_focused_editable_element()
 {
     client().update_input_method_state(m_id);
@@ -1132,6 +1134,16 @@ void PageClient::page_did_request_fullscreen_window()
 void PageClient::page_did_request_exit_fullscreen()
 {
     client().async_did_request_exit_fullscreen(m_id);
+}
+
+void PageClient::page_did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation)
+{
+    client().async_did_request_pointer_lock(m_id, document_id, has_transient_activation);
+}
+
+void PageClient::page_did_release_pointer_lock(bool released_by_document)
+{
+    client().async_did_release_pointer_lock(m_id, released_by_document);
 }
 
 void PageClient::page_did_exit_picture_in_picture()
@@ -1427,13 +1439,9 @@ void PageClient::page_did_request_link_context_menu(Web::HTML::CrossProcessId lo
     client().async_did_request_link_context_menu(m_id, local_root_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), target, modifiers, text_fragment_generation_id);
 }
 
-void PageClient::page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString const& target, unsigned modifiers, Optional<Gfx::Bitmap const*> bitmap_pointer, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type)
+void PageClient::page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString const& target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type)
 {
-    Optional<Gfx::ShareableBitmap> bitmap;
-    if (bitmap_pointer.has_value() && bitmap_pointer.value())
-        bitmap = bitmap_pointer.value()->to_shareable_bitmap();
-
-    client().async_did_request_image_context_menu(m_id, local_root_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), target, modifiers, bitmap, move(link_navigation), move(image_mime_type));
+    client().async_did_request_image_context_menu(m_id, local_root_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), target, modifiers, image_can_be_copied, move(link_navigation), move(image_mime_type));
 }
 
 void PageClient::page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const& menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation)
@@ -1874,6 +1882,32 @@ void PageClient::page_did_lose_request_server_connection(Optional<Utf16String> c
         client().on_request_server_connection(*handle, {}, top_level_site);
 }
 
+void PageClient::page_did_request_service_worker_termination_for_testing(Web::ServiceWorker::ServiceWorkerId service_worker_id, bool kill_process)
+{
+    auto* test_connection = client().test_connection();
+    if (!test_connection)
+        return;
+
+    auto response = test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::DidRequestServiceWorkerTerminationForTesting>(m_id, service_worker_id, kill_process);
+    if (!response) {
+        dbgln("WebContent client disconnected during DidRequestServiceWorkerTerminationForTesting. Exiting peacefully.");
+        Core::Process::terminate_immediately(0);
+    }
+}
+
+void PageClient::page_did_request_reload_of_stored_service_worker_registrations_for_testing()
+{
+    auto* test_connection = client().test_connection();
+    if (!test_connection)
+        return;
+
+    auto response = test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::DidRequestReloadOfStoredServiceWorkerRegistrationsForTesting>(m_id);
+    if (!response) {
+        dbgln("WebContent client disconnected during DidRequestReloadOfStoredServiceWorkerRegistrationsForTesting. Exiting peacefully.");
+        Core::Process::terminate_immediately(0);
+    }
+}
+
 void PageClient::page_did_simulate_worker_request_server_connection_loss()
 {
     auto* test_connection = client().test_connection();
@@ -1934,6 +1968,68 @@ void PageClient::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadc
     client().async_did_post_broadcast_channel_message(m_id, message);
 }
 
+void PageClient::page_did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest const& request)
+{
+    client().async_did_schedule_service_worker_job(m_id, request);
+}
+
+void PageClient::page_did_request_service_worker_registration(Web::HTML::EnvironmentId const& environment_id, Web::ServiceWorker::ServiceWorkerRequestId request_id, URL::URL const& client_url)
+{
+    client().async_did_request_service_worker_registration(m_id, environment_id, request_id, client_url);
+}
+
+void PageClient::page_did_request_service_worker_registrations(Web::HTML::EnvironmentId const& environment_id, Web::ServiceWorker::ServiceWorkerRequestId request_id)
+{
+    client().async_did_request_service_worker_registrations(m_id, environment_id, request_id);
+}
+
+void PageClient::page_did_set_execution_ready_flag(Web::HTML::EnvironmentId const& environment_id)
+{
+    client().async_did_set_execution_ready_flag(m_id, environment_id);
+}
+
+void PageClient::page_did_dispatch_dom_content_loaded_for_service_worker_jobs(Web::HTML::EnvironmentId const& environment_id)
+{
+    client().async_did_dispatch_dom_content_loaded_for_service_worker_jobs(m_id, environment_id);
+}
+
+void PageClient::page_did_request_service_worker_ready(Web::HTML::EnvironmentId const& environment_id, Web::ServiceWorker::ServiceWorkerRequestId request_id, URL::URL const& creation_url)
+{
+    client().async_did_request_service_worker_ready(m_id, environment_id, request_id, creation_url);
+}
+
+void PageClient::page_did_release_cache_objects(Web::HTML::EnvironmentId const& environment_id, Vector<u64> const& cache_ids)
+{
+    client().async_did_release_cache_objects(m_id, environment_id, cache_ids);
+}
+
+Web::HubWillReply PageClient::page_did_request_cache_storage_operation(Web::HTML::EnvironmentId const& environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest const& request)
+{
+    client().async_did_request_cache_storage_operation(m_id, environment_id, request_id, request);
+    return Web::HubWillReply::Yes;
+}
+
+void PageClient::page_did_request_navigation_preload(Web::HTML::EnvironmentId const& environment_id, Web::ServiceWorker::ServiceWorkerRequestId request_id, Web::ServiceWorker::ServiceWorkerRegistrationId registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+{
+    client().async_did_request_navigation_preload(m_id, environment_id, request_id, registration_id, operation, header_value);
+}
+
+Web::HubWillReply PageClient::page_did_request_service_worker_fetch_channel(Web::ServiceWorker::ServiceWorkerRequestId request_id, Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerId service_worker_id)
+{
+    client().async_did_request_service_worker_fetch_channel(m_id, request_id, client_id, service_worker_id);
+    return Web::HubWillReply::Yes;
+}
+
+void PageClient::page_did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId const& client_id, Web::ServiceWorker::ServiceWorkerId service_worker_id)
+{
+    client().async_did_fetch_subresource_with_service_worker(m_id, client_id, service_worker_id);
+}
+
+void PageClient::page_did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, Web::ServiceWorker::ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)
+{
+    client().async_did_post_message_to_service_worker(m_id, source, service_worker_id, move(message));
+}
+
 void PageClient::page_did_update_resource_count(i32 count_waiting)
 {
     client().async_did_update_resource_count(m_id, count_waiting);
@@ -1965,6 +2061,9 @@ PageClient::NewWebViewResult PageClient::page_did_request_new_web_view(Web::HTML
 
 void PageClient::page_did_close()
 {
+    // NB: The pointer lock state of a closed page would keep its pointer-lock target alive for as long as the process.
+    Web::PointerLock::release_pointer_lock(page());
+
     if (page().has_local_traversable() && page().local_traversable()->has_compositor_context())
         page().local_traversable()->compositor_context().stop_presenting_to_client();
 
@@ -3006,7 +3105,7 @@ Vector<Web::HTML::ScriptRegistry::Description> PageClient::list_devtools_sources
         if (!document)
             continue;
         for (auto const& source : document->script_registry().scripts())
-            results.append(exported_devtools_source_description(*document, source.value.description));
+            results.append(exported_devtools_source_description(*document, source.value));
     }
     return results;
 }
@@ -3018,7 +3117,7 @@ Optional<Web::HTML::ScriptRegistry::Description> PageClient::devtools_source_des
         if (!document)
             continue;
         if (auto script = document->script_registry().script_for_source_code(source_code); script.has_value())
-            return exported_devtools_source_description(*document, script->description);
+            return exported_devtools_source_description(*document, *script);
     }
     return {};
 }
@@ -3095,9 +3194,9 @@ Web::Compositor::CompositorHost const* PageClient::compositor_host() const
     return m_owner.compositor_host();
 }
 
-void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id)
+void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id, Web::ScreenshotOrigin origin)
 {
-    page().queue_screenshot_task(node_id);
+    page().queue_screenshot_task(node_id, origin);
 }
 
 }

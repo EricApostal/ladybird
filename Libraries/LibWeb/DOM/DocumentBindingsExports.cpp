@@ -76,7 +76,6 @@ enum class DocumentObject : u8 {
 
 // The steps of a document without arguments that web_dom_document_run() runs.
 enum class DocumentSteps : u8 {
-    ExitPointerLock,
     WebkitExitFullscreen,
 };
 
@@ -106,7 +105,7 @@ bool web_dom_document_boolean(Document*, DocumentBoolean);
 u8 web_dom_document_ready_state(Document*);
 Element* web_dom_document_element(Document*, DocumentElement);
 void* web_dom_document_object(Document*, DocumentObject);
-void* web_dom_document_default_view(Document*);
+HTML::WindowProxy* web_dom_document_default_view(Document*);
 bool web_dom_document_create_element(RustFFI::HookException*, Document*, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result);
 bool web_dom_document_import_node(RustFFI::HookException*, Document*, Node*, bool self_only, HTML::CustomElementRegistry* registry, Node** result);
 bool web_dom_document_create_event(RustFFI::HookException*, Document*, FlatPtr interface, Event** result);
@@ -118,7 +117,7 @@ bool web_dom_document_exec_command(RustFFI::HookException*, Document*, FlatPtr c
 bool web_dom_document_query_command(RustFFI::HookException*, Document*, QueryCommand, FlatPtr command, bool* boolean_result, FlatPtr* string_result);
 void web_dom_document_run(Document*, DocumentSteps);
 void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
-WebIDL::Promise* web_dom_document_exit_picture_in_picture(Document*);
+void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
 
 FlatPtr web_dom_document_string(Document* document, DocumentString which)
 {
@@ -226,10 +225,9 @@ void* web_dom_document_object(Document* document, DocumentObject which)
 }
 
 // NB: The bindings convert the WindowProxy to the object that scripts of the realm of the call see for it.
-void* web_dom_document_default_view(Document* document)
+HTML::WindowProxy* web_dom_document_default_view(Document* document)
 {
-    auto window_proxy = document->default_view();
-    return window_proxy ? &window_proxy->object() : nullptr;
+    return document->default_view().ptr();
 }
 
 bool web_dom_document_create_element(RustFFI::HookException* exception, Document* document, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result)
@@ -363,8 +361,6 @@ bool web_dom_document_query_command(RustFFI::HookException* exception, Document*
 void web_dom_document_run(Document* document, DocumentSteps steps)
 {
     switch (steps) {
-    case DocumentSteps::ExitPointerLock:
-        return document->exit_pointer_lock();
     case DocumentSteps::WebkitExitFullscreen:
         return document->webkit_exit_fullscreen();
     }
@@ -376,9 +372,9 @@ void web_dom_document_exit_fullscreen(Document* document, WebIDL::Promise* promi
     document->exit_fullscreen(promise);
 }
 
-WebIDL::Promise* web_dom_document_exit_picture_in_picture(Document* document)
+void web_dom_document_exit_picture_in_picture(Document* document, WebIDL::Promise* promise)
 {
-    return document->exit_picture_in_picture().ptr();
+    document->exit_picture_in_picture(*promise);
 }
 }
 

@@ -201,6 +201,8 @@ public:
     // The navigation keeps delaying load events while it is the ongoing navigation.
     void navigation_params_creation_started(Utf16String const& navigation_id);
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
+    void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
+    bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
     void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
@@ -277,7 +279,7 @@ public:
     Utf16String cut_selected_text() const;
     void select_all();
     void paste(Utf16View);
-    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> const&);
+    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
     void undo();
     void redo();
     void set_marked_text_from_input_method(Utf16View text);
@@ -370,6 +372,9 @@ public:
         return *m_compositor_context;
     }
     bool has_compositor_context() const { return m_compositor_context; }
+    // The scale the compositor rasters the navigable at where another navigable draws it, once it reported one.
+    Optional<double> raster_scale_of_embedding() const { return m_raster_scale_of_embedding; }
+    void adopt_compositor_raster_scale_of_embedding(double raster_scale);
     // The context, for the page to retire when the navigable stops hosting the tab's document.
     OwnPtr<Compositor::CompositorContextHandle> take_compositor_context();
 
@@ -524,6 +529,7 @@ private:
     PerformedScroll perform_a_scroll_of_a_scrolling_box(Web::AsyncScrollNodeStableID, ScrollOfScrollingBox const&);
     PerformedScroll perform_a_scroll_of_the_layout_viewport(CSSPixelPoint delta, Bindings::ScrollBehavior, ScrollTrigger, Optional<CSSPixelPoint> relative_displacement, Painting::ScrollKind, Compositing::ScrollAnimationKind, InstantScrollRequester);
     bool adopt_compositor_visual_viewport_scale(Optional<float> scale);
+    void decode_images_of_shown_documents_at_sizes_drawn();
     Gfx::FloatPoint device_scroll_offset(CSSPixelPoint) const;
     GC::Ptr<WebIDL::Promise> continue_in_flight_user_smooth_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint position, Optional<CSSPixelPoint> relative_displacement, Compositing::ScrollAnimationKind);
     Optional<CSSPixelPoint> scroll_offset_for(Web::AsyncScrollNodeStableID) const;
@@ -672,6 +678,7 @@ private:
     NonnullOwnPtr<Compositor::NavigablePresenter> m_presenter { make<Compositor::NavigablePresenter>() };
     u64 m_committed_generation { 0 };
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
+    Optional<double> m_raster_scale_of_embedding;
     RefPtr<Core::Timer> m_async_scroll_hover_update_timer;
     Vector<ScrollSequence> m_scroll_sequences;
     u64 m_last_scroll_move_ordinal { 0 };

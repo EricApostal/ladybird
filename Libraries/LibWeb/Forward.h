@@ -175,7 +175,6 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class RTCCertificate;
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
@@ -429,6 +428,7 @@ struct ParsingParams;
 
 namespace Web::DOM {
 
+class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
@@ -748,6 +748,7 @@ class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
 class SanitizerConfiguration;
+class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedResourceRequest;
@@ -767,7 +768,6 @@ class WindowEnvironmentSettingsObject;
 class WindowProxy;
 class Worker;
 class WorkerAgentParent;
-class WorkerDebugConsoleClient;
 class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
 class Worklet;
@@ -874,7 +874,6 @@ class MediaSession;
 namespace Web::MediaSourceExtensions {
 
 class MediaSource;
-class MediaSourceHandle;
 
 }
 
@@ -963,7 +962,10 @@ class Selection;
 
 namespace Web::ServiceWorker {
 
+struct CacheStorageRequest;
+
 class CacheStorage;
+class Clients;
 class ServiceWorker;
 class ServiceWorkerContainer;
 class ServiceWorkerRegistration;

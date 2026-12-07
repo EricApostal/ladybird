@@ -98,6 +98,7 @@ private:
     virtual Messages::HubServer::ViewUnloadByUserCheckResponse view_unload_by_user_check(u64 view_id) override;
     virtual void view_unload_by_user(u64 view_id) override;
     virtual void forget_state_of_discarded_tab(u64 discarded_tab_state_id) override;
+    virtual void release_held_source_of_navigation(Utf16String navigation_id) override;
     virtual Messages::HubServer::ViewHistoryStepAtDeltaResponse view_history_step_at_delta(u64 view_id, i32 delta) override;
     virtual Messages::HubServer::ViewLookUpSelectedTextAtResponse view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position) override;
     virtual Messages::HubServer::ViewPageDescriptionResponse view_page_description(u64 view_id) override;
@@ -214,6 +215,7 @@ private:
     virtual void view_ignore_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_learn_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action) override;
+    virtual void view_copy_context_menu_image(u64 view_id) override;
     virtual void view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) override;
     virtual void view_debug_request(u64 view_id, ByteString request, ByteString argument) override;
     virtual void view_dump_gc_graph(u64 view_id) override;
@@ -248,6 +250,8 @@ private:
     virtual void view_request_close(u64 view_id) override;
     virtual void view_exit_fullscreen(u64 view_id) override;
     virtual void view_deny_fullscreen_window(u64 view_id) override;
+    virtual void view_exit_pointer_lock(u64 view_id) override;
+    virtual void view_did_capture_pointer(u64 view_id) override;
     virtual void view_set_is_fullscreen(u64 view_id, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void view_reset_site_permissions(u64 view_id, URL::Origin origin) override;
 };

@@ -12,12 +12,11 @@
 //! band bound to another list or geometry bins its tiles again, and a tile that holds what it held before gets the
 //! content hash it had before.
 
-use super::builder::{HEADER_SIZE, inline_clips_of, read_command};
+use super::builder::{HEADER_SIZE, read_command};
 use super::commands::{
     ClipNodeIndex, ContextRef, DisplayListCommandRun, DisplayListCommandType, DrawCompositedContext, EffectNodeIndex,
     PaintCaret, PaintScrollBar, SpatialNodeIndex,
 };
-use super::effect_clip_plan::EffectClipPlan;
 use super::effect_geometry::{
     FiltersOfEffects, LARGEST_FILTER_READ_REACH_IN_DEVICE_PIXELS, backdrop_filter_read_reach,
     filter_read_reach_in_device_pixels, nearest_effects_at_or_above_where, spreading_filter_of,
@@ -51,10 +50,7 @@ mod coverage;
 
 pub(crate) use chunk_placement::ChunkRecord;
 pub use chunk_placement::{ChunkPlacedInRasterSpace, PlacedRecordRangeIndex, RecordIndexInChunk, RecordTable};
-use chunk_placement::{
-    FRAME_STATE_LIVE_CONTENT, FRAME_STATE_SAMPLED_BACKGROUND_COLOR, FRAME_STATE_SPACES_OF_INLINE_CLIPS,
-    PlacedRecordRange, background_color_animation_effect_of,
-};
+use chunk_placement::{PlacedRecordRange, background_color_animation_effect_of};
 pub use coverage::TileCoverage;
 
 pub type ContentHash = u128;
@@ -215,7 +211,6 @@ impl LayerRasterSettings {
 
 pub struct TileKeyingOfList<'a> {
     display_list: &'a DisplayListStorage,
-    effect_clips: &'a EffectClipPlan,
     tree: &'a VisualContextTree,
     frame_state: FrameStateReadByReplay<'a>,
     // Worked out on first use, as most frames bind no band and key no tile.
@@ -254,7 +249,6 @@ impl<'a> TileKeyingOfList<'a> {
             nearest_effects_at_or_above_where(tree, |effect, _| is_composited_by_effect_index[effect.0 as usize]);
         Self {
             display_list,
-            effect_clips: display_list.effect_clip_plan(tree),
             tree,
             frame_state,
             run_groups: OnceCell::new(),
@@ -1199,7 +1193,6 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
         let filters_and_clips = FiltersAndClipsOfList {
             tree: list.tree,
             filters: list.filters_of_effects(),
-            effect_clips: list.effect_clips,
         };
         let composited_effect = if context.effect.is_none() {
             EffectNodeIndex::NONE
@@ -1277,7 +1270,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
         let region_in_effect_space = backdrop_filter.region.to_float();
         let backdrop_context = ContextRef {
             spatial: node.spatial,
-            clip: self.list.effect_clips.output_clip(effect),
+            clip: node.output_clip,
             effect,
         };
         let region_reach = self.reach_of_content_within(region_in_effect_space, backdrop_context);
@@ -1433,7 +1426,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
             content_hash = self.content_hash_of_effect_node(
                 effect,
                 content_hash,
-                self.clip_content_hash(self.list.effect_clips.output_clip(effect)),
+                self.clip_content_hash(tree.effect_output_clip(effect)),
                 scope,
             );
             cached_hashes.cache(effect.0, content_hash);
@@ -1459,8 +1452,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
             },
         );
         for effect in effects_to_hash.into_iter().rev().map(EffectNodeIndex) {
-            let output_clip_hash =
-                self.clip_content_hash_near_area(self.list.effect_clips.output_clip(effect), near_area);
+            let output_clip_hash = self.clip_content_hash_near_area(tree.effect_output_clip(effect), near_area);
             content_hash = self.content_hash_of_effect_node(
                 effect,
                 content_hash,
@@ -1580,18 +1572,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
         let list = self.list;
         let frame_state = &list.frame_state;
         let record_bytes = &chunk.records()[record.offset as usize..record.end_offset as usize];
-        let (header, payload) = chunk.record_at(record.offset);
-        if record.frame_state_read_flags & FRAME_STATE_SPACES_OF_INLINE_CLIPS != 0 {
-            for clip in inline_clips_of(&header, payload).filter(|clip| clip.has_own_space) {
-                match self.geometry.world.draw_matrix_if_known(clip.space) {
-                    Some(matrix) => hasher.write_matrix(&matrix),
-                    None => hasher.write_u64(u64::MAX),
-                }
-            }
-        }
-        if record.frame_state_read_flags & (FRAME_STATE_LIVE_CONTENT | FRAME_STATE_SAMPLED_BACKGROUND_COLOR) == 0 {
-            return;
-        }
+        debug_assert_ne!(record.frame_state_read_flags, 0);
         let tree = list.tree;
         for_each_command_including_nested(record_bytes, &mut |command_type, _, payload| {
             if let Some(content) = live_content_of(command_type, payload) {
@@ -2471,11 +2452,10 @@ mod tests {
             .collect()
     }
 
-    fn sliding_box_tree_and_list(
-        overshooting_easing: bool,
+    fn animated_box_tree_and_list(
+        animated_operation: crate::host::FfiVisualAnimationTransformOperationKind,
+        value_at_end: f32,
     ) -> (VisualContextTree, Arc<DisplayListStorage>, SpatialNodeIndex) {
-        use crate::host::FfiVisualAnimationTransformOperationKind;
-        use crate::visual_animation::VisualAnimation;
         let (mut tree, root) = tree_with_root_isolation_effect(1.0);
         let moving_node = tree.append_spatial(
             SpatialData::Transform(TransformData {
@@ -2484,25 +2464,12 @@ mod tests {
             }),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
-        let easing = if overshooting_easing {
-            crate::easing::Easing::CubicBezier {
-                x1: 0.3,
-                y1: 1.6,
-                x2: 0.6,
-                y2: 1.0,
-            }
-        } else {
-            crate::easing::Easing::default()
-        };
-        tree.set_visual_animations(vec![VisualAnimation {
-            easing,
-            ..transform_animation_of(
-                moving_node,
-                FfiVisualAnimationTransformOperationKind::TranslateX,
-                0.0,
-                400.0,
-            )
-        }]);
+        tree.set_visual_animations(vec![transform_animation_of(
+            moving_node,
+            animated_operation,
+            0.0,
+            value_at_end,
+        )]);
         let moving = ContextRef {
             spatial: moving_node,
             ..root
@@ -2516,10 +2483,11 @@ mod tests {
         (tree, display_list, moving_node)
     }
 
-    // An easing that overshoots leaves nothing to bound where the box goes, so it stays in the tiles of the viewport.
+    // A skew through a right angle leaves nothing to bound where the box goes, so it stays in the tiles of the viewport.
     #[test]
     fn an_animation_sample_places_again_only_the_chunks_under_the_node_it_moves() {
-        let (tree, display_list, _) = sliding_box_tree_and_list(true);
+        let (tree, display_list, _) =
+            animated_box_tree_and_list(crate::host::FfiVisualAnimationTransformOperationKind::SkewX, 2.0);
         let at_start = tree.with_visual_animation_samples(0);
         let halfway = tree.with_visual_animation_samples(500_000_000);
         let stack = stack_of(&display_list, &at_start);
@@ -2539,7 +2507,8 @@ mod tests {
 
     #[test]
     fn an_animation_sample_leaves_the_tiles_of_the_space_of_the_node_it_moves_alike() {
-        let (tree, display_list, moving_node) = sliding_box_tree_and_list(false);
+        let (tree, display_list, moving_node) =
+            animated_box_tree_and_list(crate::host::FfiVisualAnimationTransformOperationKind::TranslateX, 400.0);
         let at_start = tree.with_visual_animation_samples(0);
         let halfway = tree.with_visual_animation_samples(500_000_000);
         let stack = stack_of(&display_list, &at_start);
@@ -3017,7 +2986,8 @@ mod tests {
     #[test]
     fn a_kept_tile_with_no_raster_margin_known_reads_the_sampled_opacity_of_an_effect_without_a_layer_again() {
         let (mut tree, root) = tree_with_root_isolation_effect(1.0);
-        let faded = tree.append_effect_node_under(root, effects(1.0, CompositingAndBlendingOperator::Normal));
+        // An effect that blends with what is below it gets no layer for its animated opacity.
+        let faded = tree.append_effect_node_under(root, effects(1.0, CompositingAndBlendingOperator::Overlay));
         tree.set_visual_animations(vec![opacity_animation_of(faded.effect, 1.0, 0.2)]);
         let region_of_glass = IntRect::new(590, 540, 40, 40);
         let blur_radius_past_largest_raster_margin = LARGEST_RASTER_MARGIN_IN_DEVICE_PIXELS as f32;
@@ -3384,7 +3354,8 @@ mod tests {
     // A box that the compositor scales up from nothing shows at a tiny part of its raster scale at first.
     #[test]
     fn a_band_shown_at_a_tiny_part_of_its_raster_scale_keys_only_the_cells_its_content_reaches() {
-        let (tree, display_list, _) = sliding_box_tree_and_list(false);
+        let (tree, display_list, _) =
+            animated_box_tree_and_list(crate::host::FfiVisualAnimationTransformOperationKind::TranslateX, 400.0);
         let at_start = tree.with_visual_animation_samples(0);
         let stack = stack_of(&display_list, &at_start);
         let animated_space = RasterSpaceIndex(1);

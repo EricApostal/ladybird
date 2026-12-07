@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Value, Vm};
+use libjs_rust::api::{MarkedVec, Trace, Value, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
@@ -21,6 +21,7 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::TimelineRecordRef;
 
 use super::document_or_shadow_root::{NodeCollection, node_collection};
+use super::fragment_directive::FragmentDirective;
 use super::node::node_of;
 pub(crate) use super::node::{
     append, child_element_count, first_element_child, get_element_by_id, last_element_child, prepend, replace_children,
@@ -32,7 +33,7 @@ use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_objec
 use crate::animations::document_or_shadow_root;
 use crate::animations::document_timeline::DocumentTimeline;
 use crate::bindings::callback::{CallbackInterface, CallbackInterfaceObject};
-use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm};
+use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_in_realm, window_proxy_object};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
     DomNode, check_validity, dom_exception, hook_exception, kept_collection, validate_and_extract_exception,
@@ -41,7 +42,7 @@ use crate::bindings::dom_node::{
 use crate::bindings::dom_range::DomRange;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
+use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
 use crate::html::custom_element_registry::CustomElementRegistry;
@@ -752,8 +753,7 @@ enum DocumentObject {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum DocumentSteps {
-    ExitPointerLock = 0,
-    WebkitExitFullscreen = 1,
+    WebkitExitFullscreen = 0,
 }
 
 /// The queries of the editing commands that web_dom_document_query_command() runs.
@@ -846,7 +846,7 @@ unsafe extern "C" {
     ) -> bool;
     fn web_dom_document_run(document: *mut c_void, steps: DocumentSteps);
     fn web_dom_document_exit_fullscreen(document: *mut c_void, promise: *mut c_void);
-    fn web_dom_document_exit_picture_in_picture(document: *mut c_void) -> *mut c_void;
+    fn web_dom_document_exit_picture_in_picture(document: *mut c_void, promise: *mut c_void);
 }
 
 /// The string of the document, which C++ keeps.
@@ -976,7 +976,8 @@ pub(crate) enum BooleanOrImportNodeOptions {
 pub(crate) use super::document_or_shadow_root::{
     active_element, adopted_style_sheets, children, custom_element_registry, element_from_point, elements_from_point,
     fullscreen_element, get_elements_by_class_name, get_elements_by_tag_name, get_elements_by_tag_name_ns, move_before,
-    picture_in_picture_element, query_selector, query_selector_all, set_adopted_style_sheets, style_sheets,
+    picture_in_picture_element, pointer_lock_element, query_selector, query_selector_all, set_adopted_style_sheets,
+    style_sheets,
 };
 
 fn document_ptr(this: &DomNode) -> *mut c_void {
@@ -1029,8 +1030,11 @@ pub(crate) fn compat_mode(this: &DomNode, _: &mut CallContext) -> WebIdlResult<U
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective
-pub(crate) fn fragment_directive(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-    Ok(document_object(this, cx, DocumentObject::FragmentDirective).expect("a document has a FragmentDirective"))
+pub(crate) fn fragment_directive(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Ref<FragmentDirective>> {
+    // SAFETY: The node is a live document, which keeps its FragmentDirective.
+    let fragment_directive = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::FragmentDirective) };
+    // SAFETY: LibWeb returns the cell of a live FragmentDirective.
+    Ok(unsafe { cell_from_abi(fragment_directive) })
 }
 
 /// https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
@@ -1080,9 +1084,8 @@ pub(crate) fn default_view(this: &DomNode, _: &mut CallContext) -> WebIdlResult<
     // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
     // SAFETY: The node is a live document.
     let window_proxy = unsafe { web_dom_document_default_view(document_ptr(this)) };
-    // SAFETY: LibWeb returns null or the live object of a WindowProxy.
-    Ok(NonNull::new(window_proxy.cast::<Object>())
-        .map(|window_proxy| unsafe { CppInterface::from_wrapper(Gc::from_non_null(window_proxy)) }))
+    // SAFETY: LibWeb returns null or a live WindowProxy.
+    Ok(unsafe { window_proxy_object(window_proxy) })
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1419,9 +1422,8 @@ pub(crate) fn query_command_value(
 }
 
 /// https://w3c.github.io/pointerlock/#dom-document-exitpointerlock
-pub(crate) fn exit_pointer_lock(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
-    // SAFETY: The node is a live document.
-    unsafe { web_dom_document_run(document_ptr(this), DocumentSteps::ExitPointerLock) };
+pub(crate) fn exit_pointer_lock(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<()> {
+    crate::pointer_lock::exit_pointer_lock_of_document(cx.vm(), *this);
     Ok(())
 }
 
@@ -1440,9 +1442,10 @@ pub(crate) fn webkit_exit_fullscreen(this: &DomNode, _: &mut CallContext) -> Web
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture
-pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-    // SAFETY: The node is a live document, and LibWeb returns a live promise.
-    Ok(unsafe { promise_from_abi(web_dom_document_exit_picture_in_picture(document_ptr(this))) })
+pub(crate) fn exit_picture_in_picture(this: &DomNode, _: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    // SAFETY: The node is a live document, and the promise is live.
+    unsafe { web_dom_document_exit_picture_in_picture(document_ptr(this), promise.as_ptr().cast()) };
+    Ok(())
 }
 
 /// https://w3c.github.io/selection-api/#dom-document-getselection

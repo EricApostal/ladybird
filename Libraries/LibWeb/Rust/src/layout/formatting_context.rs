@@ -546,8 +546,10 @@ pub(crate) fn place_child(
     );
     let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
     let node_facts = NodeFacts::new(pass, node);
+    // NB: An outermost svg element is laid out as a CSS box, so its clip path is laid out as a CSS box's is.
     let has_url_clip_path = node_facts.is_box()
-        && !crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+        && (!crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+            || is_outermost_svg_box(pass, node))
         && node_facts
             .computed_values_view_if_styled()
             .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
@@ -1228,6 +1230,9 @@ pub(crate) struct ChildLayoutResult {
     /// For a table wrapper, the inline size its table box gives it.
     pub table_wrapper_content_inline_size: Option<CssPixels>,
     pub table_box_in_wrapper_border_box_block_size: Option<CssPixels>,
+    /// For the wrapper of a table that establishes an orthogonal flow, the extent of its table box along the inline
+    /// axis of the parent, which is the table's own block axis.
+    pub orthogonal_table_box_in_wrapper_border_box_inline_size: Option<CssPixels>,
     /// For a box with a preferred aspect ratio, the block size of its laid out content.
     pub content_block_size_for_aspect_ratio_minimum: Option<CssPixels>,
     /// For a flex or grid container with a preferred aspect ratio, the block size of the margin boxes of its in-flow
@@ -1817,6 +1822,8 @@ pub(crate) fn register_table_abspos_descendants(run: &FormattingContextRun, pare
                         inline_alignment: AxisEdge::Start,
                         block_alignment: AxisEdge::Start,
                         alignment_derives_from_own_computed_values: false,
+                        inline_safe_fallback: None,
+                        block_safe_fallback: None,
                     },
                     None,
                 );
@@ -2743,6 +2750,9 @@ fn lay_out_run_root_and_contents<'pass>(
         //    the same logic as when sizing as if empty.
         result.automatic_content_block_size = if style.contain_intrinsic_height_has_length() {
             CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
+        } else if containment_facts.is_select_box() {
+            // NB: A select with no options still shows its empty label, which is one line high.
+            style.line_height()
         } else {
             CssPixels::default()
         };
@@ -2968,7 +2978,11 @@ pub(super) fn empty_root_needs_no_formatting_context_algorithm(
         return false;
     }
     match fc_type {
-        FormattingContextType::Block => !NodeFacts::new(pass, box_).display().is_math_inside(),
+        // NB: A box that has the baselines of an empty line while it has no content takes them from the algorithm.
+        FormattingContextType::Block => {
+            let facts = NodeFacts::new(pass, box_);
+            !facts.display().is_math_inside() && !facts.produces_line_box_fragment_when_empty()
+        }
         FormattingContextType::Flex => {
             !float_flex_container_resolves_its_own_automatic_block_size(input)
                 && !input.sizing.root_is_measured_for_its_content_block_size
@@ -3055,6 +3069,7 @@ fn body_input_in_own_frame(
             .treat_block_axis_percentage_insets_as_auto_beyond_root,
         forced_min_border_box_block_size: input.sizing.forced_min_border_box_block_size,
         forced_table_box_border_box_inline_size: input.sizing.forced_table_box_border_box_inline_size,
+        table_ignores_specified_block_size: input.sizing.table_ignores_specified_block_size,
         ..RootSizingDirectives::default()
     };
     std::mem::swap(
@@ -3131,6 +3146,8 @@ fn result_in_parent_frame(
         result.content_block_size_for_aspect_ratio_minimum = None;
         // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
         if result.table_box_in_wrapper_border_box_block_size.is_some() {
+            result.orthogonal_table_box_in_wrapper_border_box_inline_size =
+                result.table_box_in_wrapper_border_box_block_size;
             result.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
         }
     }
@@ -4304,6 +4321,14 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         "the run of {root:?} changed the committed geometry of its root"
     );
     let root_geometry = root_layout.placed_child().geometry;
+    let root_border_box_size = {
+        let metrics = &root_geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        pass.frame.size_to_physical(
+            metrics.border_box_inline_size(collapsed),
+            metrics.border_box_block_size(collapsed),
+        )
+    };
     let fragment_arrival = root_layout.into_fragment_arrival(run);
     let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
         &committed_root_link,
@@ -4337,6 +4362,15 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         None,
         FfiCssPixelPoint::default(),
     );
+    // NB: An outermost svg element is clipped as a CSS box is, and its run does not lay out its clip path, so the
+    //     relayout lays it out again as the placement of the box would.
+    if is_outermost_svg_box(pass, root)
+        && facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()))
+    {
+        svg_formatting_context::lay_out_clip_path_of_css_box(run, root, root_border_box_size);
+    }
 }
 
 #[cfg(test)]
@@ -4421,4 +4455,13 @@ mod baseline_tests {
             .free_subtree(parent)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
+}
+
+/// Whether `node` is the box of an outermost svg element, one that no SVG box contains.
+fn is_outermost_svg_box(pass: &LayoutPass<'_>, node: Node) -> bool {
+    if pass.node_data(node).kind.get() != NodeKind::SVGSVGBox {
+        return false;
+    }
+    let parent = pass.parent(node);
+    parent.is_invalid() || !crate::painting::style_queries::kind_is_svg_element_box(pass.node_data(parent).kind.get())
 }

@@ -7,7 +7,6 @@
 #pragma once
 
 #include <LibGfx/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Forward.h>
@@ -37,7 +36,6 @@ public:
 
     virtual ~OffscreenCanvas() override;
 
-    JS::Object& relevant_global_object() const;
     EnvironmentSettingsObject& relevant_settings_object() const;
 
     virtual GC::Ptr<Bindings::Wrappable> relevant_global_impl() const override { return m_global_object; }
@@ -52,7 +50,7 @@ public:
     void transfer_receiving_steps(TransferredFields const&);
 
     bool is_detached() const { return m_detached; }
-    JS::ThrowCompletionOr<void> throw_if_detached() const;
+    WebIDL::ExceptionOr<void> throw_if_detached() const;
 
     WebIDL::UnsignedLongLong width() const { return m_width; }
     WebIDL::UnsignedLongLong height() const { return m_height; }
@@ -66,7 +64,7 @@ public:
     virtual WebGL::WebGLRenderingContextBase* canvas_webgl_context() const override;
     virtual Page& canvas_page() override;
     virtual DOM::EventTarget& canvas_event_target() override { return *this; }
-    virtual JS::Object& canvas_relevant_global_object() const override { return relevant_global_object(); }
+    virtual EnvironmentSettingsObject& canvas_relevant_settings_object() const override { return relevant_settings_object(); }
     virtual GC::Ptr<Bindings::Wrappable> canvas_relevant_global_impl() const override { return m_global_object; }
     virtual CSS::FontComputer& canvas_font_computer() override;
     virtual CSS::ComputationContext canvas_font_computation_context() override;
@@ -75,6 +73,7 @@ public:
     virtual void did_change_canvas_content() override;
 
     WebIDL::ExceptionOr<GC::Ref<ImageBitmap>> transfer_to_image_bitmap();
+    void convert_to_blob(Optional<Bindings::ImageEncodeOptions> const&, GC::Ref<WebIDL::Promise>);
 
     void set_placeholder_link(Compositor::PlaceholderCanvasLink);
     void commit_to_placeholder();

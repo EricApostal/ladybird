@@ -247,6 +247,7 @@ private:
                     [&](ResolveRedirect::Abandon) { return ByteString::formatted("abandon redirect of {}", fetch(resolve.fetch_id)); });
             },
             [&](ResolveNetworkInterception const& resolve) { return ByteString::formatted("resolve network interception {}", fetch(resolve.fetch_id)); },
+            [&](ResolveHandleFetch const& resolve) { return ByteString::formatted("resolve handle fetch {}", fetch(resolve.fetch_id)); },
             [&](PreloadResponseResolved const& resolved) { return ByteString::formatted("preload response resolved {}", fetch(resolved.fetch_id)); },
             [](TransportControl const& control) { return describe_transport_control(control.operation, control.transport_id); },
             [](NavigationBodyAdopted const&) { return ByteString { "navigation body adopted"sv }; },
@@ -373,7 +374,7 @@ struct FetchHarness {
         auto& settings = (from_document ? *from_document : *document).relevant_settings_object();
         request.set_client(settings.address());
         Web::HTML::TemporaryExecutionContext execution_context { settings.realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        return Web::Fetch::Fetching::fetch(settings.realm(), request, algorithms);
+        return Web::Fetch::Fetching::fetch(settings, request, algorithms);
     }
 
     // Fetches as a navigation does: on a parallel queue, with a transfer lease on each response's body.
@@ -381,7 +382,7 @@ struct FetchHarness {
     {
         Web::HTML::TemporaryExecutionContext execution_context { *realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         auto algorithms = Web::Fetch::Infrastructure::FetchAlgorithms::create(move(input));
-        return Web::Fetch::Fetching::fetch(*realm, request, algorithms, Web::Fetch::Fetching::UseParallelQueue::Yes, Web::Fetch::Fetching::CreateResponseBodyTransferLease::Yes);
+        return Web::Fetch::Fetching::fetch(Web::HTML::principal_realm_settings_object(*realm), request, algorithms, Web::Fetch::Fetching::UseParallelQueue::Yes, Web::Fetch::Fetching::CreateResponseBodyTransferLease::Yes);
     }
 
     void with_execution_context(Function<void()> steps) const

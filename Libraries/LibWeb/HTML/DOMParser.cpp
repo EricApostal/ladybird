@@ -30,20 +30,23 @@ GC::Ref<DOMParser> DOMParser::create()
 DOMParser::~DOMParser() = default;
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
-WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Realm& realm, TrustedTypes::TrustedHTMLOrString string, Bindings::DOMParserSupportedType type)
+// NB: relevant_settings_object is the relevant settings object of this.
+WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(EnvironmentSettingsObject& relevant_settings_object, TrustedTypes::TrustedHTMLOrString string, Bindings::DOMParserSupportedType type)
 {
     // 1. Let compliantString to the result of invoking the Get Trusted Type compliant string algorithm with
     //    TrustedHTML, this's relevant global object, string, "DOMParser parseFromString", and "script".
     auto const compliant_string = TRY(TrustedTypes::get_trusted_type_compliant_string(
         TrustedTypes::TrustedTypeName::TrustedHTML,
-        realm.global_object(),
+        relevant_settings_object,
         move(string),
         TrustedTypes::InjectionSink::DOMParser_parseFromString,
         TrustedTypes::Script.view()));
 
     // 2. Let document be a new Document, whose content type is type and url is this's relevant global object's associated Document's URL.
     GC::Ptr<DOM::Document> document;
-    auto& associated_document = HTML::relevant_window(realm.global_object()).associated_document();
+    auto* window = as_if<Window>(relevant_settings_object.global_object_impl());
+    VERIFY(window);
+    auto& associated_document = window->associated_document();
 
     // 3. Switch on type:
     if (type == Bindings::DOMParserSupportedType::Text_Html) {
@@ -53,7 +56,6 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
         document->set_document_type(DOM::Document::Type::HTML);
 
         // 1. Parse HTML from a string given document and compliantString.
-        Bindings::web_bindings_wrap(&realm, document.ptr());
         document->parse_html_from_a_string(compliant_string.utf16_view());
     } else {
         // -> Otherwise

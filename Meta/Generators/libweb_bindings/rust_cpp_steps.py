@@ -6,12 +6,12 @@
 # check the this value and convert the arguments as they do for any member implemented in Rust, then hand the IDL
 # values of the arguments to the C++ steps through one export per interface, which the C++ bindings of the interface
 # define. The export calls the function of the member with the number, which reads the arguments, calls the C++ method
-# of the implementation and converts its result to a JS value.
+# of the implementation and hands up its result, see cpp_steps_result_kind().
 #
 # The IDL values travel in an array of 64-bit slots, which the Rust bindings fill and the export reads, each type in a
 # fixed number of slots: one for a boolean, a number, a string (its AK representation, which the Rust bindings lend for
-# the call), an enumeration value (its index), an object, the JS value of an any, the object of an interface, or the
-# WebIDL::CallbackType of a callback function; two for a ByteString and for a sequence (the start and the length of its
+# the call), an enumeration value (its index), an object, the JS value of an any, the object of an interface, the
+# WebIDL::CallbackType of a callback function, or the WebIDL::Promise of a promise type; two for a ByteString and for a sequence (the start and the length of its
 # elements, which stay where the Rust bindings hold them, if each is one word that C++ reads in place, or else the index
 # of the slots of its first element, which follow the slots of the arguments); the slots of its members, in order, for a
 # dictionary; and for a union, a slot with the index of the member whose value it is, then as many slots as its member
@@ -76,6 +76,7 @@ from Generators.libweb_bindings.rust_types import rust_any_interface_path
 from Generators.libweb_bindings.rust_types import rust_enumeration_path
 from Generators.libweb_bindings.rust_types import rust_enumeration_variant
 from Generators.libweb_bindings.rust_types import rust_interface
+from Generators.libweb_bindings.rust_types import rust_interface_path
 from Generators.libweb_bindings.rust_types import rust_union_path
 from Generators.libweb_bindings.rust_types import rust_union_variant
 from Generators.libweb_bindings.rust_types import special_operation_as_operation
@@ -274,6 +275,8 @@ def core_slot_count(idl_type: IDLType, context: GenerationContext, what: str) ->
             core_slot_count(member_type, context, what) for member_type in union_member_types(idl_type, context)
         )
     if isinstance(idl_type, IDLParameterizedType):
+        if idl_type.name == "Promise":
+            return 1
         if idl_type.name == "sequence":
             if not is_sequence_of_words(idl_type):
                 # NB: This checks that the export reads the elements.
@@ -384,6 +387,9 @@ def rust_core_slot_writes(
             body = " ".join([f"slots[{offset}] = {index};", *inner])
             arms.append(f"    {path}::{rust_union_variant(member_type, context)}({binding}) => {{ {body} }}")
         return [f"match {scrutinee} {{", *arms, "}"]
+    if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "Promise":
+        # NB: The slot holds the WebIDL::Promise.
+        return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
     if isinstance(idl_type, IDLParameterizedType):
         core_slot_count(idl_type, context, what)
         assert isinstance(idl_type, IDLParameterizedType)
@@ -461,8 +467,8 @@ def rust_core_slot_writes(
                 member_offset = plus(member_offset, slot_count(member_value, context, member_what))
         return lines
     if is_window_proxy(idl_type):
-        # NB: The slot holds the WindowProxy's exotic object, which C++ finds the WindowProxy of again.
-        return [f"slots[{offset}] = {expression}.wrapper().as_ptr() as u64;"]
+        # NB: The slot holds the HTML::WindowProxy whose exotic object the value is.
+        return [f"slots[{offset}] = window_proxy_cell({expression}) as u64;"]
     named_interface = cpp_interface(idl_type, context)
     if named_interface is not None:
         if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
@@ -471,7 +477,8 @@ def rust_core_slot_writes(
             raise UnsupportedByRustBindings(
                 f"{what} has the range type {idl_type}, which the C++ steps do not read yet"
             )
-        return [f"slots[{offset}] = {expression}.wrapper().as_ptr() as u64;"]
+        # NB: The slot holds the Bindings::Wrappable that the wrapper wraps.
+        return [f"slots[{offset}] = {expression}.cell_ptr().as_ptr() as u64;"]
     named_rust_interface = rust_interface(idl_type, context)
     if named_rust_interface is not None:
         inheriting = inheriting_interfaces(named_rust_interface, context)
@@ -527,15 +534,18 @@ def rust_cpp_steps_call(
     values: List[Tuple[SlotValue, str, bool]],
     what: str,
 ) -> str:
-    """The expression of a WebIdlResult<Value> that runs the C++ steps of a member, given the values of its arguments
-    with the Rust expressions of references to them, and whether each is a parameter."""
+    """The expression of a WebIdlResult<u64> that runs the C++ steps of a member, given the values of its arguments
+    with the Rust expressions of references to them, and whether each is a parameter: the word of the result, which
+    rust_cpp_steps_result() converts. For a constructor, it is a WebIdlResult<ConstructedCppCell> of the new object,
+    whose wrapper the bindings create."""
     number = cpp_steps_member_numbers(interface)[key]
-    # NB: A static operation runs on no object, and the C++ steps of a constructor receive the prototype of the new
-    #     object.
-    receiver = {
-        "static operation": "core::ptr::null_mut()",
-        "constructor": "prototype.as_ptr().cast()",
-    }.get(key[0], "implementation_pointer(&implementation)")
+    # NB: A static operation and a constructor run on no object.
+    receiver = (
+        "core::ptr::null_mut()"
+        if key[0] in ("static operation", "constructor")
+        else "implementation_pointer(&implementation)"
+    )
+    cpp_steps = "cpp_construction_steps" if key[0] == "constructor" else "cpp_steps"
     lines: List[str] = []
     offset = 0
     for value, expression, is_parameter in values:
@@ -547,18 +557,18 @@ def rust_cpp_steps_call(
         lines.extend(rust_slot_writes(value, expression, offset, interface, context, what, is_parameter))
         offset += count
     if offset == 0 and not lines:
-        return f"cpp_steps({receiver}, &cx, {number}, &[])"
+        return f"{cpp_steps}({receiver}, &cx, {number}, &[])"
     body = "".join(f"            {line}\n" for line in lines)
     slots = f"[0_u64; {offset}]"
     if offset == 0:
         return f"""{{
-{body}            cpp_steps({receiver}, &cx, {number}, &[])
+{body}            {cpp_steps}({receiver}, &cx, {number}, &[])
         }}"""
     if any(appends_slots(value.core_type, context) for value, _, _ in values):
         slots = f"crate::bindings::cpp_steps::SlotBuffer::new({offset})"
     return f"""{{
             let mut slots = {slots};
-{body}            cpp_steps({receiver}, &cx, {number}, &slots)
+{body}            {cpp_steps}({receiver}, &cx, {number}, &slots)
         }}"""
 
 
@@ -567,7 +577,7 @@ def write_rust_cpp_steps_export_declaration(out: TextIO, interface: Interface, t
     the object that the members run on is None if only constructors call the export."""
     export = cpp_steps_export(interface)
     # NB: The export receives a node, a range, an event target or an event as the start of its cell, and any other
-    #     object as its wrapper, see cpp_receiver().
+    #     object as the Bindings::Wrappable that its wrapper wraps, see cpp_receiver().
     if this_type is None:
         pointer = None
     elif this_type in ("DomNode", "DomEvent"):
@@ -575,7 +585,7 @@ def write_rust_cpp_steps_export_declaration(out: TextIO, interface: Interface, t
     elif this_type in ("DomRange", "DomEventTarget"):
         pointer = "core::ptr::from_ref(implementation.cell()).cast_mut().cast()"
     elif this_type == "CppInterface":
-        pointer = "implementation.wrapper().as_ptr().cast()"
+        pointer = "implementation.cell_ptr().as_ptr()"
     else:
         raise UnsupportedByRustBindings(
             f"{interface.path}: {interface.name} has [RustBindings] members, whose C++ steps do not run on a "
@@ -592,22 +602,61 @@ def write_rust_cpp_steps_export_declaration(out: TextIO, interface: Interface, t
     }}
 """
     )
+    kinds = {member.kind for member in cpp_steps_members(interface)}
+    steps_functions = ""
+    if kinds - {"constructor"}:
+        steps_functions += """
+    /// Runs the C++ steps of the member with the number, with the IDL values of its arguments in the slots, and returns
+    /// the word of their result, see rust_cpp_steps_result() in Meta/Generators/libweb_bindings/rust_cpp_steps.py.
+    #[inline(always)]
+    fn cpp_steps(receiver: *mut c_void, cx: &CallContext, member: u16, slots: &[u64]) -> WebIdlResult<u64> {
+        run_cpp_steps(receiver, cx, member, slots)
+    }
+"""
+    if "constructor" in kinds:
+        steps_functions += """
+    /// Runs the C++ steps of the constructor with the number, with the IDL values of its arguments in the slots, and
+    /// returns the new object that they create.
+    #[inline(always)]
+    fn cpp_construction_steps(
+        receiver: *mut c_void,
+        cx: &CallContext,
+        member: u16,
+        slots: &[u64],
+    ) -> WebIdlResult<crate::bindings::interface::ConstructedCppCell> {
+        let result = run_cpp_steps(receiver, cx, member, slots)?;
+        let object = core::ptr::NonNull::new(result as *mut c_void).expect("the C++ steps of a constructor create an object");
+        Ok(crate::bindings::interface::ConstructedCppCell(object))
+    }
+"""
     out.write(
         f"""
     unsafe extern "C" {{
-        fn {export}(receiver: *mut c_void, realm: *mut c_void, member: u16, slots: *const u64) -> RawNativeFunctionResult;
+        fn {export}(
+            receiver: *mut c_void,
+            realm: *mut c_void,
+            member: u16,
+            slots: *const u64,
+            exception: &mut libweb_rust::dom::hooks::HookException,
+        ) -> u64;
     }}
 {implementation_pointer}
     /// Runs the C++ steps of the member with the number, with the IDL values of its arguments in the slots, and returns
-    /// their result converted to a JS value.
+    /// their result as a word: that of the result of a member, or the new object of a constructor. What the steps threw
+    /// is thrown in the current realm.
     #[inline(always)]
-    fn cpp_steps(receiver: *mut c_void, cx: &CallContext, member: u16, slots: &[u64]) -> WebIdlResult<Value> {{
-        // SAFETY: The receiver is a live object of the interface, null for a static operation, or the live prototype
-        //         of the new object for a constructor, the realm is live, and the slots hold the arguments that the C++
-        //         steps of the member read, which the caller keeps alive for the call.
-        Ok(unsafe {{ {export}(receiver, cx.realm().as_ptr().cast(), member, slots.as_ptr()) }}.into_completion()?)
+    fn run_cpp_steps(receiver: *mut c_void, cx: &CallContext, member: u16, slots: &[u64]) -> WebIdlResult<u64> {{
+        let mut exception = libweb_rust::dom::hooks::HookException::new();
+        // SAFETY: The receiver is a live object of the interface, or null for a static operation or a constructor, the
+        //         realm is live, and the slots hold the arguments that the C++ steps of the member read, which the
+        //         caller keeps alive for the call.
+        let result = unsafe {{ {export}(receiver, cx.realm().as_ptr().cast(), member, slots.as_ptr(), &mut exception) }};
+        if exception.holds_exception() {{
+            return Err(crate::bindings::dom_node::hook_exception(cx.vm(), &mut exception));
+        }}
+        Ok(result)
     }}
-"""
+{steps_functions}"""
     )
 
 
@@ -696,6 +745,9 @@ def cpp_core_slot_value(
                 }}
                 VERIFY_NOT_REACHED();
             }}()"""
+    if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "Promise":
+        includes.add("LibWeb/WebIDL/Promise.h")
+        return f"GC::Ref {{ *reinterpret_cast<WebIDL::Promise*>({slot}) }}"
     if isinstance(idl_type, IDLParameterizedType):
         core_slot_count(idl_type, context, what)
         assert isinstance(idl_type, IDLParameterizedType)
@@ -801,7 +853,7 @@ def cpp_core_slot_value(
         return aggregate(dictionary)
     if is_window_proxy(idl_type):
         includes.add("LibWeb/HTML/WindowProxy.h")
-        return f"GC::Ref {{ *HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot}))) }}"
+        return f"GC::Ref {{ *reinterpret_cast<HTML::WindowProxy*>({slot}) }}"
     named_interface = cpp_interface(idl_type, context)
     if named_interface is not None:
         includes.add(implementation_header_for_interface(named_interface))
@@ -809,8 +861,9 @@ def cpp_core_slot_value(
         if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
             return f"GC::Ref {{ static_cast<{cpp_class}&>(*reinterpret_cast<DOM::Node*>({slot})) }}"
         includes.add("LibWeb/Bindings/Wrappable.h")
-        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface.
-        return f"GC::Ref {{ static_cast<{cpp_class}&>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot})))) }}"
+        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface, and hand over the
+        #     Bindings::Wrappable that it wraps.
+        return f"GC::Ref {{ static_cast<{cpp_class}&>(*static_cast<Bindings::Wrappable*>(reinterpret_cast<GC::Cell*>({slot}))) }}"
     named_rust_interface = rust_interface(idl_type, context)
     if named_rust_interface is not None:
         # NB: The slot holds the cell of the object, as the C++ class of the interface names it, which is that of an
@@ -910,9 +963,9 @@ def cpp_receiver(interface: Interface, context: GenerationContext, includes: Gen
         base = "DOM::Event"
     else:
         includes.add("LibWeb/Bindings/Wrappable.h")
-        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface, so the export finds
-        #     that object without checking its class again.
-        return f"&static_cast<{cpp_class}&>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(static_cast<JSObject*>(receiver))))"
+        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface, and hand over the
+        #     Bindings::Wrappable that it wraps.
+        return f"&static_cast<{cpp_class}&>(*static_cast<Bindings::Wrappable*>(static_cast<GC::Cell*>(receiver)))"
     return f"&static_cast<{cpp_class}&>(*static_cast<{base}*>(receiver))"
 
 
@@ -943,7 +996,8 @@ def write_cpp_steps_export(
     if not members:
         return
     includes.add("LibJS/HostClassBuilder.h")
-    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    includes.add("LibWeb/DOM/Node.h")
+    includes.add("LibWeb/WebIDL/ExceptionOr.h")
     receiver = cpp_receiver(interface, context, includes)
 
     export = cpp_steps_export(interface)
@@ -967,13 +1021,13 @@ def write_cpp_steps_export(
                 includes.add(bindings_glue_header_for_interface(interface))
                 call = bindings_attribute_getter_call(member, realm_argument)
             result = (
-                "R"
+                "JS::HostABI::value_to_abi(R)"
                 if "ReturnsJSValue" in member.extended_attributes
-                else to_javascript_value(member.type, "R", includes, context, realm_argument)
+                else cpp_steps_result_word(
+                    member.type, member.extended_attributes, "R", includes, context, realm_argument
+                )
             )
-            lines.append(
-                f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
-            )
+            lines.append(f"[[maybe_unused]] auto R = TRY(WebIDL::exception_or_of([&] {{ return {call}; }}));")
             lines.append(f"return {result};")
         elif entry.kind == "setter":
             assert isinstance(member, Attribute)
@@ -989,8 +1043,8 @@ def write_cpp_steps_export(
             if "ImplementedInBindings" in member.extended_attributes:
                 includes.add(bindings_glue_header_for_interface(interface))
                 call = bindings_attribute_setter_call(context, member, realm_argument)
-            lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));")
-            lines.append("return JS::js_undefined();")
+            lines.append(f"TRY(WebIDL::exception_or_of([&] {{ return {call}; }}));")
+            lines.append("return 0;")
         else:
             assert isinstance(member, (Operation, Constructor))
             what = (
@@ -1021,51 +1075,57 @@ def write_cpp_steps_export(
             arguments = cpp_steps_arguments(member.parameters, context)
             if is_constructor:
                 assert isinstance(member, Constructor)
-                lines.append("auto& prototype = *JS::HostABI::object_from_abi(static_cast<JSObject*>(receiver));")
                 lines.extend(cpp_construction_steps(context, includes, interface, member, arguments))
             elif is_static:
                 assert isinstance(member, Operation)
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = static_operation_call(interface, member, arguments, includes)
+                lines.append(f"[[maybe_unused]] auto R = TRY(WebIDL::exception_or_of([&] {{ return {call}; }}));")
                 lines.append(
-                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
-                )
-                lines.append(
-                    f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"
+                    f"return {cpp_steps_result_word(member.return_type, member.extended_attributes, 'R', includes, context, realm_argument)};"
                 )
             elif "CreatesPromise" in member.extended_attributes:
                 assert isinstance(member, Operation)
                 includes.add("LibWeb/WebIDL/Promise.h")
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = implementation_operation_call(
                     interface, member, arguments, realm_argument, extra_argument="promise"
                 )
-                lines.append(f"auto promise = WebIDL::create_promise({realm_argument});")
-                lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));")
-                lines.append("return promise->promise();")
+                # NB: The Rust bindings create the promise in the realm of the call, and hand it over in the slot after
+                #     those of the arguments.
+                promise = cpp_core_slot_value(member.return_type, offset, interface, context, includes, what)
+                lines.append(f"auto promise = {promise};")
+                lines.append(f"TRY(WebIDL::exception_or_of([&] {{ return {call}; }}));")
+                lines.append("return 0;")
             else:
                 assert isinstance(member, Operation)
+                includes.add("LibWeb/HTML/Scripting/Environments.h")
                 call = implementation_operation_call(interface, member, arguments, realm_argument)
                 if "ImplementedInBindings" in member.extended_attributes:
                     includes.add(bindings_wrapper_header_for_operation(context, interface, member))
                     call = bindings_operation_call(
                         member, arguments, has_this_object=True, realm_argument=realm_argument
                     )
+                lines.append(f"[[maybe_unused]] auto R = TRY(WebIDL::exception_or_of([&] {{ return {call}; }}));")
                 lines.append(
-                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {call}; }}));"
-                )
-                lines.append(
-                    f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"
+                    f"return {cpp_steps_result_word(member.return_type, member.extended_attributes, 'R', includes, context, realm_argument)};"
                 )
         body = "".join(f"        {line}\n" for line in lines)
         function = f"{export}_{number}"
         functions.append(function)
+        # NB: The steps of a constructor return the new object, whose wrapper the Rust bindings create, and those of
+        #     any other member the word of their result, see cpp_steps_result_word().
         out.write(
-            f"""static JSCompletion {function}([[maybe_unused]] void* receiver, JS::Realm& this_object_realm, [[maybe_unused]] u64 const* slots)
+            f"""static u64 {function}([[maybe_unused]] void* receiver, JS::Realm& this_object_realm, [[maybe_unused]] u64 const* slots, DOM::RustFFI::HookException& exception)
 {{
     auto& vm = this_object_realm.vm();
     [[maybe_unused]] auto& realm = *vm.current_realm();
-    auto steps = [&]() -> JS::ThrowCompletionOr<JS::Value> {{
+    auto steps = [&]() -> WebIDL::ExceptionOr<u64> {{
 {body}    }};
-    return JS::HostABI::completion_to_abi(steps());
+    auto result = steps();
+    if (!DOM::completed_normally(exception, result))
+        return 0;
+    return result.release_value();
 }}
 
 """
@@ -1078,18 +1138,172 @@ def write_cpp_steps_export(
 //     The steps of each member are a function of their own, which the export calls through a table, so that the stack
 //     frame of a call holds only the values of that member: the garbage collector scans the stack conservatively, and
 //     a frame that all members shared would keep the stale values of earlier calls, and so the cells they point to,
-//     alive.
-extern "C" WEB_API JSCompletion {export}(void* receiver, void* this_realm, u16 member, u64 const* slots);
-JSCompletion {export}(void* receiver, void* this_realm, u16 member, u64 const* slots)
+//     alive. What the steps throw goes into the slot of the exception, for the Rust bindings to throw.
+extern "C" WEB_API u64 {export}(void* receiver, void* this_realm, u16 member, u64 const* slots, DOM::RustFFI::HookException* exception);
+u64 {export}(void* receiver, void* this_realm, u16 member, u64 const* slots, DOM::RustFFI::HookException* exception)
 {{
-    static constexpr JSCompletion (*steps[])(void*, JS::Realm&, u64 const*) = {{
+    static constexpr u64 (*steps[])(void*, JS::Realm&, u64 const*, DOM::RustFFI::HookException&) = {{
 {table}    }};
     VERIFY(member < array_size(steps));
-    return steps[member](receiver, *static_cast<JS::Realm*>(this_realm), slots);
+    return steps[member](receiver, *static_cast<JS::Realm*>(this_realm), slots, *exception);
 }}
 
 """
     )
+
+
+# The results of the C++ steps. The steps of a member return their result as one word, which the Rust bindings convert
+# to a JS value in the realm of the call: nothing for undefined, a boolean, an integer (sign-extended for a signed type),
+# the bits of a double for a floating point type, the index of an enumeration value, a string (its AK::Utf16String,
+# whose reference the Rust bindings take over, or 0 for null), an object of an interface (the start of its cell, or 0
+# for null), or the WebIDL::Promise of a promise type. The steps convert a result of any other type to a JS value
+# themselves, and return that.
+
+
+def cpp_steps_result_kind(idl_type: IDLType, extended_attributes: Dict[str, str], context: GenerationContext) -> str:
+    """How the C++ steps hand up a result of the type, see above: "value" for a JS value that they convert it to."""
+    if "ReturnsJSValue" in extended_attributes:
+        return "value"
+    core_type = idl_type.without_nullable()
+    name = core_type.name
+    if isinstance(core_type, IDLUnionType):
+        return "value"
+    if isinstance(core_type, IDLParameterizedType):
+        return "promise" if name == "Promise" and not idl_type.nullable else "value"
+    if not idl_type.nullable:
+        if name == "undefined":
+            return "undefined"
+        if name == "boolean":
+            return "boolean"
+        if name in INTEGER_TYPES:
+            return "integer"
+        if name in FLOATING_POINT_TYPES:
+            return "floating point"
+        if context.enumeration(core_type) is not None:
+            return "enumeration"
+    if name in STRING_TYPES:
+        return "string"
+    if is_window_proxy(core_type) or name == "EventTarget":
+        # NB: Only the Rust bindings find the exotic object of a WindowProxy, which C++ does not convert to.
+        return "value"
+    if cpp_interface(core_type, context) is not None:
+        return "cpp object"
+    if rust_interface(core_type, context) is not None:
+        return "rust object"
+    return "value"
+
+
+def cpp_steps_result_word(
+    idl_type: IDLType,
+    extended_attributes: Dict[str, str],
+    value: str,
+    includes: GeneratedIncludes,
+    context: GenerationContext,
+    realm: str,
+) -> str:
+    """The C++ expression of the word that hands up the result of the C++ steps, see above."""
+    kind = cpp_steps_result_kind(idl_type, extended_attributes, context)
+    if kind == "undefined":
+        return "0"
+    if kind == "boolean":
+        return f"static_cast<u64>({value} ? 1 : 0)"
+    if kind == "integer":
+        if INTEGER_TYPES[idl_type.name].startswith("i"):
+            return f"bit_cast<u64>(static_cast<i64>({value}))"
+        return f"static_cast<u64>({value})"
+    if kind == "floating point":
+        return f"bit_cast<u64>(static_cast<double>({value}))"
+    if kind == "enumeration":
+        return f"static_cast<u64>(to_underlying({value}))"
+    if kind == "promise":
+        includes.add("LibWeb/WebIDL/Promise.h")
+        return f"static_cast<u64>(reinterpret_cast<FlatPtr>({value}.ptr()))"
+    if kind == "string":
+        includes.add("LibWeb/Bindings/RustInterface.h")
+        return f"Bindings::cpp_steps_string_word(move({value}))"
+    if kind in ("cpp object", "rust object"):
+        core_type = idl_type.without_nullable()
+        named_interface = cpp_interface(core_type, context) or rust_interface(core_type, context)
+        assert named_interface is not None
+        includes.add(implementation_header_for_interface(named_interface))
+        includes.add("LibWeb/Bindings/RustInterface.h")
+        includes.add("LibWeb/Bindings/Wrappable.h")
+        return f"Bindings::cpp_steps_object_word({value})"
+    return f"JS::HostABI::value_to_abi({to_javascript_value(idl_type, value, includes, context, realm)})"
+
+
+def rust_cpp_steps_result(
+    idl_type: IDLType,
+    extended_attributes: Dict[str, str],
+    result: str,
+    context: GenerationContext,
+    caller_realm: bool = False,
+    is_attribute: bool = False,
+) -> str:
+    """The Rust expression of type ThrowCompletionOr<Value> that converts the word of the result of the C++ steps, see
+    above, in the realm of the call: the realm of the object that the member runs on, or the current realm if
+    `caller_realm` says that the steps run in that."""
+    kind = cpp_steps_result_kind(idl_type, extended_attributes, context)
+    realm = 'vm.current_realm().expect("a native function runs in a realm")' if caller_realm else "cx.realm()"
+    if kind == "undefined":
+        return f"{{ let _ = {result}; Ok(Value::UNDEFINED) }}"
+    if kind == "boolean":
+        return f"Ok(Value::from_bool({result} != 0))"
+    if kind == "integer":
+        return f"({result} as {INTEGER_TYPES[idl_type.name]}).to_js(&cx)"
+    if kind == "floating point":
+        return f"f64::from_bits({result}).to_js(&cx)"
+    if kind == "enumeration":
+        enumeration = context.enumeration(idl_type)
+        assert enumeration is not None
+        arms = "".join(
+            f'            {index} => const {{ crate::bindings::conversions::EnumerationValue::new("{enumeration_value}") }},\n'
+            for index, enumeration_value in enumerate(enumeration.values)
+        )
+        return f"""Ok(crate::bindings::conversions::enumeration_value_to_js(&cx, match {result} {{
+{arms}            _ => unreachable!("the C++ steps return a value of the enumeration"),
+        }}))"""
+    if kind == "promise":
+        # SAFETY: The C++ steps return a live promise.
+        promise = f"Value::from_object(unsafe {{ crate::bindings::promise::promise_from_abi({result} as *mut c_void) }}.promise())"
+        if is_attribute:
+            # NB: A promise that C++ keeps is of the realm of the main world, which script of another world gets a
+            #     promise of its own realm in place of, see crate::bindings::world_value.
+            return f"Ok(crate::bindings::world_value::promise_value_for_world_of_call(&cx, {promise}))"
+        return f"Ok({promise})"
+    if kind == "string":
+        # SAFETY: The C++ steps hand over a reference to the string.
+        string = "unsafe { ak::Utf16String::from_raw_owned(raw as usize) }.to_js(&cx)"
+        null_arm = "0 => Ok(Value::NULL), " if idl_type.nullable else ""
+        return f"match {result} {{ {null_arm}raw => {string} }}"
+    if kind == "cpp object":
+        # SAFETY: The C++ steps return a live Bindings::Wrappable.
+        return f"""match core::ptr::NonNull::new({result} as *mut c_void) {{
+            Some(wrappable) => Ok(Value::from_object(unsafe {{ crate::bindings::wrapper::wrap_wrappable_in_realm(cx.vm(), {realm}, wrappable) }})),
+            None => Ok(Value::NULL),
+        }}"""
+    if kind == "rust object":
+        interface = rust_interface(idl_type.without_nullable(), context)
+        assert interface is not None
+        # NB: C++ names an object of an interface that others inherit from by that interface, whichever of them the
+        #     object is.
+        choices = "".join(
+            f"""                // SAFETY: The C++ steps return a live cell.
+                if let Some(object) = unsafe {{ crate::bindings::interface::cell_if_abi::<{rust_interface_path(candidate)}>(cell) }} {{
+                    break 'wrapper crate::bindings::interface::wrap(&cx, object);
+                }}
+"""
+            for candidate in [interface] + inheriting_interfaces(interface, context)
+        )
+        wrapper_context = f"let cx = CallContext::new(cx.vm(), {realm});\n                " if caller_realm else ""
+        return f"""match {result} as *mut c_void {{
+            cell if cell.is_null() => Ok(Value::NULL),
+            cell => Ok(Value::from_object('wrapper: {{
+                {wrapper_context}{choices.lstrip()}                unreachable!("the C++ steps return an object of the interface or of one that inherits from it")
+            }})),
+        }}"""
+    # SAFETY: The C++ steps return a live value.
+    return f"Ok(unsafe {{ Value::from_raw({result}) }})"
 
 
 def key_of_member(kind: str, member: Union[Attribute, Operation, Constructor]) -> MemberKey:

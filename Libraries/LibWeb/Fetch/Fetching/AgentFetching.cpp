@@ -36,7 +36,6 @@
 #include <LibHTTP/Cache/MemoryCache.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/Method.h>
-#include <LibJS/Runtime/Completion.h>
 #include <LibMedia/ContainerID.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibRequests/Request.h>
@@ -61,8 +60,8 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
-#include <LibWeb/HTML/Scripting/CompiledScriptCache.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SupportedImageTypes.h>
 #include <LibWeb/HTML/Window.h>
@@ -74,7 +73,6 @@
 #include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HighResolutionTime/Clocks.h>
@@ -86,27 +84,43 @@ namespace Web::Fetch::Fetching {
 extern "C" {
 
 // Defined in Bindings/Rust/src/fetch/fetching.rs.
-void* web_fetch_response_body_stream_for_consumer(void* realm, Streams::ReadableStream* stream, GC::Function<void()>* process_response_end_of_body);
+void* web_fetch_response_body_stream_for_consumer(Streams::ReadableStream* stream, GC::Function<void()>* process_response_end_of_body);
 }
 
-// The view of the body of response, which takes the channel the body's bytes arrive through.
-static GC::Ptr<Infrastructure::Body> create_body_view(JS::Realm& realm, Infrastructure::Response& response)
+// The view of the body of response, for the document that loads it, which takes the channel the body's bytes arrive
+// through.
+static GC::Ptr<Infrastructure::Body> create_body_view(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Response& response)
 {
     auto body = response.body();
     if (!body.has_value())
         return {};
 
+    auto stream = Streams::ReadableStream::create(settings_object);
     if (auto const* bytes = body->bytes().get_pointer<Core::ImmutableBytes>())
-        return Infrastructure::Body::create_over_bytes(realm, *bytes);
+        return Infrastructure::Body::create_over_bytes(stream, *bytes);
 
     auto channel = body->bytes().get<NonnullRefPtr<Engine::FetchByteChannel>>();
     auto length = body->length();
     response.set_body(Infrastructure::ResponseBody { Infrastructure::ResponseBody::ReadThroughStream {}, length });
-    return create_body_from_channel(realm, nullptr, move(channel));
+    return create_body_from_channel(stream, nullptr, move(channel));
+}
+
+using CreateBodyStreamSteps = Infrastructure::FetchController::CreateBodyStreamSteps;
+
+static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::EnvironmentSettingsObject&, Infrastructure::Request&, Infrastructure::FetchAlgorithms const&, UseParallelQueue, CreateResponseBodyTransferLease, GC::Ptr<CreateBodyStreamSteps>);
+
+GC::Ref<Infrastructure::FetchController> fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, UseParallelQueue use_parallel_queue, CreateResponseBodyTransferLease create_response_body_transfer_lease)
+{
+    return fetch_with_body_streams(settings_object, request, algorithms, use_parallel_queue, create_response_body_transfer_lease, nullptr);
+}
+
+GC::Ref<Infrastructure::FetchController> fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, GC::Ref<CreateBodyStreamSteps> create_body_stream_steps)
+{
+    return fetch_with_body_streams(settings_object, request, algorithms, UseParallelQueue::No, CreateResponseBodyTransferLease::No, create_body_stream_steps);
 }
 
 // https://fetch.spec.whatwg.org/#concept-fetch
-GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, UseParallelQueue use_parallel_queue, CreateResponseBodyTransferLease create_response_body_transfer_lease)
+static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, UseParallelQueue use_parallel_queue, CreateResponseBodyTransferLease create_response_body_transfer_lease, GC::Ptr<CreateBodyStreamSteps> create_body_stream_steps)
 {
     dbgln_if(WEB_FETCH_DEBUG, "Fetch: Running 'fetch' with: request @ {}", &request);
 
@@ -137,7 +151,7 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
         //         that started it.
         task_destination = client->visit(
             [](GC::Ref<HTML::EnvironmentSettingsObject> const& settings_object) { return settings_object; },
-            [&](NonnullRefPtr<HTML::RemoteEnvironmentSettings const> const&) { return GC::Ref { HTML::principal_realm_settings_object(realm) }; });
+            [&](NonnullRefPtr<HTML::RemoteEnvironmentSettings const> const&) { return GC::Ref { settings_object }; });
 
         // 2. Set crossOriginIsolatedCapability to request’s client’s cross-origin isolated capability.
         cross_origin_isolated_capability = request.client_snapshot()->cross_origin_isolated_capability;
@@ -161,16 +175,16 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
     //    process early hints response is processEarlyHintsResponse, process response is processResponse, process
     //    response consume body is processResponseConsumeBody, process response end-of-body is processResponseEndOfBody,
     //    task destination is taskDestination, and cross-origin isolated capability is crossOriginIsolatedCapability.
-    auto& agent = HTML::relevant_agent(realm.global_object());
+    auto& agent = HTML::relevant_agent(settings_object);
     VERIFY(agent.fetch_executor);
     auto controller = Infrastructure::FetchController::create(agent.fetch_controller_registry);
     auto fetch_params = controller->create_fetch_params(request, algorithms, timing_info, current_loader_config());
-    controller->set_realm(realm);
+    controller->set_settings_object(settings_object);
+    controller->set_create_body_stream_steps(create_body_stream_steps);
     controller->set_task_destination(task_destination);
     controller->set_keepalive(request.keepalive());
     // AD-HOC: A fetch's network requests are loaded and reported for the page of the realm that starts it.
-    auto& page = Bindings::principal_host_defined_page(realm);
-    controller->set_page(page);
+    auto& page = *controller->page();
     // NB: Workers have a Page shim without a navigable or a browser page ID. Their requests are attributed through the
     //     worker's browser-level owners.
     if (page.has_top_level_traversable())
@@ -185,7 +199,7 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
     // AD-HOC: The blob URL entry of request’s URL is resolved here, when the fetch starts, so that scheme fetch needs no
     //         page. It is the entry of request’s current URL there, since no redirect leads to a blob URL.
     if (request.url().scheme() == "blob"sv) {
-        auto& page = Bindings::principal_host_defined_page(realm);
+        auto& page = Bindings::principal_host_defined_page(settings_object.realm());
         auto blob_url_entry = FileAPI::blob_url_entry_in_the_user_agent_store(page, request.url());
         fetch_params->set_blob_url_entry(move(blob_url_entry));
     }
@@ -194,7 +208,7 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
     // FIXME: Run the WebDriver BiDi clone network request body steps.
 
     auto local_client = HTML::settings_object_of_fetch_client(client);
-    auto* client_window = local_client ? HTML::window_from_global_object(local_client->global_object()) : nullptr;
+    auto* client_window = local_client ? as_if<HTML::Window>(local_client->global_object_impl()) : nullptr;
 
     // 11. If all of the following conditions are true:
     if (
@@ -295,7 +309,7 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
         begin_rendering_pending_operation(controller.ptr(), client_window->associated_document(), RenderingPendingReason::ResourceFetchesInFlight);
 
     // 17. Run main fetch given fetchParams.
-    main_fetch(fetch_params, ContentSecurityPolicy::violation_reporter_for_request(HTML::principal_realm_settings_object(realm), request), agent.fetch_executor->known_hsts_host_provider());
+    main_fetch(fetch_params, ContentSecurityPolicy::violation_reporter_for_request(settings_object, request), agent.fetch_executor->known_hsts_host_provider());
 
     // 18. Return fetchParams’s controller.
     return controller;
@@ -317,11 +331,11 @@ void populate_request_from_client(Infrastructure::Request& request, Optional<HTM
         //         requests have no traversable for user prompts.
         if (local_client) {
             // 1. Let global be request’s client’s global object.
-            auto& global = local_client->global_object();
+            auto& global = local_client->global_object_impl();
 
             // 2. If global is a Window object and global’s navigable is not null, then set request’s traversable for
             //    user prompts to global’s navigable’s traversable navigable.
-            if (auto const* window = HTML::window_from_global_object(global)) {
+            if (auto const* window = as_if<HTML::Window>(global)) {
                 if (window->navigable())
                     request.set_traversable_for_user_prompts(window->navigable()->traversable_navigable()->id());
             }
@@ -429,7 +443,7 @@ static bool is_supported_by_the_user_agent(MimeSniff::MimeType const& mime_type)
 // https://fetch.spec.whatwg.org/#fetch-finale
 void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> controller, Engine::Event::ResponseDelivery delivery)
 {
-    auto& realm = controller->realm();
+    auto& settings_object = controller->settings_object();
     auto request = controller->request();
     auto const& response = *delivery.response;
 
@@ -441,8 +455,8 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         [](Engine::NullBody) -> GC::Ptr<Infrastructure::Body> { return {}; },
         [&](Engine::Delivered<Engine::NonNullLocalBodyHandle> const& delivered) {
             return delivered.handle().visit(
-                [&](Core::ImmutableBytes const& bytes) -> GC::Ptr<Infrastructure::Body> { return Infrastructure::Body::create_over_bytes(realm, bytes); },
-                [&](NonnullRefPtr<Engine::FetchByteChannel> const& channel) -> GC::Ptr<Infrastructure::Body> { return create_body_from_channel(realm, controller, channel); });
+                [&](Core::ImmutableBytes const& bytes) -> GC::Ptr<Infrastructure::Body> { return Infrastructure::Body::create_over_bytes(controller->create_body_stream(), bytes); },
+                [&](NonnullRefPtr<Engine::FetchByteChannel> const& channel) -> GC::Ptr<Infrastructure::Body> { return create_body_from_channel(controller->create_body_stream(), controller, channel); });
         });
     auto response_view = Infrastructure::ResponseView::create(delivery.response, body_view);
 
@@ -664,7 +678,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
             //    to processResponseEndOfBody.
             // 4. Set internalResponse’s body’s stream to the result of internalResponse’s body’s stream piped through transformStream.
             // NB: The stream for the consumer is set up in Bindings/Rust/src/fetch/fetching.rs.
-            body_view->set_stream(*static_cast<Streams::ReadableStream*>(web_fetch_response_body_stream_for_consumer(&realm, body_view->stream().ptr(), process_response_end_of_body.ptr())));
+            body_view->set_stream(*static_cast<Streams::ReadableStream*>(web_fetch_response_body_stream_for_consumer(body_view->stream().ptr(), process_response_end_of_body.ptr())));
             break;
         }
         case Engine::BodyIntent::DrainAndDiscard: {
@@ -677,7 +691,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
                 process_response_end_of_body->function()();
             });
             auto discard_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
-            body_view->incrementally_read(realm, discard_chunk, end_of_body, discard_error, controller->task_destination());
+            body_view->incrementally_read(settings_object, discard_chunk, end_of_body, discard_error, controller->task_destination());
             break;
         }
         case Engine::BodyIntent::SyncAccumulate:
@@ -738,7 +752,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
         // AD-HOC: For a sync XHR's body, read the stream directly, without the event loop (see the comment at
         //         read_body_in_parallel above).
         else if (read_body_in_parallel) {
-            HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
             auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, process_response_end_of_body), [](auto& process_body, auto& process_response_end_of_body, ByteBuffer bytes) {
                 // NB: processResponseEndOfBody runs first, as step 8's flush algorithm would have: It sets up the fetch
@@ -761,18 +775,19 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
                 // NB: Getting a reader throws only a TypeError.
                 auto reader = body_view->stream()->get_a_reader();
                 if (reader.is_exception()) {
+                    WebIDL::discard_exception(reader.exception());
                     process_body_error->function()(Streams::StreamError::Other);
                 } else {
                     reader.value()->read_all_bytes(success_steps, process_body_error);
                 }
             }
         } else {
-            body_view->fully_read(realm, process_body, process_body_error, controller->task_destination());
+            body_view->fully_read(settings_object, process_body, process_body_error, controller->task_destination());
         }
     }
 }
 
-GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled, GC::Ptr<GC::Function<void(Engine::Event::TransportActivity::Activity)>> report_network_activity)
+GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled, GC::Ptr<GC::Function<void(Engine::Event::TransportActivity::Activity)>> report_network_activity)
 {
     if (!ResourceLoader::is_initialized())
         return {};
@@ -786,7 +801,7 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     if (!request)
         return {};
 
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // No bytes are delivered until the document is created.
     auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held);
@@ -794,7 +809,7 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
 
     auto network_transport = Engine::NetworkTransportHandle::create(*request);
     body_pump->delivery_gate()->attach_transport(network_transport);
-    auto& fetch_executor = *HTML::relevant_agent(realm.global_object()).fetch_executor;
+    auto& fetch_executor = *HTML::relevant_agent(settings_object).fetch_executor;
     network_transport->set_control_executor(fetch_executor);
     Engine::Command::NavigationBodyAdopted adopted { network_transport, body_pump->delivery_gate() };
     fetch_executor.post(move(adopted));
@@ -827,7 +842,7 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
         return handle && handle->is_stop_requested();
     };
 
-    auto cross_origin_isolated_capability = Bindings::principal_host_defined_environment_settings_object(realm).cross_origin_isolated_capability();
+    auto cross_origin_isolated_capability = settings_object.cross_origin_isolated_capability();
     // NB: The Hub gives DevTools' id for the request only to a response whose request DevTools shows, which another
     //     process than this one can display.
     auto devtools_report = GC::make_root(report_network_activity);
@@ -882,13 +897,13 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
         .body_delivery_gate = body_pump->delivery_gate(),
         .body_channel = body_pump->channel(),
     });
-    return create_body_view(realm, response);
+    return create_body_view(settings_object, response);
 }
 
 void clear_http_memory_cache()
 {
     clear_http_memory_cache_entries();
-    HTML::CompiledScriptCache::the().clear();
+    HTML::ScriptCompilation::clear_cache();
 }
 
 class ResourceLoaderKnownHSTSHostProvider final : public Engine::KnownHSTSHostProvider {

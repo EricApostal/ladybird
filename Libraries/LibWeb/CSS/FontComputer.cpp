@@ -811,7 +811,7 @@ void FontComputer::load_fonts_from_sheet(StyleSheetState& sheet)
             // https://drafts.csswg.org/css-font-loading/#font-face-css-connection
             // A CSS @font-face rule automatically defines a corresponding FontFace object, which is automatically
             // placed in the document's font source when the rule is parsed. This FontFace object is CSS-connected.
-            auto font_face = FontFaceState::create_css_connected(HTML::relevant_realm(document()), rule.identity(), sheet);
+            auto font_face = FontFaceState::create_css_connected(document().relevant_settings_object(), rule.identity(), sheet);
             document().fonts()->add_css_connected_font(font_face);
         }
     });
@@ -838,10 +838,10 @@ void FontComputer::unload_fonts_from_sheet(StyleSheetState& sheet)
 
 Optional<FontComputer&> font_computer_for_font_source(HTML::EnvironmentSettingsObject& settings_object)
 {
-    auto& global = settings_object.global_object();
-    if (auto* window = HTML::window_from_global_object(global))
+    auto& global = settings_object.global_object_impl();
+    if (auto* window = as_if<HTML::Window>(global))
         return window->associated_document().font_computer();
-    if (auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(global))
+    if (auto* worker_global_scope = as_if<HTML::WorkerGlobalScope>(global))
         return worker_global_scope->font_computer();
     return {};
 }

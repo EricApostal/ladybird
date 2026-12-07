@@ -23,8 +23,10 @@
 //!
 //! C++ keeps the object behind the wrapper, and the generated C++ bindings create the wrapper of a C++ object
 //! (Bindings::create_wrapper_for_wrappable()), as only they know the host class and the unforgeable attributes of each
-//! interface implemented in C++. The wrappers of a C++ object that an object of an interface implemented in Rust owns are
-//! the owner's, which Rust creates itself.
+//! interface implemented in C++. The exception is a node of a class whose wrappers need nothing beyond the shape that
+//! their realm keeps for them: once the realm keeps it, Rust creates the wrapper itself, with the host class that the
+//! generated WrapperFactory.cpp gives for the class (see create_wrapper()). The wrappers of a C++ object that an object
+//! of an interface implemented in Rust owns are the owner's, which Rust creates itself.
 //!
 //! Nothing here holds a wrapper strongly beyond a call: a wrapper lives in locals, which the collector scans, until the
 //! slot or the map of its world remembers it. The main-world fast path reads the slot without a call into C++.
@@ -40,16 +42,32 @@ use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use libjs_rust::api::{
-    CellHeader, Gc, GcWeak, JSCompletion, JSHostClass, JSObject, Object, PropertyKey, Realm, Trace, Visitor, Vm,
-    completion_into_abi, host_class_of, is_host_instance_of, object_from_abi, wrappable_of,
+    CellHeader, Gc, GcWeak, JS_HOST_CLASS_IS_PLATFORM_OBJECT, JS_HOST_CLASS_OBJECT, JSCompletion, JSHostClass,
+    JSObject, Object, PropertyKey, Realm, Trace, Visitor, Vm, completion_into_abi, host_class_of, is_host_instance_of,
+    object_from_abi, wrappable_of,
 };
 use libweb_rust::dom::bindings as dom_bindings;
-use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_class::{NODE_CLASS_ID_COUNT, NodeClassId};
 
 use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::custom_element_prototype::custom_element_definition_prototype;
 use crate::bindings::interface::realm_argument;
-use crate::bindings::realm_data::{RealmData, WrapperWorld, realm_data, wrapper_world_if_set_up, wrapper_world_of};
-use crate::bindings::services::web_bindings_relevant_global_object_of_node_document;
+use crate::bindings::intrinsics::create_wrapper_with_shape_kept_in_realm;
+use crate::bindings::realm_data::{WrapperWorld, realm_data, wrapper_world_if_set_up, wrapper_world_of};
+use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
+use crate::html::environments::agent_data;
+use crate::html::environments::realm_execution_context_of_raw_settings_object;
+
+/// The class that the wrapper class of every interface implemented in Rust derives from.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals, reason = "C++ names the class by this symbol")]
+pub static web_bindings_rust_interface_wrapper_host_class: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_OBJECT,
+    "RustInterface",
+    None,
+    core::ptr::null(),
+    JS_HOST_CLASS_IS_PLATFORM_OBJECT,
+);
 
 unsafe extern "C" {
     /// The Bindings::Wrappable that the wrappable's relevant global object wraps, if the wrappable knows it.
@@ -66,13 +84,22 @@ unsafe extern "C" {
     /// generated Rust bindings define.
     fn web_rust_bindings_wrap(realm: *mut c_void, interface_name: u16, cell: *mut c_void) -> *mut c_void;
 
-    /// The class that the wrapper class of every interface implemented in Rust derives from.
-    static web_bindings_rust_interface_wrapper_host_class: JSHostClass;
+    /// The custom element definition of the element, a HTML::CustomElementDefinition, if it is a custom element that has
+    /// one, or else null.
+    fn web_bindings_custom_element_definition_of_custom_element(element: NonNull<c_void>) -> *mut c_void;
 
-    /// Gives the new wrapper of the element the prototype of the element's custom element definition, if it is a custom
-    /// element whose definition has one in the wrapper's realm.
-    fn web_bindings_set_prototype_from_custom_element_definition_if_needed(element: *mut c_void, wrapper: *mut c_void);
+}
 
+#[allow(non_upper_case_globals, reason = "the tables are named as in C++")]
+unsafe extern "C" {
+    /// The Web::Bindings::InterfaceName of the wrappers of the nodes of each class, by class id, for a class whose
+    /// wrappers are created with nothing beyond the shape that their realm keeps for the wrappers of the interface,
+    /// once it keeps one, or 0 for any other class. The generated WrapperFactory.cpp defines the table.
+    safe static web_bindings_node_wrapper_interface_names: [u16; NODE_CLASS_ID_COUNT];
+
+    /// The host class of the wrappers of the nodes of each class, by class id, for the same classes, or null for any
+    /// other class. The generated WrapperFactory.cpp defines the table.
+    safe static web_bindings_node_wrapper_host_classes: [Option<&'static JSHostClass>; NODE_CLASS_ID_COUNT];
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the wrapper world of `realm`, which the
@@ -84,10 +111,11 @@ unsafe extern "C" {
 /// `wrappable` must be the start of the cell of a live Bindings::Wrappable, and `realm` a live realm of LibWeb.
 #[inline(always)]
 pub(crate) unsafe fn wrap_wrappable_in_realm(vm: &Vm, realm: Gc<Realm>, wrappable: NonNull<c_void>) -> Gc<Object> {
-    // SAFETY: Guaranteed by the caller.
-    if let Some(wrapper) = unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) } {
-        // SAFETY: The weak reference holds a live wrapper.
-        let wrapper = unsafe { Gc::<Object>::from_non_null(wrapper.cast()) };
+    // SAFETY: Guaranteed by the caller, and the weak reference holds a live wrapper.
+    let main_world_wrapper = unsafe {
+        dom_bindings::wrappable_main_world_wrapper(wrappable).map(|wrapper| Gc::<Object>::from_non_null(wrapper.cast()))
+    };
+    if let Some(wrapper) = main_world_wrapper {
         // NB: A wrapper in the main world is in a realm of the main world, so a call in the wrapper's own realm needs
         //     no look at the world of the call's realm.
         if wrapper.shape().realm() == realm || wrapper_world_of(vm, realm).is_main_world() {
@@ -95,7 +123,7 @@ pub(crate) unsafe fn wrap_wrappable_in_realm(vm: &Vm, realm: Gc<Realm>, wrappabl
         }
     }
     // SAFETY: Guaranteed by the caller.
-    unsafe { find_or_create_wrapper(vm, realm, wrappable) }
+    unsafe { find_or_create_wrapper(vm, realm, wrappable, main_world_wrapper) }
 }
 
 /// The wrapper of the wrappable in the wrapper world of the realm, for the C++ callers that need it: the generated C++
@@ -113,15 +141,25 @@ pub unsafe extern "C" fn web_bindings_wrap(realm: *mut c_void, wrappable: NonNul
     wrapper.as_ptr().cast()
 }
 
+/// The wrapper of the wrappable in the wrapper world of `preferred_realm`, which this creates if the world has none,
+/// given `main_world_wrapper`, the wrapper of the wrappable in the main world, if it has one.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable, `preferred_realm` a live realm of LibWeb,
+/// and `main_world_wrapper` what the main world slot of the wrappable holds.
 #[inline(never)]
-unsafe fn find_or_create_wrapper(vm: &Vm, preferred_realm: Gc<Realm>, wrappable: NonNull<c_void>) -> Gc<Object> {
+unsafe fn find_or_create_wrapper(
+    vm: &Vm,
+    preferred_realm: Gc<Realm>,
+    wrappable: NonNull<c_void>,
+    main_world_wrapper: Option<Gc<Object>>,
+) -> Gc<Object> {
     let wrapper_world = wrapper_world_of(vm, preferred_realm);
-    if wrapper_world.is_main_world() {
-        // SAFETY: Guaranteed by the caller.
-        if let Some(wrapper) = unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) } {
-            // SAFETY: The weak reference holds a live wrapper.
-            return unsafe { Gc::from_non_null(wrapper.cast()) };
-        }
+    if wrapper_world.is_main_world()
+        && let Some(wrapper) = main_world_wrapper
+    {
+        return wrapper;
     }
 
     // SAFETY: Guaranteed by the caller.
@@ -135,16 +173,25 @@ unsafe fn find_or_create_wrapper(vm: &Vm, preferred_realm: Gc<Realm>, wrappable:
     }
 
     // SAFETY: The realm and the wrappable are live.
-    let wrapper = unsafe { create_wrapper(wrapper_realm, wrappable) };
+    let wrapper = unsafe { create_wrapper(vm, wrapper_realm, wrappable) };
 
-    // SAFETY: Guaranteed by the caller.
-    if unsafe { dom_bindings::node_class_id_of_wrappable(wrappable) }.is_a(NodeClassId::Element) {
-        // SAFETY: The wrappable is a live element, and the wrapper its new wrapper.
-        unsafe {
-            web_bindings_set_prototype_from_custom_element_definition_if_needed(
-                wrappable.as_ptr(),
-                wrapper.as_ptr().cast(),
-            );
+    // OPTIMIZATION: Only the wrapper of a custom element takes its prototype from the element's definition, and the
+    //               element says whether it is custom without a call.
+    // SAFETY: Guaranteed by the caller. A wrappable whose class is an element's is a live element.
+    if unsafe { dom_bindings::node_class_id_of_wrappable(wrappable) }.is_a(NodeClassId::Element)
+        && unsafe { dom_bindings::element_of_wrappable_is_custom(wrappable) }
+    {
+        // Give the new wrapper of a custom element the prototype that the constructor of its definition gave it in the
+        // realm of the wrapper, if there is one.
+        // SAFETY: The wrappable is a live element.
+        let definition = unsafe { web_bindings_custom_element_definition_of_custom_element(wrappable) };
+        if let Some(prototype) = NonNull::new(definition)
+            .and_then(|definition| custom_element_definition_prototype(definition, wrapper_realm))
+        {
+            let did_set_prototype = wrapper
+                .internal_set_prototype_of(vm, Some(prototype))
+                .expect("setting the prototype of a new wrapper does not throw");
+            assert!(did_set_prototype);
         }
     }
 
@@ -193,49 +240,21 @@ unsafe fn cell_header(cell: NonNull<c_void>) -> Gc<CellHeader> {
 
 /// Makes the world of the realm remember the global object of the realm, which wraps the realm's global, as the
 /// wrapper of that global, once LibWeb set the host defined data of the realm up.
-///
-/// # Safety
-///
-/// `realm` must be a live realm of LibWeb, whose global object is a wrapper.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_remember_global_object_wrapper(realm: *mut c_void) {
-    // SAFETY: Guaranteed by the caller.
-    let (vm, realm) = unsafe { realm_argument(realm) };
+pub(crate) fn remember_global_object_wrapper(vm: &Vm, realm: Gc<Realm>) {
     let global_object = realm.global_object();
+    agent_data(vm)
+        .global_object_wrappers_of_realms_being_set_up
+        .borrow_mut(vm)
+        .retain(|wrapper| wrapper.as_ptr() != global_object.as_ptr());
     let global = wrappable_of(&global_object).expect("the global object of a realm of LibWeb wraps a global");
     // SAFETY: The global object is a live wrapper of the global in the realm.
     unsafe { remember_wrapper(vm, wrapper_world_of(vm, realm), global, global_object) };
 }
 
-/// The finalize hook of every wrapper host class: the world of the wrapper's realm forgets the wrapper.
-///
-/// # Safety
-///
-/// The runtime calls the hook with a wrapper of the class that is being finalized.
-pub(crate) unsafe extern "C" fn finalize_platform_object(wrapper: *mut JSObject) {
-    // SAFETY: Guaranteed by the caller.
-    let wrapper = unsafe { object_from_abi(wrapper) };
-    let Some(wrappable) = wrappable_of(&wrapper) else {
-        return;
-    };
-    // NB: A wrapper outside the main world is never in the slot of the main world.
-    // SAFETY: A wrapper keeps its wrappable alive until both are swept.
-    if unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) } == Some(wrapper.as_non_null().cast()) {
-        // SAFETY: As above.
-        unsafe { dom_bindings::set_wrappable_main_world_wrapper(wrappable, None) };
-        return;
-    }
-    // NB: A finalizer must not allocate, so only a realm whose data exists can have remembered the wrapper.
-    if let Some(data) = wrapper.shape().realm().embedder_data::<RealmData>() {
-        // SAFETY: As above.
-        let cell = unsafe { cell_header(wrappable) };
-        data.world_wrappers.forget_wrapper(cell, wrapper);
-    }
-}
-
 /// Preserves the wrapper: script gave it state of its own, so it lives as long as its wrappable does from now on, and
-/// is not dropped and recreated anymore. A wrapper of an object of an interface implemented in Rust, whose object keeps
-/// its wrapper alive itself, and an object without a wrappable or outside a realm of LibWeb, are left as they are.
+/// is not dropped and recreated anymore. A wrapper in the main world of an object of an interface implemented in Rust,
+/// whose object keeps that wrapper alive itself, and an object without a wrappable or outside a realm of LibWeb, are
+/// left as they are.
 pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
     let realm = wrapper.shape().realm();
     let Some(wrapper_world) = wrapper_world_if_set_up(vm, realm) else {
@@ -244,11 +263,13 @@ pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
     let Some(wrappable) = wrappable_of(&wrapper) else {
         return;
     };
-    // SAFETY: The wrapper keeps its wrappable alive.
-    if unsafe { is_owned_by_rust_interface_object(wrappable) } {
-        return;
-    }
     if wrapper_world.is_main_world() {
+        // NB: No other world keeps a wrapper of an object of an interface implemented in Rust alive, so only the main
+        //     world leaves such a wrapper to its object.
+        // SAFETY: The wrapper keeps its wrappable alive.
+        if unsafe { is_owned_by_rust_interface_object(wrappable) } {
+            return;
+        }
         // SAFETY: As above.
         let main_world_wrapper = unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable) };
         assert!(
@@ -268,22 +289,21 @@ pub(crate) fn preserve_wrapper(vm: &Vm, wrapper: Gc<Object>) {
 /// Whether the wrapper is preserved, see preserve_wrapper().
 pub(crate) fn wrapper_is_preserved(vm: &Vm, wrapper: Gc<Object>) -> bool {
     let realm = wrapper.shape().realm();
-    // NB: An object of an interface implemented in Rust keeps its wrapper in the main world alive itself. No other world
-    //     keeps a wrapper of it alive.
-    // SAFETY: LibWeb defines the class as a constant.
-    if is_host_instance_of(&wrapper, unsafe { &web_bindings_rust_interface_wrapper_host_class }) {
-        return wrapper_world_of(vm, realm).is_main_world();
+    let is_in_main_world = wrapper_world_of(vm, realm).is_main_world();
+    // NB: An object of an interface implemented in Rust keeps its wrapper in the main world alive itself.
+    if is_in_main_world && is_host_instance_of(&wrapper, &web_bindings_rust_interface_wrapper_host_class) {
+        return true;
     }
     let Some(wrappable) = wrappable_of(&wrapper) else {
         return false;
     };
-    // NB: The wrappers of a Rust object that inherits from a C++ interface hold the C++ object it owns as their
-    //     wrappable.
-    // SAFETY: The wrapper keeps its wrappable alive.
-    if unsafe { is_owned_by_rust_interface_object(wrappable) } {
-        return wrapper_world_of(vm, realm).is_main_world();
-    }
-    if wrapper_world_of(vm, realm).is_main_world() {
+    if is_in_main_world {
+        // NB: The wrappers of a Rust object that inherits from a C++ interface hold the C++ object it owns as their
+        //     wrappable.
+        // SAFETY: The wrapper keeps its wrappable alive.
+        if unsafe { is_owned_by_rust_interface_object(wrappable) } {
+            return true;
+        }
         // SAFETY: As above.
         return unsafe {
             dom_bindings::wrappable_main_world_wrapper_is_preserved(wrappable)
@@ -311,7 +331,7 @@ unsafe fn is_owned_by_rust_interface_object(wrappable: NonNull<c_void>) -> bool 
 /// # Safety
 ///
 /// `wrappable` must be the start of the cell of a live Bindings::Wrappable.
-unsafe fn main_world_wrapper(wrappable: NonNull<c_void>) -> Option<Gc<Object>> {
+pub(crate) unsafe fn main_world_wrapper(wrappable: NonNull<c_void>) -> Option<Gc<Object>> {
     // SAFETY: Guaranteed by the caller, and the weak reference holds a live wrapper.
     unsafe { dom_bindings::wrappable_main_world_wrapper(wrappable).map(|wrapper| Gc::from_non_null(wrapper.cast())) }
 }
@@ -397,14 +417,13 @@ pub unsafe extern "C" fn web_bindings_clear_cached_accessor_value_of_main_world_
     wrapper.clear_cached_accessor_value(vm, &PropertyKey::from_utf8(name));
 }
 
-/// The preserve_identity hook of wrappers, which the C++ bindings also call: script made the identity of the wrapper
-/// outlive the references to it, so the wrapper must not be dropped and recreated anymore.
+/// The preserve_identity hook of wrappers: script made the identity of the wrapper outlive the references to it, so the
+/// wrapper must not be dropped and recreated anymore.
 ///
 /// # Safety
 ///
 /// `wrapper` must be a live object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_preserve_identity_of_platform_object(wrapper: *mut JSObject) {
+pub(crate) unsafe extern "C" fn web_bindings_preserve_identity_of_platform_object(wrapper: *mut JSObject) {
     // SAFETY: Guaranteed by the caller.
     let (wrapper, vm) = unsafe { (object_from_abi(wrapper), vm_of_cell(wrapper.cast_const().cast())) };
     preserve_wrapper(vm, wrapper);
@@ -430,7 +449,8 @@ pub(crate) fn preserve_wrapper_after_adding_an_own_property(vm: &Vm, wrapper: Gc
 /// The wrappers that a wrapper world other than the main one remembers, which the data of the world's only realm holds:
 /// the wrapper of each object of the world that has one there, by the identity hash of the object's cell, which stays
 /// the same wherever the collector moves the cell. Both sides of an entry are weak, so that the map keeps neither the
-/// object nor the wrapper alive; the entries of dead cells stay until the map prunes them.
+/// object nor the wrapper alive. An entry whose object or wrapper died stays until the map prunes it, and an entry of a
+/// live object whose wrapper died takes the object's next wrapper, so a wrapper needs no finalizer to be forgotten.
 ///
 /// The world also keeps the wrappers it preserves, as ephemerons: a preserved wrapper is alive while its object is.
 #[derive(Default)]
@@ -523,29 +543,6 @@ impl WorldWrappers {
         self.entry_count.set(self.entry_count.get() + 1);
     }
 
-    /// Makes the world forget `wrapper`, if it remembers it as the wrapper of the cell. This allocates nothing, so a
-    /// finalizer may call it.
-    pub(crate) fn forget_wrapper(&self, cell: Gc<CellHeader>, wrapper: Gc<Object>) {
-        let hash = identity_hash(cell);
-        let mut entries = self.entries.borrow_mut();
-        let Some(bucket) = entries.get_mut(&hash) else {
-            return;
-        };
-        // NB: The weak reference to a dying wrapper may already be cleared when its finalizer runs. An entry of the
-        //     cell without a live wrapper is the one to forget then, and a wrapper that replaced it is kept.
-        let Some(index) = bucket
-            .iter()
-            .position(|entry| entry.cell.get() == Some(cell) && entry.wrapper.get().is_none_or(|live| live == wrapper))
-        else {
-            return;
-        };
-        bucket.swap_remove(index);
-        if bucket.is_empty() {
-            entries.remove(&hash);
-        }
-        self.entry_count.set(self.entry_count.get() - 1);
-    }
-
     /// Keeps the wrapper of the cell alive while the cell is.
     pub(crate) fn preserve_wrapper(&self, vm: &Vm, cell: Gc<CellHeader>, wrapper: Gc<Object>) {
         if self.wrapper_is_preserved(cell, wrapper) {
@@ -591,11 +588,38 @@ impl WorldWrappers {
 ///
 /// # Safety
 ///
-/// `realm` must be a live realm of LibWeb, and `wrappable` the start of the cell of a live Bindings::Wrappable.
-unsafe fn create_wrapper(realm: Gc<Realm>, wrappable: NonNull<c_void>) -> Gc<Object> {
+/// `realm` must be a live realm of LibWeb in `vm`, and `wrappable` the start of the cell of a live Bindings::Wrappable.
+pub(crate) unsafe fn create_wrapper(vm: &Vm, realm: Gc<Realm>, wrappable: NonNull<c_void>) -> Gc<Object> {
     let mut interface_name = 0;
     // SAFETY: Guaranteed by the caller.
-    let owner = unsafe { web_bindings_wrappable_rust_interface_owner(wrappable.as_ptr(), &raw mut interface_name) };
+    let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(wrappable) };
+    // OPTIMIZATION: No node is owned by an object of an interface implemented in Rust: only RustEventTarget, RustEvent,
+    //               RustUIEvent and CSSStyleDeclaration override Wrappable::rust_interface_owner(), and none of them is
+    //               a node. A new wrapper of a node needs no call into C++ to ask.
+    let owner = if class_id.is_a(NodeClassId::Node) {
+        // OPTIMIZATION: Once the realm keeps the shape of the wrappers of the interface of a node whose wrappers are
+        //               created with nothing more, the wrapper is created here, as the generated C++ function that
+        //               creates it would through web_bindings_create_wrapper_of_interface(), without a call into
+        //               C++. The first wrapper of the interface in the realm takes that call, and keeps the shape.
+        if let Some(host_class) = web_bindings_node_wrapper_host_classes[class_id.index()]
+            // SAFETY: Guaranteed by the caller, and the table gives the host class of the wrappers of the interface.
+            && let Some(wrapper) = unsafe {
+                create_wrapper_with_shape_kept_in_realm(
+                    vm,
+                    realm,
+                    web_bindings_node_wrapper_interface_names[class_id.index()],
+                    host_class,
+                    Some(wrappable),
+                )
+            }
+        {
+            return wrapper.upcast();
+        }
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { web_bindings_wrappable_rust_interface_owner(wrappable.as_ptr(), &raw mut interface_name) }
+    };
     let wrapper = if owner.is_null() {
         // SAFETY: Guaranteed by the caller.
         unsafe { web_bindings_create_wrapper(realm.as_ptr().cast(), wrappable.as_ptr()) }
@@ -630,10 +654,16 @@ unsafe fn wrapper_realm_for_wrappable(
         // NB: The relevant realm of a node is the realm of the relevant settings object of its node document, whose
         //     global object is the relevant global object of the node document.
         // SAFETY: The wrappable is a live node.
-        let global = unsafe { web_bindings_relevant_global_object_of_node_document(wrappable.as_ptr()) };
-        let global = NonNull::new(global.cast::<Object>()).expect("a node document has a relevant global object");
-        // SAFETY: LibWeb returns a live global object.
-        let relevant_realm = unsafe { Gc::<Object>::from_non_null(global) }.shape().realm();
+        let settings_object = unsafe { web_bindings_relevant_settings_object_of_node_document(wrappable.as_ptr()) };
+        // SAFETY: LibWeb returns a live settings object.
+        let relevant_realm = unsafe { realm_execution_context_of_raw_settings_object(settings_object).as_ref() }
+            .realm()
+            .expect("a settings object has a realm");
+        // OPTIMIZATION: The preferred realm is in the world, so a relevant realm that is the preferred one needs no
+        //               look at its world.
+        if relevant_realm == preferred_realm {
+            return relevant_realm;
+        }
         if let Some(relevant_world) = wrapper_world_if_set_up(vm, relevant_realm) {
             assert!(
                 !relevant_world.is_main_world() || relevant_world == wrapper_world,

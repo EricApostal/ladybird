@@ -21,15 +21,18 @@ use crate::bindings::conversions::{CppInterface, UsvString, frozen_array_to_js, 
 use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
 use crate::bindings::setlike::WorldEntries;
+use crate::bindings::world_value::value_for_world_of_call;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::event::EventInit;
 use crate::html::message_port::MessagePort;
+use crate::service_worker::service_worker::ServiceWorker;
 
 /// The union MessageEventSource of HTML/MessageEvent.idl, whose members the bindings convert.
 #[derive(Clone, Copy, Trace)]
 pub(crate) enum MessageEventSource {
     WindowProxy(CppInterface),
     MessagePort(Ref<MessagePort>),
+    ServiceWorker(Ref<ServiceWorker>),
 }
 
 /// The dictionary MessageEventInit of HTML/MessageEvent.idl, whose members the bindings convert.
@@ -199,8 +202,8 @@ impl MessageEvent {
         self.state.borrow().data
     }
 
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Value> {
-        Ok(self.data_value())
+    pub(crate) fn data(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+        Ok(value_for_world_of_call(cx, self.data_value()))
     }
 
     // https://html.spec.whatwg.org/multipage/comms.html#dom-messageevent-origin

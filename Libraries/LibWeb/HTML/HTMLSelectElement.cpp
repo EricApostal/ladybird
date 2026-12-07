@@ -51,7 +51,7 @@ void option_set_selected(HTMLOptionElement& option, bool selected)
 }
 
 // NB: Keep the element from growing.
-static_assert(sizeof(HTMLSelectElement) == 280);
+static_assert(sizeof(HTMLSelectElement) == 256);
 
 HTMLSelectElement::HTMLSelectElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
@@ -159,13 +159,13 @@ void HTMLSelectElement::send_select_update_notifications()
     DOM::RustFFI::rust_html_select_update_selectedcontent(this);
 
     // 4. Fire an event named input at element, with the bubbles and composed attributes initialized to true.
-    auto input_event = DOM::Event::create(HTML::relevant_global_object(*this), HTML::EventNames::input);
+    auto input_event = DOM::Event::create(HTML::relevant_settings_object(*this), HTML::EventNames::input);
     input_event->set_bubbles(true);
     input_event->set_composed(true);
     dispatch_event(input_event);
 
     // 5. Fire an event named change at element, with the bubbles attribute initialized to true.
-    auto change_event = DOM::Event::create(HTML::relevant_global_object(*this), HTML::EventNames::change);
+    auto change_event = DOM::Event::create(HTML::relevant_settings_object(*this), HTML::EventNames::change);
     change_event->set_bubbles(true);
     dispatch_event(*change_event);
 }
@@ -280,7 +280,7 @@ WebIDL::ExceptionOr<void> HTMLSelectElement::show_picker()
     }
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError" DOMException.
-    auto* relevant_window = window_from_global_object(relevant_global_object(*this));
+    auto* relevant_window = as_if<Window>(*document().relevant_global_event_target());
     if (!relevant_window || !relevant_window->has_transient_activation()) {
         return WebIDL::NotAllowedError::create("Too long since user activation to show picker"_utf16);
     }
@@ -601,6 +601,10 @@ void HTMLSelectElement::clone_selected_option_into_select_button()
         text = option_label(*option);
 
     // 4. Set select's select fallback button text to text.
+    // NB: An empty label still takes up a line, as other engines show it, so the select keeps its block size and
+    //     baseline. A zero width space gives it that line.
+    if (text.is_empty())
+        text = Utf16String::from_code_point(0x200B);
     m_selected_label_element->string_replace_all(move(text));
 }
 

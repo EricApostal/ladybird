@@ -7,8 +7,3 @@ interface mixin DocumentOrShadowRoot {
 partial interface mixin DocumentOrShadowRoot {
     [ImplementedIn=Rust] readonly attribute Element? activeElement;
 };
-
-// https://w3c.github.io/pointerlock/#extensions-to-the-documentorshadowroot-mixin
-partial interface mixin DocumentOrShadowRoot {
-    [ImplementedAs=retargeted_pointer_lock_element] readonly attribute Element? pointerLockElement;
-};

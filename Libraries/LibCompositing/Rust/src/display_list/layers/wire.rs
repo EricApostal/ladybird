@@ -27,11 +27,11 @@ use libgfx_rust::IntRect;
 use libipc_rust::wire::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 
-// Caps on a received stack, which bound what decoding allocates. The values per space, and the composite clips of a node,
-// which are one per space, are capped at the most spaces a plan makes. A plan holds nodes, bands, cuts and spans as many
-// as the runs of a list ask for, and the planner gives a list one layer where they are more than these caps. Keying a
-// cell looks through every cut of its band and keeps those that cut it, so the cuts of a band are capped lower: the
-// pages of the tests cut a band at most 90 times.
+// Caps on a received stack, which bound what decoding allocates. The values per space are capped at the most spaces a
+// plan makes, and the composite clips of a node at the most a node keeps. A plan holds nodes, bands, cuts and spans as
+// many as the runs of a list ask for, and the planner gives a list one layer where they are more than these caps.
+// Keying a cell looks through every cut of its band and keeps those that cut it, so the cuts of a band are capped
+// lower: the pages of the tests cut a band at most 90 times.
 pub(super) const MAXIMUM_NODE_COUNT_OF_RECEIVED_STACK: usize = 1 << 16;
 pub(super) const MAXIMUM_BAND_COUNT_OF_RECEIVED_STACK: usize = 1 << 16;
 pub(super) const MAXIMUM_CUT_COUNT_OF_RECEIVED_BAND: usize = 256;
@@ -288,6 +288,7 @@ fn check_nodes(
     list: &DisplayListStorage,
     tree: &VisualContextTree,
 ) -> Result<(), &'static str> {
+    let entered = std::cell::OnceCell::new();
     let mut effects_of_composited_nodes = HashSet::new();
     for (index, node) in nodes.iter().enumerate() {
         if node.raster_space_index.0 >= spaces.len() {
@@ -315,25 +316,25 @@ fn check_nodes(
         if !is_in_node_a_plan_puts_it_in {
             return Err("a node is not in the node of its space or of the space its space is in");
         }
-        let clips_are_one_per_space_in_order = node
+        let clips_are_in_order_of_space_with_rounded_clips_of_a_space_last = node
             .composite_clips
             .iter()
             .all(|clip| clip.raster_space_index.0 < spaces.len())
-            && node
-                .composite_clips
-                .windows(2)
-                .all(|pair| pair[0].raster_space_index < pair[1].raster_space_index);
-        if !clips_are_one_per_space_in_order {
-            return Err("the composite clips of a node are not one per space of the stack, in order");
+            && node.composite_clips.windows(2).all(|pair| {
+                pair[0].raster_space_index < pair[1].raster_space_index
+                    || (pair[0].raster_space_index == pair[1].raster_space_index && pair[1].is_rounded())
+            });
+        if !clips_are_in_order_of_space_with_rounded_clips_of_a_space_last {
+            return Err(
+                "the composite clips of a node are not in the order of the spaces of the stack, with at most one \
+                 without rounded corners per space, before the rounded",
+            );
         }
         let Some(effect) = node.composited_effect else {
             continue;
         };
-        let effect_takes_part_in_replay = tree.effect_is_live(effect)
-            && list
-                .effect_clip_plan(tree)
-                .output_clip_if_participating(effect)
-                .is_some();
+        let effect_takes_part_in_replay =
+            tree.effect_is_live(effect) && entered.get_or_init(|| list.effects_entered(tree))[effect.0 as usize];
         if !effect_takes_part_in_replay {
             return Err("a node is composited inside an effect that a replay of the list does not enter");
         }
@@ -1599,6 +1600,18 @@ mod tests {
                         rect: IntRect::new(0, 0, 10, 10),
                         corner_radii: libgfx_rust::CornerRadii::default(),
                     });
+                },
+            ),
+            (
+                "second composite clip of a space without rounded corners",
+                page_with_two_canvases,
+                |plan| {
+                    let clip_without_rounded_corners = CompositeClip {
+                        raster_space_index: RasterSpaceIndex::VIEWPORT,
+                        rect: IntRect::new(0, 0, 10, 10),
+                        corner_radii: libgfx_rust::CornerRadii::default(),
+                    };
+                    plan.nodes[0].composite_clips.extend([clip_without_rounded_corners; 2]);
                 },
             ),
             ("node in itself", page_with_two_canvases, |plan| {

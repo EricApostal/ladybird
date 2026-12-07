@@ -13,7 +13,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, Object, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm, wrappable_of,
+    ErrorKind, ErrorType, Gc, JSCompletion, Object, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm,
+    completion_into_abi, log_exception_if_enabled, wrappable_of,
 };
 use libweb_rust::dom::bindings::{
     self as dom_bindings, CollectionFilter, HookException, NodeOrString, NodeOrStringKind, NodesOrStringsMethod,
@@ -27,9 +28,11 @@ use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{ConstructedCppObject, SecurityCheckType, perform_a_security_check};
-use crate::bindings::services::web_bindings_throw_hook_exception;
+use crate::bindings::pending_exception::take_pending_exception;
+use crate::bindings::services::web_bindings_take_hook_exception;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::webidl::promise::{SimpleExceptionType, simple_exception_value};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
 ///
@@ -398,12 +401,61 @@ pub(crate) fn hook_exception(vm: &Vm, exception: &mut HookException) -> Exceptio
 #[cold]
 #[inline(never)]
 pub(crate) fn hook_exception_in_realm(realm: Gc<Realm>, exception: &mut HookException) -> Exception {
+    Exception::Thrown(Throw::new(hook_exception_value(realm, exception)))
+}
+
+/// Throws the WebIDL::Exception that the slot holds, which C++ gives up, in the realm, for the generated C++ bindings:
+/// a simple exception as a new error of the current realm, a DOMException as its wrapper in the wrapper world of the
+/// realm, and the pending JavaScript exception as itself.
+///
+/// # Safety
+///
+/// `realm` must be a live realm of LibWeb, and the slot must hold an exception.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_throw_hook_exception(
+    realm: NonNull<c_void>,
+    exception: &mut HookException,
+) -> JSCompletion {
+    // SAFETY: Guaranteed by the caller.
+    let realm = unsafe { Gc::from_non_null(realm.cast::<Realm>()) };
+    let value = hook_exception_value(realm, exception);
+    // NB: This is where the generated C++ bindings throw, so the exception is logged here if exceptions are logged.
+    log_exception_if_enabled(Vm::of_this_thread(), value);
+    completion_into_abi::<Value>(Err(Throw::new(value)))
+}
+
+#[cold]
+#[inline(never)]
+fn hook_exception_value(realm: Gc<Realm>, exception: &mut HookException) -> Value {
     debug_assert!(exception.holds_exception());
-    // SAFETY: The realm is live, and the slot holds an exception, which LibWeb takes.
-    let completion =
-        unsafe { web_bindings_throw_hook_exception(realm.as_ptr().cast(), core::ptr::from_mut(exception)) };
-    match completion.into_completion() {
-        Err(throw) => Exception::Thrown(throw),
-        Ok(_) => unreachable!("throwing an exception throws"),
+    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
+    // SAFETY: The slot holds an exception, which LibWeb takes.
+    let kind = unsafe {
+        web_bindings_take_hook_exception(
+            core::ptr::from_mut(exception),
+            &mut simple_exception_type,
+            &mut message,
+            &mut dom_exception,
+        )
+    };
+    let vm = Vm::of_this_thread();
+    match kind {
+        // NB: The C++ bindings created the error of a simple exception in the current realm.
+        // SAFETY: LibWeb hands over the message.
+        0 => simple_exception_value(
+            vm,
+            vm.current_realm().expect("a native function runs in a realm"),
+            SimpleExceptionType::from_raw(simple_exception_type),
+            unsafe { Utf16String::from_raw_owned(message) },
+        ),
+        // SAFETY: LibWeb writes a live DOMException.
+        1 => Value::from_object(unsafe {
+            wrap_wrappable_in_realm(
+                vm,
+                realm,
+                NonNull::new(dom_exception).expect("LibWeb writes a DOMException"),
+            )
+        }),
+        _ => take_pending_exception(),
     }
 }

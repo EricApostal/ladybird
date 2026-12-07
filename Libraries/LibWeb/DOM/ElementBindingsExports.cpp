@@ -17,7 +17,6 @@
 #include <LibWeb/HTML/ElementInternals.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/MathML/MathMLElement.h>
-#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGAnimatedString.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
@@ -121,7 +120,6 @@ void web_dom_element_scroll_into_view(Element*, u8 behavior, u8 block, u8 inline
 bool web_dom_element_attach_shadow(RustFFI::HookException*, Element*, u8 mode, bool delegates_focus, u8 slot_assignment, bool clonable, bool serializable, bool has_registry, HTML::CustomElementRegistry* registry, ShadowRoot** result);
 bool web_dom_element_pointer_capture(RustFFI::HookException*, Element*, PointerCapture, i32 pointer_id, bool* result);
 void web_dom_element_request_fullscreen(Element*, WebIDL::Promise*);
-bool web_dom_element_request_pointer_lock(RustFFI::HookException*, Element*, bool unadjusted_movement);
 void* web_html_or_svg_element_object(Element*, HTMLOrSVGObject);
 FlatPtr web_html_or_svg_element_nonce(Element*);
 void web_html_or_svg_element_set_nonce(Element*, FlatPtr);
@@ -325,12 +323,6 @@ void web_dom_element_request_fullscreen(Element* element, WebIDL::Promise* promi
     if (!promise)
         return element->webkit_request_fullscreen();
     element->request_fullscreen(promise);
-}
-
-bool web_dom_element_request_pointer_lock(RustFFI::HookException* exception, Element* element, bool unadjusted_movement)
-{
-    auto requested = PointerLock::request(*element, unadjusted_movement);
-    return completed_normally(*exception, requested);
 }
 
 void* web_html_or_svg_element_object(Element* element, HTMLOrSVGObject which)

@@ -26,6 +26,7 @@ using InfrastructureRequest = Infrastructure::Request;
 
 extern "C" {
 // Defined in Bindings/Rust/src/fetch/request.rs.
+Request* web_rust_fetch_request_create(InfrastructureRequest*, u8 guard, DOM::AbortSignal*, Infrastructure::Body*);
 InfrastructureRequest* web_rust_fetch_request_request(Request const*);
 DOM::AbortSignal* web_rust_fetch_request_signal(Request const*);
 Infrastructure::Body* web_rust_fetch_request_body(Request const*);
@@ -69,6 +70,12 @@ InfrastructureRequest* web_fetch_request_clone(InfrastructureRequest const*);
 bool web_fetch_body_has_source(Infrastructure::Body*);
 Infrastructure::Body* web_fetch_body_create_with_stream(Infrastructure::Body*, Streams::ReadableStream*);
 Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject*, Infrastructure::Body*);
+}
+
+// https://fetch.spec.whatwg.org/#request-create
+GC::Ref<Request> Request::create(NonnullRefPtr<InfrastructureRequest> request, Headers::Guard guard, GC::Ref<DOM::AbortSignal> signal, GC::Ptr<Infrastructure::Body> body)
+{
+    return *web_rust_fetch_request_create(&request.leak_ref(), to_underlying(guard), signal.ptr(), body.ptr());
 }
 
 NonnullRefPtr<InfrastructureRequest> Request::request() const
@@ -164,6 +171,10 @@ void web_fetch_request_initialize_from(InfrastructureRequest* request, Infrastru
     //     request’s origin. The propagation of the origin is only significant for navigation requests being handled by a service worker. In this scenario a request can have an origin that is different from the current client.
     request->set_origin(input_request->origin());
 
+    // AD-HOC: Remember the destination of the request, so that a navigation request that a service worker fetches again
+    //         still gets the cookies of one.
+    request->set_original_destination(input_request->destination().has_value() ? input_request->destination() : input_request->original_destination());
+
     // referrer
     //     request’s referrer.
     request->set_referrer(input_request->referrer());
@@ -207,6 +218,7 @@ void web_fetch_request_initialize_from(InfrastructureRequest* request, Infrastru
     // URL list
     //     A clone of request’s URL list.
     request->set_url_list(input_request->url_list());
+    request->set_redirect_chain(input_request->redirect_chain());
 
     // initiator type
     //     "fetch".
@@ -240,6 +252,7 @@ void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest* request)
 
     // 8. Set request’s URL list to « request’s URL ».
     // NOTE: This is done implicitly by assigning the initial URL above.
+    request->set_redirect_chain({});
 }
 
 // Steps 14.2 and 14.3 of the new Request(input, init) constructor steps.
