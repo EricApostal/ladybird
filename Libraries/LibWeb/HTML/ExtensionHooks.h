@@ -11,6 +11,7 @@
 #include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
 #include <LibFetch/Fetch/Engine/ExtensionInterception.h>
@@ -90,6 +91,13 @@ public:
     virtual void intercept_request(InterceptedRequest, Function<void(InterceptVerdict)>) = 0;
 
     // The `webRequest` resource type of a request: what it is a request for.
+
+    // The realm of the realm execution context of a content script world, as
+    // Bindings::create_a_realm_of_wrapper_world_for_window() returns it.
+    static JS::Realm& realm_of_content_script_world(GC::Cell& realm_execution_context);
+
+    // Parses a module of an extension in `realm`. Returns null if the source does not parse.
+    static GC::Ptr<JS::Module> parse_module(JS::Realm&, Utf16String const& filename, Utf16String const& source);
 
     // The installed hooks, or null when the embedder installed none.
     static ExtensionHooks* the();

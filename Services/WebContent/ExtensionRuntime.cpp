@@ -34,12 +34,6 @@
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/ExtensionRuntime.h>
 
-// Defined in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs. Parses a module's source, which the caller lends, in a
-// realm. Returns the module record, or null if the source does not parse.
-// Defined in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
-extern "C" void* web_html_realm_of_realm_execution_context(GC::Cell*);
-extern "C" void* web_html_parse_extension_module(JS::Realm&, FlatPtr filename, FlatPtr source);
-
 namespace WebContent {
 
 GC_DEFINE_ALLOCATOR(ExtensionWorld);
@@ -409,7 +403,7 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     // of the document before it, which is another origin to the proxy's access checks.
     browsing_context->window_proxy_for(*extension_world)->set_window(window);
     auto execution_context = Web::Bindings::create_a_realm_of_wrapper_world_for_window(*window, *extension_world);
-    auto& realm = *static_cast<JS::Realm*>(web_html_realm_of_realm_execution_context(execution_context.ptr()));
+    auto& realm = Web::HTML::ExtensionHooks::realm_of_content_script_world(*execution_context);
 
     // Firefox gives a content script the page's own window, with the page's own objects rather than the script's view
     // of them, as `wrappedJSObject`. Extensions use it to see what the page's scripts did.
@@ -676,14 +670,13 @@ bool ExtensionRuntime::load_extension_module(JS::Realm& realm, Utf16View specifi
 
         auto source = Utf16String::from_utf8(text.value().bytes_as_string_view());
         auto filename = Utf16String::from_utf8(key.bytes_as_string_view());
-        auto* record = web_html_parse_extension_module(world_realm, filename.raw_identity(), source.raw_identity());
-        if (!record) {
+        auto module = Web::HTML::ExtensionHooks::parse_module(world_realm, filename, source);
+        if (!module) {
             reject_import(*on_loaded, world_realm, MUST(String::formatted("{} could not be parsed", key)));
             return;
         }
-        GC::Ref<JS::Module> module { *static_cast<JS::Module*>(record) };
-        importing_world.add_module(key, module);
-        on_loaded->function()(module);
+        importing_world.add_module(key, *module);
+        on_loaded->function()(GC::Ref<JS::Module> { *module });
     });
     return true;
 }
