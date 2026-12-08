@@ -41,7 +41,7 @@ public:
 
     using CacheState = ResponseCacheState;
 
-    enum class Type {
+    enum class Type : u8 {
         Basic,
         CORS,
         Default,

@@ -15,7 +15,7 @@
 namespace Web::ReferrerPolicy {
 
 // https://w3c.github.io/webappsec-referrer-policy/#enumdef-referrerpolicy
-enum class ReferrerPolicy {
+enum class ReferrerPolicy : u8 {
     EmptyString,
     NoReferrer,
     NoReferrerWhenDowngrade,

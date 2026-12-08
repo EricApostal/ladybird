@@ -55,7 +55,7 @@ class FETCH_API Request final : public RefCounted<Request> {
 public:
     GC_HOLDS_NO_CELL_EDGES;
 
-    enum class CredentialsMode {
+    enum class CredentialsMode : u8 {
         Omit,
         SameOrigin,
         Include,
@@ -96,7 +96,7 @@ public:
         Other,
     };
 
-    enum class Mode {
+    enum class Mode : u8 {
         SameOrigin,
         CORS,
         NoCORS,
@@ -117,7 +117,7 @@ public:
         Client,
     };
 
-    enum class RedirectMode {
+    enum class RedirectMode : u8 {
         Follow,
         Error,
         Manual,

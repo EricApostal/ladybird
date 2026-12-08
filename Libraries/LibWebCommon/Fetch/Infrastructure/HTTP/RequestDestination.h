@@ -6,10 +6,12 @@
 
 #pragma once
 
+#include <AK/Types.h>
+
 namespace Web::Fetch::Infrastructure {
 
 // https://fetch.spec.whatwg.org/#concept-request-destination
-enum class RequestDestination {
+enum class RequestDestination : u8 {
     Audio,
     AudioWorklet,
     Document,
