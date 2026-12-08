@@ -26,6 +26,9 @@ if (VCPKG_TARGET_IS_WINDOWS OR VCPKG_TARGET_IS_UWP)
 elseif (VCPKG_TARGET_IS_OSX OR VCPKG_TARGET_IS_IOS)
   # One config serves both, which tells them apart itself.
   set(ANGLE_BUILDSYSTEM_PORT "Mac")
+# The Linux config has no Android display, which is what imports AHardwareBuffers.
+elseif (VCPKG_TARGET_IS_ANDROID)
+  set(ANGLE_BUILDSYSTEM_PORT "Android")
 elseif (VCPKG_TARGET_IS_LINUX)
   set(ANGLE_BUILDSYSTEM_PORT "Linux")
 else()

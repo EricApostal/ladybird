@@ -67,6 +67,9 @@ target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderCl
 if (ANDROID)
     # AChoreographer and ALooper, which pace frames by the screen's refreshes.
     target_link_libraries(compositorservice PRIVATE android)
+    # ANGLE names its entry points like the system's libEGL and libGLESv2, which
+    # it opens itself to reach the driver. Exported, they would take their place.
+    target_link_options(Compositor PRIVATE "LINKER:--exclude-libs,libEGL_angle.a:libGLESv2_angle.a:ANGLE.a")
 endif()
 
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)

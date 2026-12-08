@@ -27,7 +27,7 @@ extern "C" {
 #include <Compositor/PaintingSurface.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
-#ifdef USE_VULKAN_DMABUF_IMAGES
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES)
 #    include <LibGfx/VulkanImage.h>
 #endif
 #include <Compositor/OpenGLContext.h>
@@ -57,7 +57,7 @@ struct OpenGLContext::ColorBuffer {
     RefPtr<PresentableSurface> presentable_surface;
 #endif
     EGLSurface surface { EGL_NO_SURFACE };
-#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES) || defined(USE_DIRECTX)
     EGLImage egl_image { EGL_NO_IMAGE };
 #endif
     GLuint texture { 0 };
@@ -149,7 +149,7 @@ void OpenGLContext::free_color_buffer([[maybe_unused]] ColorBuffer& color_buffer
         color_buffer.texture = 0;
     }
 
-#    if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
+#    if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES) || defined(USE_DIRECTX)
     if (color_buffer.egl_image != EGL_NO_IMAGE) {
         eglDestroyImage(m_impl->display, color_buffer.egl_image);
         color_buffer.egl_image = EGL_NO_IMAGE;
@@ -236,7 +236,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #ifdef ENABLE_WEBGL
     bool use_cpu_painting_surface = !skia_backend_context;
 
-#    if !defined(AK_OS_APPLE) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
+#    if !defined(AK_OS_APPLE) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_VULKAN_AHB_IMAGES) && !defined(USE_DIRECTX)
     if (!use_cpu_painting_surface)
         return {};
 #    endif
@@ -249,6 +249,9 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
         EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE,
         EGL_PLATFORM_SURFACELESS_MESA,
+#    elif defined(AK_OS_ANDROID)
+        // ANGLE runs on the device's own OpenGL ES driver.
+        EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE,
 #    elif defined(AK_OS_WINDOWS)
         EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
 #    endif
@@ -349,7 +352,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
     }
 #    endif
 
-#    ifdef USE_DIRECTX
+#    if defined(USE_DIRECTX) || defined(USE_VULKAN_AHB_IMAGES)
     if (!use_cpu_painting_surface) {
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
         // Drawing buffers are imported as EGL images, which a WebGL context leaves disabled.
@@ -439,7 +442,7 @@ void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, G
 }
 #endif
 
-#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES) || defined(USE_DIRECTX)
 void OpenGLContext::create_texture_from_egl_image(ColorBuffer& color_buffer)
 {
     eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
@@ -490,6 +493,38 @@ bool OpenGLContext::allocate_d3d_color_buffer(ColorBuffer& color_buffer, Gfx::In
     color_buffer.painting_surface = painting_surface.release_value();
     color_buffer.presentable_surface = PresentableSurface::create_copied_into_swap_chain(*color_buffer.painting_surface, origin);
 
+    create_texture_from_egl_image(color_buffer);
+    return true;
+}
+#endif
+
+#ifdef USE_VULKAN_AHB_IMAGES
+bool OpenGLContext::allocate_ahb_color_buffer(ColorBuffer& color_buffer, Gfx::IntSize size, Gfx::PaintingSurface::Origin origin)
+{
+    VERIFY(m_skia_backend_context);
+
+    // Skia composites the image from Vulkan, and ANGLE draws into the AHardwareBuffer that holds its memory.
+    auto vulkan_image_or_error = Gfx::create_shared_vulkan_image(m_skia_backend_context->vulkan_context(), size.width(), size.height(), VK_FORMAT_R8G8B8A8_UNORM, ReadonlySpan<u64> {});
+    if (vulkan_image_or_error.is_error()) {
+        dbgln("Compositor: create_shared_vulkan_image failed ({}); falling back to a CPU painting surface", vulkan_image_or_error.error());
+        return false;
+    }
+    auto vulkan_image = vulkan_image_or_error.release_value();
+
+    // The image owns the buffer, and the EGL image takes a reference of its own.
+    auto* hardware_buffer = vulkan_image->get_ahardware_buffer();
+    if (!hardware_buffer) {
+        dbgln("Compositor: The shared Vulkan image has no AHardwareBuffer; falling back to a CPU painting surface");
+        return false;
+    }
+
+    color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, eglGetNativeClientBufferANDROID(hardware_buffer), nullptr);
+    if (color_buffer.egl_image == EGL_NO_IMAGE) {
+        dbgln("Compositor: eglCreateImage for the AHardwareBuffer failed ({:#x}); falling back to a CPU painting surface", eglGetError());
+        return false;
+    }
+
+    color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage(*m_skia_backend_context, move(vulkan_image), origin);
     create_texture_from_egl_image(color_buffer);
     return true;
 }
@@ -839,6 +874,8 @@ bool OpenGLContext::allocate_shared_color_buffer([[maybe_unused]] ColorBuffer& c
     return true;
 #    elif defined(USE_VULKAN_DMABUF_IMAGES)
     return allocate_vkimage_color_buffer(color_buffer, size, origin);
+#    elif defined(USE_VULKAN_AHB_IMAGES)
+    return allocate_ahb_color_buffer(color_buffer, size, origin);
 #    elif defined(USE_DIRECTX)
     return allocate_d3d_color_buffer(color_buffer, size, origin);
 #    else

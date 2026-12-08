@@ -31,6 +31,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
         WinCairo
         Linux # VCPKG EDIT: Add "Linux" so it's properly supported for ANGLE build
         Win # VCPKG EDIT: Add "Win" so it's properly supported for ANGLE build
+        Android
     )
     set(PORT "NOPORT" CACHE STRING "choose which WebKit port to build (one of ${ALL_PORTS})")
 

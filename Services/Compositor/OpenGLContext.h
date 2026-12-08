@@ -20,7 +20,7 @@
 
 class SkImage;
 
-#if defined(AK_OS_APPLE) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#if defined(AK_OS_APPLE) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES)
 #    define ENABLE_WEBGL
 #endif
 
@@ -97,10 +97,13 @@ private:
 #if defined(USE_VULKAN_DMABUF_IMAGES)
     bool allocate_vkimage_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
 #endif
+#if defined(USE_VULKAN_AHB_IMAGES)
+    bool allocate_ahb_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
+#endif
 #if defined(USE_DIRECTX)
     bool allocate_d3d_color_buffer(ColorBuffer&, Gfx::IntSize, Gfx::PaintingSurface::Origin);
 #endif
-#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_VULKAN_AHB_IMAGES) || defined(USE_DIRECTX)
     void create_texture_from_egl_image(ColorBuffer&);
 #endif
 #ifdef ENABLE_WEBGL
