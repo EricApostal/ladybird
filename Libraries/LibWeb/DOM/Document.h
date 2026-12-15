@@ -32,16 +32,13 @@
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/Point.h>
 #include <LibHTTP/Cache/CacheMode.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibUnicode/Forward.h>
 #include <LibWeb/Bindings/Document.h>
 #include <LibWeb/Bindings/NavigationType.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
-#include <LibWeb/CSS/ImageStyleValueResourceKey.h>
 #include <LibWeb/CSS/RustInlineStyleBlocks.h>
-#include <LibWeb/CSS/ScrollStateContainerQuery.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleUpdateInputs.h>
 #include <LibWeb/DOM/AccessibilityChangeTracker.h>
@@ -55,19 +52,15 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/HTML/TextDirective.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/PaintTiming/DocumentPaintTimingState.h>
 #include <LibWeb/Painting/DisplayListRecording.h>
 #include <LibWeb/Painting/DragImageOverlay.h>
 #include <LibWeb/Painting/FlexboxInspectorOverlay.h>
@@ -83,6 +76,7 @@
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/RegistrableDomainSuffix.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
@@ -99,7 +93,6 @@ struct RenderingStats;
 namespace Web::Animations::RustFFI {
 
 struct DocumentAnimations;
-struct FfiNamedTimelinesHost;
 struct FfiPendingAnimationEvent;
 
 }
@@ -111,8 +104,6 @@ struct FlightPresentation;
 }
 
 namespace Web::CSS {
-
-class ImageStyleValueResource;
 
 }
 
@@ -209,6 +200,7 @@ enum class InvalidateLayoutTreeReason {
     X(ElementClientHeight, true)                    \
     X(ElementClientWidth, true)                     \
     X(ElementGetClientRects, true)                  \
+    X(ElementIsFocusableScrollContainer, false)     \
     X(ElementIsPotentiallyScrollable, false)        \
     X(ElementScroll, false)                         \
     X(ElementScrollHeight, false)                   \
@@ -230,6 +222,7 @@ enum class InvalidateLayoutTreeReason {
     X(EventHandlerRunActivationBehavior, false)     \
     X(EventHandlerShowContextMenu, false)           \
     X(EventHandlerTargetNodeAtPosition, false)      \
+    X(ExtensionPopupPreferredSize, false)           \
     X(FontFaceSetReady, false)                      \
     X(HTMLEmbedElement, false)                      \
     X(HTMLElementGetTheTextSteps, false)            \
@@ -275,6 +268,7 @@ enum class InvalidateLayoutTreeReason {
     X(ViewTimelineSource, false)                    \
     X(ViewTransitionCapture, false)                 \
     X(ViewTransitionPseudoElementStyles, false)     \
+    X(WindowInnerSize, true)                        \
     X(WindowScroll, false)
 
 enum class UpdateLayoutReason {
@@ -350,8 +344,7 @@ using PolicyControlledFeature = PermissionsPolicy::PolicyControlledFeature;
 // NB: libweb_rust allocates, traces and destroys every document, and makes the prefix of each, over which C++
 //     constructs the rest, see Rust/src/dom/node_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Document
-    : public ParentNode
-    , public HTML::GlobalEventHandlers {
+    : public ParentNode {
     WEB_WRAPPABLE(Document, ParentNode);
 
 public:
@@ -393,18 +386,14 @@ public:
     // Everything a style input record cannot name by an identity of its own: the viewport moving,
     // a counter style arriving, or another untracked environment input changing. A record taken under one version
     // answers for nothing once it moves.
-    u64 style_environment_version() const { return m_style_environment_version; }
+    u64 style_environment_version() const { return m_document_core.style_environment_version; }
     void bump_style_environment_version();
-    u64 next_counter_style_environment_identity()
-    {
-        auto identity = m_next_counter_style_environment_identity++;
-        VERIFY(identity != 0);
-        return identity;
-    }
 
-    WebIDL::ExceptionOr<void> populate_with_html_head_and_body();
+    void populate_with_html_head_and_body();
 
     GC::Ptr<Selection::Selection> get_selection() const;
+    // NB: The selection associated with the document, whatever its browsing context.
+    GC::Ptr<Selection::Selection> selection_object() const { return m_document_core.selection; }
     void set_needs_highlight_style_update(CSS::PseudoElement);
     [[nodiscard]] bool needs_highlight_style_update() const;
     void update_highlight_style_observability();
@@ -417,17 +406,11 @@ public:
     void remove_find_in_page_highlighted_matches_whose_text_changed();
     void note_find_in_page_dim_changed();
 
-    Editing::SpellingMarkers& spelling_markers();
-    Editing::SpellCheckController& spell_check_controller();
-    Editing::SpellCheckController* spell_check_controller_if_exists() { return m_spell_check_controller.ptr(); }
-
     Translation::DocumentTranslator& document_translator();
     Translation::DocumentTranslator* document_translator_if_exists() { return m_document_translator.ptr(); }
     void forget_document_translator();
-    Editing::WritingSuggestionController& writing_suggestion_controller();
-    Editing::WritingSuggestionController* writing_suggestion_controller_if_exists() { return m_writing_suggestion_controller.ptr(); }
-    Editing::WritingSuggestionController const* writing_suggestion_controller_if_exists() const { return m_writing_suggestion_controller.ptr(); }
-    bool has_spelling_markers() const;
+    bool has_spelling_markers() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_SPELLING_MARKERS; }
+    bool editing_follows_caret() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET; }
     void recompute_search_text_paint_states(Layout::BegunRead const&);
     void note_spelling_markers_changed();
     void recompute_spelling_error_paint_states(Layout::BegunRead const&);
@@ -492,8 +475,6 @@ public:
     CSS::StyleSheetList& style_sheets();
     CSS::StyleSheetList const& style_sheets() const;
 
-    void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
-
     Optional<Utf16String> get_style_sheet_source(CSS::StyleSheetIdentifier const&) const;
 
     virtual Utf16FlyString node_name() const override { return "#document"_utf16_fly_string; }
@@ -504,7 +485,9 @@ public:
         All,
     };
     void set_hovered_node(GC::Ptr<Node>, Optional<HoverEventData> = {});
-    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes);
+    // NB: A removed old target leaves its nearest connected ancestor, whose inclusive ancestors the pointer has not
+    //     left, as removed_old_target_ancestor.
+    void dispatch_boundary_events(GC::Ptr<Node> old_target, GC::Ptr<Node> target, Optional<HoverEventData>, BoundaryEventTypes, GC::Ptr<Node> removed_old_target_ancestor = {});
     Node* hovered_node() { return m_hovered_node.ptr(); }
     Node const* hovered_node() const { return m_hovered_node.ptr(); }
 
@@ -569,6 +552,7 @@ public:
     GC::Ref<EventTarget> relevant_global_event_target() const { return m_relevant_global_event_target; }
 
     Color background_color(Layout::BegunRead const& read) const;
+    bool body_background_propagates_to_canvas(Layout::BegunRead const& read) const;
     Color canvas_background_color(Layout::BegunRead const& read) const;
     CSS::PreferredColorScheme canvas_color_scheme(Layout::BegunRead const& read) const;
 
@@ -664,12 +648,12 @@ public:
     void update_layout(UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_style_and_layout_once(Layout::BegunRead const&, UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_layout_if_needed_for_node(Node const&, UpdateLayoutReason);
-    // The box of the element, where the committed layout answers a read of its size for the reason. Otherwise null,
-    // with layout brought up to date for the read.
-    Layout::NodeWithStyle const* box_whose_committed_size_answers_read(Element const&, UpdateLayoutReason, Layout::BegunRead const&);
-    // The box of the element, where the committed layout answers a read of its client rects. Otherwise null, with
-    // layout brought up to date for the read.
-    Layout::NodeWithStyle const* box_whose_committed_rect_answers_read(Element const&, Layout::BegunRead const&, CSSPixelPoint& viewport_scroll_offset_to_take_off);
+    // The slot of the box of the element, where the committed layout answers a read of its size for the reason.
+    // Otherwise empty, with layout brought up to date for the read.
+    Optional<Compositing::RustFFI::NodeSlotId> box_whose_committed_size_answers_read(Element const&, UpdateLayoutReason, Layout::BegunRead const&);
+    // The slot of the box of the element, where the committed layout answers a read of its client rects. Otherwise
+    // empty, with layout brought up to date for the read.
+    Optional<Compositing::RustFFI::NodeSlotId> box_whose_committed_rect_answers_read(Element const&, Layout::BegunRead const&, CSSPixelPoint& viewport_scroll_offset_to_take_off);
     [[nodiscard]] bool layout_is_up_to_date() const;
     // Whether anything the document's style depends on may have moved since its last style update.
     [[nodiscard]] bool has_style_work(Layout::BegunRead const&) const;
@@ -695,24 +679,20 @@ public:
 
     void invalidate_layout_tree(InvalidateLayoutTreeReason);
 
-    void tear_down_layout_tree_for_svg_image_document(Badge<SVG::SVGDecodedImageData>);
+    void tear_down_layout_tree_for_svg_image_document();
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
-    Layout::Viewport const* layout_node(Layout::BegunRead const& read) const;
-    Layout::Viewport* layout_node(Layout::BegunRead const& read);
+    Layout::NodeWithStyle const* layout_node(Layout::BegunRead const& read) const;
+    Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read);
 
-    Layout::Viewport const* unsafe_layout_node(Layout::BegunRead const& read) const;
-    Layout::Viewport* unsafe_layout_node(Layout::BegunRead const& read);
+    Layout::NodeWithStyle const* unsafe_layout_node(Layout::BegunRead const& read) const;
+    Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     bool has_committed_viewport_box() const;
 
-    bool has_paint_state() const { return !!m_paint_state; }
-    Painting::DocumentPaintState& paint_state();
-    Painting::DocumentPaintState const& paint_state() const;
+    bool has_paint_state() const { return m_has_paint_state; }
     // Whether the last layout committed a box whose `content-visibility` is `auto`.
     bool has_boxes_with_auto_content_visibility() const;
-
-    PaintTiming::DocumentPaintTimingState& paint_timing_state() { return m_paint_timing_state; }
 
     GC::Ref<NodeList> get_elements_by_name(Utf16View);
 
@@ -730,33 +710,9 @@ public:
 
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
 
-    // https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
-    struct ElementCreationOptions {
-        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
-        Optional<Utf16FlyString> is {};
-    };
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options);
-    GC::Ref<DocumentFragment> create_document_fragment();
     GC::Ref<Text> create_text_node(Utf16String data);
-    WebIDL::ExceptionOr<GC::Ref<CDATASection>> create_cdata_section(Utf16String data);
-    GC::Ref<Comment> create_comment(Utf16String data);
-    WebIDL::ExceptionOr<GC::Ref<ProcessingInstruction>> create_processing_instruction(Utf16FlyString const& target, Utf16String data);
 
-    WebIDL::ExceptionOr<GC::Ref<Event>> create_event(Utf16FlyString const& interface);
     GC::Ref<Range> create_range();
-
-    void set_pending_parsing_blocking_script(HTML::HTMLOrSVGScriptElement*);
-    HTML::HTMLOrSVGScriptElement* pending_parsing_blocking_script();
-    HTML::HTMLOrSVGScriptElement& take_pending_parsing_blocking_script(Badge<HTML::HTMLParser>);
-    bool has_pending_parsing_blocking_script() const { return m_pending_parsing_blocking_script.ptr(); }
-
-    void add_script_to_execute_when_parsing_has_finished(Badge<HTML::HTMLOrSVGScriptElement>, HTML::HTMLOrSVGScriptElement&);
-    Vector<GC::Ref<Element>>& scripts_to_execute_when_parsing_has_finished() { return m_scripts_to_execute_when_parsing_has_finished; }
-
-    Vector<GC::Ref<Element>>& scripts_to_execute_as_soon_as_possible() { return m_scripts_to_execute_as_soon_as_possible; }
-
-    Vector<GC::Ref<Element>>& scripts_to_execute_in_order_as_soon_as_possible() { return m_scripts_to_execute_in_order_as_soon_as_possible; }
 
     HTML::ScriptRegistry& script_registry() { return m_script_registry; }
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
@@ -791,7 +747,6 @@ public:
     // held one can skip the removal-time bookkeeping that only such an element makes necessary.
     // NB: The flag is in the document's core, where libweb_rust reads it.
     bool has_element_with_auto_directionality() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY; }
-    void set_has_element_with_auto_directionality() { m_document_core.style_flags |= RustFFI::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY; }
     bool has_form_or_fieldset_element() const { return m_has_form_or_fieldset_element; }
     void set_has_form_or_fieldset_element() { m_has_form_or_fieldset_element = true; }
 
@@ -817,33 +772,21 @@ public:
     // https://dom.spec.whatwg.org/#xml-document
     bool is_xml_document() const { return document_type() == Type::XML; }
 
-    // https://dom.spec.whatwg.org/#dictdef-importnodeoptions
-    struct ImportNodeOptions {
-        GC::Ptr<HTML::CustomElementRegistry> custom_element_registry {};
-        bool self_only { false };
-    };
-    WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, ImportNodeOptions const&);
-    void adopt_node_steps(Node&);
-    void adopt_node_from_other_document(Node&, Document& old_document);
+    // Registers the live ranges of old_document whose start node is in this document with this document.
+    void take_over_live_ranges(Document& old_document);
 
     DocumentType const* doctype() const;
     Utf16FlyString compat_mode() const;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    GC::Ptr<Node> focused_area() { return m_focused_area; }
-    GC::Ptr<Node const> focused_area() const { return m_focused_area; }
-    enum class InvalidateFocusPseudoClasses {
-        Yes,
-        No,
-    };
-    void set_focused_area(GC::Ptr<Node>, InvalidateFocusPseudoClasses = InvalidateFocusPseudoClasses::Yes);
-
-    bool focused_container_has_explicit_focus() const { return m_focused_container_has_explicit_focus; }
-    void set_focused_container_has_explicit_focus(bool value) { m_focused_container_has_explicit_focus = value; }
+    GC::Ptr<Node> focused_area() { return m_document_core.focused_area; }
+    GC::Ptr<Node const> focused_area() const { return m_document_core.focused_area; }
+    void set_focused_area(GC::Ptr<Node>);
+    void will_change_focused_area();
+    void did_change_focused_area(GC::Ptr<Node>);
 
     // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
-    GC::Ptr<Node> sequential_focus_navigation_starting_point() { return m_sequential_focus_navigation_starting_point; }
-    void move_sequential_focus_navigation_starting_point_to(GC::Ptr<Node> node) { m_sequential_focus_navigation_starting_point = node; }
+    void move_sequential_focus_navigation_starting_point_to(GC::Ptr<Node> node) { m_document_core.sequential_focus_navigation_starting_point = node; }
 
     HTML::FocusTrigger last_focus_trigger() const { return m_last_focus_trigger; }
     void set_last_focus_trigger(HTML::FocusTrigger trigger) { m_last_focus_trigger = trigger; }
@@ -880,11 +823,6 @@ public:
     Element const* target_element() const { return m_target_element.ptr(); }
     void set_target_element(GC::Ptr<Element>);
 
-    Vector<GC::Ref<Element>>& autofocus_candidates() { return m_autofocus_candidates; }
-    bool autofocus_processed_flag() const { return m_autofocus_processed_flag; }
-    void set_autofocus_processed_flag(bool value) { m_autofocus_processed_flag = value; }
-    void flush_autofocus_candidates();
-
     Element const* accessibility_focus_target() const { return m_accessibility_focus_target.ptr(); }
     void set_accessibility_focus_target(GC::Ptr<Element>);
 
@@ -893,15 +831,19 @@ public:
     void scroll_to_the_fragment(bool allow_text_directive_scroll = false);
     void scroll_to_the_beginning_of_the_document();
 
-    bool created_for_appropriate_template_contents() const { return m_created_for_appropriate_template_contents; }
+    bool created_for_appropriate_template_contents() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS; }
 
     GC::Ref<Document> appropriate_template_contents_owner_document();
 
-    HTML::DocumentReadyState readiness() const { return m_readiness; }
+    HTML::DocumentReadyState readiness() const { return static_cast<HTML::DocumentReadyState>(m_document_core.readiness); }
 
     bool has_service_worker_jobs_waiting_for_dom_content_loaded() const { return m_has_service_worker_jobs_waiting_for_dom_content_loaded; }
     void set_has_service_worker_jobs_waiting_for_dom_content_loaded() { m_has_service_worker_jobs_waiting_for_dom_content_loaded = true; }
-    void update_readiness(HTML::DocumentReadyState);
+    void release_service_worker_jobs_waiting_for_dom_content_loaded();
+
+    void update_rendering_for_readiness();
+    void report_finished_loading();
+    void notify_of_readiness();
 
     Utf16String last_modified() const;
 
@@ -909,22 +851,28 @@ public:
 
     void set_window(HTML::Window&);
 
-    WebIDL::ExceptionOr<void> write(Utf16View text);
-    WebIDL::ExceptionOr<void> writeln(Utf16View text);
-
-    WebIDL::ExceptionOr<Document*> open(Optional<Utf16String> const& = {}, Optional<Utf16String> const& = {});
     WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> open(Utf16View url, Utf16View name, Utf16View features);
-    WebIDL::ExceptionOr<void> close();
+    size_t document_write_depth() const { return m_document_write_depth; }
+    bool document_write_limit_reached() const { return m_document_write_limit_reached; }
+    void set_document_write_depth(size_t depth, bool limit_reached)
+    {
+        m_document_write_depth = depth;
+        m_document_write_limit_reached = limit_reached;
+    }
+
+    // NB: Steps of LibWeb that the document open steps run, see Bindings/Rust/src/dom/document.rs.
+    void erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants();
+    void erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated();
+    void abort_pending_navigation_parser_for_open();
+    void reset_editing_state_for_open();
+    void run_the_url_and_history_update_steps_for_open(Document const& entry_document);
+    void reset_load_completion_for_open();
 
     GC::Ptr<HTML::WindowProxy const> default_view() const;
     GC::Ptr<HTML::WindowProxy> default_view();
 
     Utf16FlyString const& content_type() const { return m_content_type; }
     void set_content_type(Utf16FlyString content_type) { m_content_type = move(content_type); }
-
-    Optional<Utf16String> const& pragma_set_default_language() const { return m_pragma_set_default_language; }
-    void set_pragma_set_default_language(Utf16String language) { m_pragma_set_default_language = move(language); }
-    Optional<Utf16String> const& http_content_language() const { return m_http_content_language; }
 
     bool has_encoding() const { return m_encoding.has_value(); }
     Optional<Utf16String> const& encoding() const { return m_encoding; }
@@ -935,14 +883,14 @@ public:
     Utf16String character_set() const { return encoding_or_default(); }
 
     bool ready_for_post_load_tasks() const { return m_ready_for_post_load_tasks; }
+    bool active_parser_was_aborted() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::ActiveParserWasAborted); }
     void set_ready_for_post_load_tasks(bool ready);
 
     // NB: Whether this document has yet to fire its load event, including for contents written after document.open().
     bool load_event_still_needed() const { return !m_ready_for_post_load_tasks || m_opened_contents_still_loading; }
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
-    bool print_when_loaded() const { return m_print_when_loaded; }
-    void set_print_when_loaded() { m_print_when_loaded = true; }
+    void set_print_when_loaded() { set_loading_flag(RustFFI::DocumentLoadingFlag::PrintWhenLoaded, true); }
 
     void run_the_printing_steps();
 
@@ -954,8 +902,20 @@ public:
 
     // https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
     GC::Ref<FragmentDirective> fragment_directive();
-    Optional<Vector<HTML::TextDirective>> const& pending_text_directives() const { return m_pending_text_directives; }
+    // NB: The fragment directive whose text directives are pending, or the empty string where it holds none.
+    Optional<String> const& pending_text_directives() const { return m_pending_text_directives; }
     void clear_pending_text_directives();
+    GC::RootVector<GC::Ref<Range>> invoke_text_directives(String const& fragment_directive);
+
+    // NB: Callers outside LibWeb reach the focusing steps and the unfocusing steps through the document.
+    void run_focusing_steps(Node& new_focus_target, HTML::FocusTrigger = HTML::FocusTrigger::Other);
+    // Sequential focus navigation that another process carries on into this document's navigable, or from a navigable
+    // container in this document.
+    void navigate_focus_sequentially_into(bool forward);
+    void navigate_focus_sequentially_from_container(Node& container, bool forward);
+    void run_unfocusing_steps(Node& old_focus_target);
+    bool selection_is_eligible_for_text_fragment_generation(Range const&) const;
+    Optional<URL::URL> generate_text_fragment_url(Range const&, URL::URL const& current_url);
     ReadonlySpan<GC::Ref<Range>> text_fragment_ranges() const { return m_text_fragment_ranges; }
     void dismiss_text_fragment_indication();
     bool pending_text_directive_scroll_allowed() const { return m_pending_text_directive_scroll_allowed; }
@@ -978,15 +938,7 @@ public:
     // the processes that host child navigables whose documents are in another process.
     void report_container_state_of_child_navigables();
 
-    GC::Ptr<Element> current_script() const { return m_document_core.current_script; }
-    void set_current_script(Badge<HTML::HTMLOrSVGScriptElement>, GC::Ptr<Element> script) { m_document_core.current_script = script; }
-
-    void increment_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter++; }
-    void decrement_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter--; }
-
     Utf16String dump_dom_tree_as_json() const;
-
-    [[nodiscard]] bool has_a_style_sheet_that_is_blocking_scripts() const;
 
     bool is_fully_active() const
     {
@@ -1014,9 +966,10 @@ public:
     void increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
     void decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
 
-    void set_html_parser_end_state(GC::Ptr<HTML::HTMLParserEndState>);
+    // The state of "the end", which Rust/src/html/the_end.rs keeps.
     void schedule_html_parser_end_check();
-    bool has_html_parser_end_state() const { return m_html_parser_end_state != nullptr; }
+    void did_change_whether_it_delays_its_container();
+    bool has_html_parser_end_state() const { return m_document_core.parser_end_state != nullptr; }
 
     void add_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
     void remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
@@ -1024,7 +977,7 @@ public:
     void increment_number_of_pending_style_sheet_requests(Badge<DocumentLoadEventDelayer>);
     void decrement_number_of_pending_style_sheet_requests(Badge<DocumentLoadEventDelayer>);
 
-    bool page_showing() const { return m_page_showing; }
+    bool page_showing() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::PageShowing); }
     void set_page_showing(bool);
 
     bool hidden() const;
@@ -1074,10 +1027,8 @@ public:
 
     bool allow_focus() const;
 
-    void set_parser(Badge<HTML::HTMLParser>, HTML::HTMLParser&);
-    void detach_parser();
-    GC::Ptr<HTML::HTMLParser> parser() const { return m_parser; }
-    u64 parser_generation() const { return m_parser_generation; }
+    GC::Ptr<HTML::HTMLParser> parser() const { return m_document_core.parser; }
+    u64 parser_generation() const { return m_document_core.parser_generation; }
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
 
@@ -1102,8 +1053,8 @@ public:
     // Whether a style update would report the style attributes it left out while nothing read them.
     bool has_unreported_style_attributes_to_report() const;
     // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
-    bool counter_style_scopes_need_update() const { return m_counter_style_scopes_need_update; }
-    void set_counter_style_scopes_need_update(bool value) { m_counter_style_scopes_need_update = value; }
+    bool counter_style_scopes_need_update() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE; }
+    void set_counter_style_scopes_need_update(bool value) { set_extra_flag(RustFFI::DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE, value); }
     void note_counter_style_scope_to_settle(ShadowRoot&);
     void settle_counter_style_scopes(Layout::BegunRead const&);
 
@@ -1133,12 +1084,8 @@ public:
         m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
     }
     // Whether the style engine has noted arrivals it has yet to take in while no children wait in a display:none
-    // subtree, which libweb_rust reads before it runs the insertion steps of a connecting Text node.
-    void set_style_engine_notes_arrivals_without_waiting_children(bool value)
-    {
-        auto flag = RustFFI::DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN;
-        m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
-    }
+    // subtree, which libweb_rust keeps.
+    bool style_engine_notes_arrivals_without_waiting_children() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN; }
     // Once the registrations changed, name again to the style engine what every environment an
     // element holds hands down, before the transaction that derives records under them.
     void republish_custom_property_environments_for_style_update(Layout::BegunRead const&);
@@ -1150,19 +1097,18 @@ public:
         if (!m_rust_custom_property_registry_synced)
             sync_custom_property_registrations_to_rust();
     }
-    void set_needs_registered_properties_cache_update() { m_needs_registered_properties_cache_update = true; }
+    void set_needs_registered_properties_cache_update() { set_extra_flag(RustFFI::DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE, true); }
     void set_needs_container_query_evaluation_after_layout(Element const& query_container);
     [[nodiscard]] bool has_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read) const;
 
     void set_needs_full_layout_tree_update();
 
-    CSS::ScrollStateQueryContainers& scroll_state_query_containers() { return m_scroll_state_query_containers; }
+    // Whether a scroll-state() query asked about a container of the document, see Rust/src/css/scroll_state.rs.
+    bool has_scroll_state_query_containers() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS; }
 
     [[nodiscard]] Layout::NodeArena& layout_node_arena();
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
     [[nodiscard]] Layout::NodeArena const* layout_node_arena_if_created() const { return m_layout_node_arena; }
-    Painting::ChromeWidgetRegistry& chrome_widget_registry() { return *m_chrome_widget_registry; }
-    Painting::ChromeWidgetRegistry const& chrome_widget_registry() const { return *m_chrome_widget_registry; }
 
     // Records that a pending update cannot be attributed to any boundary in the partial relayout
     // root set; the layout node arena keeps the escape bit next to those roots.
@@ -1170,17 +1116,17 @@ public:
 
     bool has_active_favicon() const { return !!m_active_favicon; }
     void check_favicon_after_loading_link_resource();
-
-    void increment_throw_on_dynamic_markup_insertion_counter(Badge<HTML::HTMLParser>);
-    void decrement_throw_on_dynamic_markup_insertion_counter(Badge<HTML::HTMLParser>);
+    void set_fallback_svg_favicon(HTML::DecodedImageData&, URL::URL icon_url, CSS::PreferredColorScheme);
+    void clear_fallback_svg_favicon() { m_fallback_svg_favicon.clear(); }
+    void update_svg_favicon_for_color_scheme();
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
-    bool is_initial_about_blank() const { return m_is_initial_about_blank; }
+    bool is_initial_about_blank() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank); }
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> const& during_loading_navigation_id_for_webdriver_bidi() const { return m_navigation_id; }
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
-    void set_is_initial_about_blank(bool b) { m_is_initial_about_blank = b; }
+    void set_is_initial_about_blank(bool b) { set_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank, b); }
 
     bool iframe_load_in_progress() const { return m_iframe_load_in_progress; }
     void set_iframe_load_in_progress(bool value) { m_iframe_load_in_progress = value; }
@@ -1189,6 +1135,8 @@ public:
     void set_mute_iframe_load(bool value) { m_mute_iframe_load = value; }
 
     HTML::CrossProcessId id() const { return m_id.value(); }
+    // The ID, which a Document that is no navigable's, such as that of a decoded SVG image, does not have.
+    Optional<HTML::CrossProcessId> const& optional_id() const { return m_id; }
     void set_id(HTML::CrossProcessId);
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
@@ -1208,16 +1156,6 @@ public:
 
     Utf16String domain() const;
     WebIDL::ExceptionOr<void> set_domain(Utf16View);
-
-    struct PendingScrollEvent {
-        GC::Ref<EventTarget> event_target;
-        Utf16FlyString event_type;
-        bool operator==(PendingScrollEvent const&) const = default;
-
-        void visit_edges(GC::Cell::Visitor&) const;
-    };
-    bool append_pending_scroll_event(PendingScrollEvent);
-    Vector<PendingScrollEvent>& pending_scroll_events() { return m_pending_scroll_events; }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
     bool is_completely_loaded() const;
@@ -1276,24 +1214,18 @@ public:
     GC::Ptr<NavigationTiming::PerformanceNavigationTiming> navigation_timing_entry() const { return m_navigation_timing_entry; }
     void set_navigation_timing_entry(GC::Ref<NavigationTiming::PerformanceNavigationTiming> entry) { m_navigation_timing_entry = entry; }
 
-    // https://w3c.github.io/editing/docs/execCommand/
-    enum class DispatchInputEvent {
-        No,
-        Yes,
-    };
-    WebIDL::ExceptionOr<bool> exec_command(Utf16FlyString const& command, bool show_ui, TrustedTypes::TrustedHTMLOrString const& value);
-
     // Whether the user changed the value of a text control or the content of an editing host in this document, which
     // they would lose if the document were unloaded without asking them.
-    bool had_user_edits() const { return m_had_user_edits; }
-    bool is_inside_script_edit_on_its_own() const { return m_inside_script_edit_on_its_own; }
+    bool had_user_edits() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAD_USER_EDITS; }
+    bool is_inside_script_edit_on_its_own() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN; }
+    void set_inside_script_edit_on_its_own(bool value)
+    {
+        if (value)
+            m_document_core.editing_flags |= RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
+        else
+            m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
+    }
     void did_make_user_edit();
-    WebIDL::ExceptionOr<bool> exec_command_internal(Utf16FlyString const& command, bool show_ui, Utf16View value, DispatchInputEvent, Optional<Utf16FlyString> const& user_input_type = {}, GC::Ptr<StaticRange> deletion_range = nullptr, GC::Ptr<DocumentFragment> pasted_fragment = nullptr);
-    WebIDL::ExceptionOr<bool> query_command_enabled(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_indeterm(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_state(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<bool> query_command_supported(Utf16FlyString const& command);
-    WebIDL::ExceptionOr<Utf16String> query_command_value(Utf16FlyString const& command);
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool has_scheduled_selectionchange_event() const { return m_has_scheduled_selectionchange_event; }
@@ -1378,15 +1310,12 @@ public:
 
     void make_unsalvageable(Utf16View reason);
 
-    HTML::ListOfAvailableImages& list_of_available_images();
+    // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    DOM::RustFFI::AvailableImages const& list_of_available_images() const { return *m_list_of_available_images; }
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>>& map_of_preloaded_resources() { return m_map_of_preloaded_resources; }
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>> const& map_of_preloaded_resources() const { return m_map_of_preloaded_resources; }
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#list-of-speculative-fetch-urls
-    bool has_speculative_fetch_url(URL::URL const& url) const { return m_list_of_speculative_fetch_urls.contains(url); }
-    void add_speculative_fetch_url(URL::URL url) { m_list_of_speculative_fetch_urls.set(move(url)); }
+    GC::Ptr<GC::ForeignCell> map_of_preloaded_resources() const { return m_map_of_preloaded_resources; }
+    void set_map_of_preloaded_resources(GC::ForeignCell& preloads) { m_map_of_preloaded_resources = preloads; }
 
     bool has_intersection_observation_targets() const;
 
@@ -1423,6 +1352,7 @@ public:
     struct TopOfTheDocument { };
     using IndicatedPart = Variant<Element*, GC::Ptr<Range>, TopOfTheDocument>;
     IndicatedPart determine_the_indicated_part();
+    void scroll_to_the_fragment(IndicatedPart const&, bool allow_text_directive_scroll = false);
     void update_text_fragment_indication_visibility(bool visible);
 
     u32 unload_counter() const { return m_unload_counter; }
@@ -1434,12 +1364,9 @@ public:
     HashMap<URL::URL, GC::Ref<SVG::SVGResourceDocument>>& svg_resource_documents() { return m_svg_resource_documents; }
     GC::Ptr<Document> svg_resource_document_owner() const { return m_svg_resource_document_owner; }
     void set_svg_resource_document_owner(GC::Ref<Document> owner) { m_svg_resource_document_owner = owner; }
-    CSS::ImageStyleValueResource* css_image_resource(URL::URL const&);
-    CSS::ImageStyleValueResource& create_css_image_resource(CSS::ImageStyleValueResourceKey, GC::Ref<HTML::SharedResourceRequest>);
-    void note_css_image_resource_unused(CSS::ImageStyleValueResourceKey const&);
+    // The CSS image resources of the document, see Bindings/Rust/src/css/image_resources.rs.
+    GC::ForeignCell& css_image_resources();
     void remove_unused_css_image_resources();
-    CSS::ImageStyleValueResource* css_image_resource(CSS::ImageStyleValueResourceKey const&);
-    CSS::ImageStyleValueResource* css_image_resource_for_new_user(CSS::ImageStyleValueResourceKey const&);
     void prune_image_resource_caches();
 
     void restore_the_history_object_state(NonnullRefPtr<HTML::SessionHistoryEntry> entry);
@@ -1447,12 +1374,6 @@ public:
     // https://www.w3.org/TR/web-animations-1/#dom-document-timeline
     Animations::TimelineView timeline();
 
-    // The scroll progress timelines and view progress timelines the elements of the document declare by name.
-    Animations::NamedTimelines& named_timelines();
-    // Looks the named timeline each CSS animation that follows one looks up again, answering whether that changed the
-    // timeline of any.
-    bool update_named_timelines_of_animations(Animations::RustFFI::FfiNamedTimelinesHost const&);
-    bool has_named_timelines() const { return m_named_timelines != nullptr; }
     // Moves on whenever the timelines an element declares by name, or the timeline names it scopes, may have changed.
     u64 timeline_declarations_generation() const { return m_timeline_declarations_generation; }
     void did_change_timeline_declarations() { ++m_timeline_declarations_generation; }
@@ -1461,10 +1382,6 @@ public:
     // What the document knows of the animations associated with its elements.
     Animations::RustFFI::DocumentAnimations& document_animations() const { return *m_animations; }
     bool has_associated_animations() const;
-    // Negative where `first` comes before `second` in tree order and positive where it comes after, for sorting
-    // animations by composite order. Two distinct elements of this document take no walk of their siblings once a tree
-    // has been asked about often enough, so that sorting many sibling elements is not quadratic in them per comparison.
-    int compare_elements_in_tree_order_for_composite_order(Element& first, Element& second);
     // https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
     // Appends an event of `animation` to the document's pending animation event queue, which holds what the event is
     // and creates it only as the document dispatches it.
@@ -1476,13 +1393,17 @@ public:
 
     // https://www.w3.org/TR/web-animations-1/#timeline-associated-with-a-document
     Vector<Animations::TimelineView> associated_animation_timelines() const;
-    void begin_smil_time_container_once_loaded(SVG::SMILTimeContainer&);
-    void schedule_svg_referenced_motion_path_update(SVG::SVGAnimateMotionElement&);
 
-    bool ready_to_run_scripts() const { return m_ready_to_run_scripts; }
+    bool ready_to_run_scripts() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::ReadyToRunScripts); }
     void set_ready_to_run_scripts();
     void set_deferred_parser_start(GC::Ref<GC::Function<void()>>);
     bool has_deferred_parser_start() const { return !!m_deferred_parser_start; }
+    // The embedder may hold the parser start of a new document past its activation: scripts may run for it once the
+    // embedder releases it.
+    void hold_parser_start();
+    void release_held_parser_start();
+    bool navigation_parser_was_aborted() const { return m_navigation_parser_was_aborted; }
+    void set_navigation_parser_is_pending(bool pending) { set_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending, pending); }
 
     RefPtr<HTML::SessionHistoryEntry> latest_entry() const { return m_latest_entry; }
     void set_latest_entry(RefPtr<HTML::SessionHistoryEntry>);
@@ -1503,8 +1424,6 @@ public:
     Utf16FlyString design_mode() const;
     WebIDL::ExceptionOr<void> set_design_mode(Utf16View);
 
-    Element const* element_from_point(double x, double y);
-    GC::RootVector<GC::Ref<Element>> elements_from_point(double x, double y);
     GC::Ptr<Element const> scrolling_element() const;
 
     void set_needs_animated_style_update(Animations::EffectRef const&);
@@ -1534,9 +1453,6 @@ public:
         Values,
         Structure,
     };
-    void set_needs_accumulated_visual_contexts_update();
-    void set_image_map_areas_need_publication() { m_image_map_areas_need_publication = true; }
-    [[nodiscard]] bool take_image_map_areas_need_publication() { return exchange(m_image_map_areas_need_publication, false); }
     void note_svg_paint_resources_changed();
     // Whether the DOM's SVG paint resources are as the frame being painted saw them: as they were when its layout flew,
     // for a frame that flew.
@@ -1546,13 +1462,8 @@ public:
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id);
     void register_css_box_clip_path_referrer(Utf16FlyString const& id, Element&);
     void schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope);
-    bool can_compute_client_rects_without_accumulated_visual_contexts_update(Layout::Node const&) const;
     void schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element&, AccumulatedVisualContextUpdateScope);
     void schedule_accumulated_visual_context_update(Layout::Node const&, AccumulatedVisualContextUpdateScope);
-
-    Compositing::SnappedAreas const& snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&) const;
-    void set_snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const&, Compositing::SnappedAreas);
-    void forget_snapped_areas_of_scroll_container(Layout::Node const&);
 
     void schedule_list_item_renumber(Element& list_owner);
     void did_render_list_item_counter_value(Element&);
@@ -1580,7 +1491,6 @@ public:
     void set_may_have_dom_paint_facts() { m_may_have_dom_paint_facts = true; }
     [[nodiscard]] bool may_have_dom_paint_facts() const { return m_may_have_dom_paint_facts; }
 
-    void register_scroll_snap_container(Layout::Node const&);
     [[nodiscard]] Vector<Compositing::RustFFI::NodeSlotId> collect_scroll_snap_containers(Layout::BegunRead const& read);
 
     virtual Vector<Utf16FlyString> supported_property_names() const override;
@@ -1589,14 +1499,14 @@ public:
     static bool is_named_element_with_name(Element const&, Utf16FlyString const&);
 
     void gather_active_resize_observations_at_depth(size_t depth, u64 rendering_update_serial);
-    [[nodiscard]] size_t broadcast_active_resize_observations(Layout::BegunRead const& read);
+    [[nodiscard]] size_t broadcast_active_resize_observations();
     [[nodiscard]] bool has_active_resize_observations();
     [[nodiscard]] bool has_skipped_resize_observations();
 
     // Moves on whenever a style sheet may have come or gone for the document or one of its shadow roots, as with a
     // scope's rule cache or the document's shadow roots.
-    u64 style_sheet_set_generation() const { return m_style_sheet_set_generation; }
-    void note_style_sheet_set_change() { ++m_style_sheet_set_generation; }
+    u64 style_sheet_set_generation() const { return m_document_core.style_sheet_set_generation; }
+    void note_style_sheet_set_change() { ++m_document_core.style_sheet_set_generation; }
 
     void register_shadow_root(Badge<DOM::ShadowRoot>, DOM::ShadowRoot&);
     void unregister_shadow_root(Badge<DOM::ShadowRoot>, DOM::ShadowRoot&);
@@ -1628,6 +1538,8 @@ public:
     }
 
     bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
+    // NB: The removal of a node of the document then tells its event handler, see EventHandler::did_remove_nodes_from().
+    void note_pointer_boundary_target() { m_document_core.style_flags |= RustFFI::DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET; }
 
     // Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
     void append_pending_top_layer_membership_change(Element& element) { m_elements_with_pending_top_layer_membership_change.append(element); }
@@ -1660,17 +1572,18 @@ public:
     Vector<GC::Root<Range>> find_matching_text(Utf16View, CaseSensitivity);
     GC::Ptr<Range> find_first_matching_text(Utf16View, CaseSensitivity, Optional<BoundaryPoint> const& search_start);
 
-    void parse_html_from_a_string(Utf16View, HTML::SanitizerConfiguration const* = nullptr);
+    void parse_html_from_a_string(Utf16View, void* configuration = nullptr);
 
-    void set_console_client(GC::Ptr<JS::ConsoleClient> console_client) { m_console_client = console_client; }
-    GC::Ptr<JS::ConsoleClient> console_client() const { return m_console_client; }
+    // The DevTools console of the document, a cell of the Rust bindings (see HTML/Scripting/DevToolsConsole.h), or
+    // null until the document is first active.
+    GC::Ptr<GC::ForeignCell> devtools_console() const { return m_devtools_console; }
+    void set_devtools_console(GC::Ref<GC::ForeignCell> devtools_console) { m_devtools_console = devtools_console; }
 
-    InputEventsTarget* active_input_events_target(DOM::Node const* for_node = nullptr);
     GC::Ptr<DOM::Position> cursor_position() const;
     void set_cursor_position_needs_repaint();
     Optional<CSSPixelRect> current_caret_rect();
 
-    i64 cursor_blink_cycle_start_time_ns() const { return m_cursor_blink_cycle_start_time_ns; }
+    i64 cursor_blink_cycle_start_time_ns() const { return m_document_core.cursor_blink_cycle_start_time_ns; }
 
     URL::Origin site_for_cookies() const;
 
@@ -1709,9 +1622,6 @@ public:
     // frame of the compositor's shows them.
     Optional<Painting::HitTestQuery> prepare_hit_test_query(Layout::BegunRead const& read, Optional<i64> visual_animation_sample_time_nanoseconds = {});
     Optional<Painting::HitTestResult> hit_test(Layout::BegunRead const& read, CSSPixelPoint, Optional<i64> visual_animation_sample_time_nanoseconds = {});
-    Optional<Painting::CaretPosition> caret_position_from_point(Layout::BegunRead const& read, CSSPixelPoint, GC::Ptr<Node const> constraint_scope = nullptr);
-    using CaretPositionFromPointOptions = Bindings::CaretPositionFromPointOptions;
-    GC::Ptr<CaretPosition> caret_position_from_point(double x, double y, CaretPositionFromPointOptions const&);
     TraversalDecision hit_test_all(Layout::BegunRead const& read, CSSPixelPoint, Function<TraversalDecision(Painting::HitTestResult)> const&);
 
     void set_caret_hit_test_debug_rect(Optional<CSSPixelRect>);
@@ -1749,13 +1659,11 @@ public:
     static constexpr size_t active_view_transition_offset() { return offsetof(Document, m_active_view_transition); }
     bool rendering_suppression_for_view_transitions() const { return m_rendering_suppression_for_view_transitions; }
     void set_rendering_suppression_for_view_transitions(bool);
-    CSS::StyleSheetState* dynamic_view_transition_style_sheet() const { return m_dynamic_view_transition_style_sheet.ptr(); }
+    CSS::StyleSheetState* dynamic_view_transition_style_sheet() const;
     void set_show_view_transition_tree(bool value) { m_show_view_transition_tree = value; }
     Vector<GC::Ptr<ViewTransition::ViewTransition>>& update_callback_queue() { return m_update_callback_queue; }
 
     void reset_cursor_blink_cycle();
-
-    GC::Ref<EditingHostManager> editing_host_manager() const { return *m_editing_host_manager; }
 
     // AD-HOC: Whether a platform input-method composition is in progress in this document. Any input event fired for an
     //         edit made with this set has isComposing=true — whichever path fires it: editing commands for an editing
@@ -1765,39 +1673,10 @@ public:
 
     // The history of user editing actions in this document, created lazily by the first
     // recorded editing command.
-    GC::Ptr<Editing::EditingHistory> editing_history_if_exists() const { return m_editing_history; }
-    GC::Ref<Editing::EditingHistory> editing_history();
-
-    // https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
-    Utf16FlyString const& default_single_line_container_name() const { return m_default_single_line_container_name; }
-    void set_default_single_line_container_name(Utf16FlyString const& name) { m_default_single_line_container_name = name; }
-
-    // https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
-    bool css_styling_flag() const { return m_css_styling_flag; }
-    void set_css_styling_flag(bool flag) { m_css_styling_flag = flag; }
-
+    bool has_editing_history() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_EDITING_HISTORY; }
     // https://w3c.github.io/editing/docs/execCommand/#state-override
-    Optional<bool> command_state_override(Utf16FlyString const& command) const { return m_command_state_override.get(command); }
-    OrderedHashMap<Utf16FlyString, bool> const& command_state_overrides() const { return m_command_state_override; }
-    void set_command_state_override(Utf16FlyString const& command, bool state)
-    {
-        m_command_state_override.remove(command);
-        m_command_state_override.set(command, state);
-    }
-    void clear_command_state_override(Utf16FlyString const& command) { m_command_state_override.remove(command); }
-    void reset_command_state_overrides() { m_command_state_override.clear(); }
-
-    // https://w3c.github.io/editing/docs/execCommand/#value-override
-    Optional<Utf16View> command_value_override(Utf16FlyString const& command) const
-    {
-        auto value = m_command_value_override.get(command);
-        if (!value.has_value())
-            return {};
-        return value->utf16_view();
-    }
-    void set_command_value_override(Utf16FlyString const& command, Utf16View value);
-    void clear_command_value_override(Utf16FlyString const& command);
-    void reset_command_value_overrides() { m_command_value_override.clear(); }
+    bool has_command_overrides() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES; }
+    bool is_running_editing_command_action() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_RUNNING_COMMAND_ACTION; }
 
     GC::Ptr<DOM::Document> container_document() const;
 
@@ -1816,6 +1695,10 @@ public:
 
     void add_render_blocking_element(GC::Ref<Element>);
     void remove_render_blocking_element(GC::Ref<Element>);
+
+    // AD-HOC: Whether a rendering update has rendered this document.
+    [[nodiscard]] bool has_been_rendered() const { return m_has_been_rendered; }
+    void set_has_been_rendered() { m_has_been_rendered = true; }
 
     // NB: libweb_rust keeps the fullscreen state of documents and elements, see Rust/src/dom/fullscreen.rs.
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
@@ -1844,10 +1727,6 @@ public:
     bool picture_in_picture_enabled() const;
     void exit_picture_in_picture(GC::Ref<WebIDL::Promise>);
 
-    auto& script_blocking_style_sheet_set() { return m_script_blocking_style_sheet_set; }
-    auto const& script_blocking_style_sheet_set() const { return m_script_blocking_style_sheet_set; }
-    void remove_from_script_blocking_style_sheet_set(Element&);
-
     Utf16String dump_display_list(Painting::DisplayListDumpOptions const&);
     Optional<Painting::ElementRaster> rasterize_element(Element&, Optional<CSSPixelSize> maximum_size = {}, Optional<CSSPixelPoint> point_in_viewport = {});
     Utf16String dump_stacking_context_tree();
@@ -1860,8 +1739,7 @@ public:
     void const* rust_custom_property_registry() const { return m_rust_custom_property_registry; }
     void did_change_custom_property_registrations();
 
-    CSS::StyleScope const& style_scope() const { return m_style_scope; }
-    CSS::StyleScope& style_scope() { return m_style_scope; }
+    CSS::StyleScope style_scope() const { return CSS::StyleScope { const_cast<Document&>(*this) }; }
 
     bool content_blocking_enabled() const;
     Utf16String const& content_blocker_style_sheet();
@@ -1878,8 +1756,6 @@ public:
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
     GC::Ptr<HTML::CustomElementRegistry> effective_global_custom_element_registry() const;
 
-    void upgrade_particular_elements(GC::Ref<HTML::CustomElementRegistry>, GC::Ref<HTML::CustomElementDefinition>, Utf16FlyString local_name, Optional<Utf16FlyString> name = {});
-
     Vector<URL::Origin> internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy, GC::Ptr<Element> embedder = {}) const;
     Optional<Vector<URL::Origin>>& internal_ancestor_origin_objects_list() { return m_internal_ancestor_origin_objects_list; }
     void set_internal_ancestor_origin_objects_list(Optional<Vector<URL::Origin>>&& list) { m_internal_ancestor_origin_objects_list = move(list); }
@@ -1889,6 +1765,9 @@ public:
     GC::Ref<HTML::DOMStringList> ancestor_origins_list_creation_steps() const;
     GC::Ptr<HTML::DOMStringList> ancestor_origins_list() { return m_ancestor_origins_list; }
     void set_ancestor_origins_list(GC::Ptr<HTML::DOMStringList> list) { m_ancestor_origins_list = move(list); }
+
+    // AD-HOC: The WebExtension APIs of the document, which it keeps for as long as it lives.
+    Vector<GC::Ref<GC::Cell>>& web_extension_contexts() { return m_web_extension_contexts; }
 
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
@@ -1907,13 +1786,18 @@ protected:
     }
 
 private:
-    bool script_edits_for_the_user() const;
+    void set_extra_flag(u8 flag, bool value)
+    {
+        m_document_core.extra_flags = static_cast<u8>(value ? (m_document_core.extra_flags | flag) : (m_document_core.extra_flags & ~flag));
+    }
+
+    void for_each_viewport_client(Function<void(ViewportClient&)> const&);
+
+    void report_accessibility_focus();
 
     void set_the_frozen_base_url(HTML::HTMLBaseElement const&, URL::URL const& old_base_url);
 
     void cancel_active_refresh();
-
-    void remove_css_image_resource(CSS::ImageStyleValueResourceKey const&);
 
     Vector<GC::Root<Range>> find_matching_text(Utf16View, CaseSensitivity, Optional<BoundaryPoint> const& search_start, bool first_match_only);
 
@@ -1931,11 +1815,14 @@ private:
     [[nodiscard]] GeometryReadConcern pending_work_concerns(Layout::BegunRead const&) const;
     [[nodiscard]] GeometryReadConcern geometry_read_concerns(Layout::BegunRead const&) const;
     [[nodiscard]] bool settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const&, GeometryReadConcern);
+    [[nodiscard]] bool pending_tree_build_may_reconcile_stale_list_above(ReadonlySpan<u32> inherited_from) const;
+    void relayout_position_options_after_scroll();
     [[nodiscard]] LayoutForGeometryRead prepare_geometry_read(Element const&, Layout::BegunRead const&);
-    [[nodiscard]] Layout::NodeWithStyle const* committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
+    [[nodiscard]] Optional<Compositing::RustFFI::NodeSlotId> committed_box_of_element(Element const&, UpdateLayoutReason, Layout::BegunRead const&, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in);
 
     void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
+    friend class CSS::StyleScope;
     friend struct CompositorAnimationUpdatePass;
 
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id, HashTable<SVG::SVGPatternElement const*>& republished);
@@ -1956,17 +1843,12 @@ private:
 
     virtual void finalize() override final;
 
-    // The row the document's layout tree is rooted at. The tree build records it in the arena, so
-    // the document keeps no copy of its own.
-    [[nodiscard]] Compositing::RustFFI::NodeSlotId layout_root_slot(Layout::BegunRead const& read) const;
     // The layout node arena reports the presence of the viewport's box, the layout tree's root, as it builds it.
     [[nodiscard]] bool has_layout_root() const { return has_layout_box(); }
-    [[nodiscard]] Layout::Node* layout_root_if_live(Layout::BegunRead const& read) const;
     void tear_down_layout_tree();
     void process_pending_top_layer_layout_changes(Layout::BegunRead const& read);
 
     void update_active_element();
-    void collect_boxes_with_auto_content_visibility(Layout::BegunRead const& read);
     bool needs_style_update_after_layout(Layout::BegunRead const& read);
     Layout::RustFFI::FfiLayoutUpdateHostCallbacks layout_update_host_callbacks();
     Layout::RustFFI::FfiPaintPreparationHostCallbacks paint_preparation_host_callbacks();
@@ -1983,12 +1865,6 @@ private:
     bool showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless() const;
 
     void evaluate_media_rules();
-
-    enum class AddLineFeed {
-        Yes,
-        No,
-    };
-    WebIDL::ExceptionOr<void> run_the_document_write_steps(Utf16View text, AddLineFeed line_feed);
 
     Element* find_a_potential_indicated_element(Utf16View fragment) const;
 
@@ -2012,13 +1888,13 @@ private:
 
     void ensure_cookie_version_index(URL::URL const& new_url, URL::URL const& old_url = {});
 
-    struct RegistryAndIs {
-        GC::Ptr<HTML::CustomElementRegistry> registry;
-        Optional<Utf16FlyString> is;
-    };
-    WebIDL::ExceptionOr<RegistryAndIs> flatten_element_creation_options(ElementCreationOptions const&) const;
-
     void create_style_computer();
+
+    bool has_loading_flag(RustFFI::DocumentLoadingFlag flag) const { return m_document_core.loading_flags & to_underlying(flag); }
+    void set_loading_flag(RustFFI::DocumentLoadingFlag flag, bool value)
+    {
+        m_document_core.loading_flags = static_cast<u8>(value ? (m_document_core.loading_flags | to_underlying(flag)) : (m_document_core.loading_flags & ~to_underlying(flag)));
+    }
 
     // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the document's tree, whose
     // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
@@ -2040,6 +1916,12 @@ private:
     GC::Ptr<CSS::FontComputer> m_font_computer;
     GC::Ptr<CSS::StyleSheetList> m_style_sheets;
     GC::Ptr<Node> m_active_favicon;
+    struct FallbackSVGFavicon {
+        GC::Ref<HTML::DecodedImageData> image;
+        URL::URL url;
+        CSS::PreferredColorScheme color_scheme;
+    };
+    Optional<FallbackSVGFavicon> m_fallback_svg_favicon;
     GC::Ptr<HTML::BrowsingContext> m_browsing_context;
     URL::URL m_url;
     mutable Optional<String> m_serialized_url;
@@ -2049,9 +1931,9 @@ private:
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
     NonnullOwnPtr<CommitMessages> m_commit_messages;
-    OwnPtr<Painting::DocumentPaintState> m_paint_state;
+    // Whether the document has built a layout tree since it last tore one down.
+    bool m_has_paint_state { false };
     mutable OwnPtr<RenderingStats> m_rendering_stats;
-    NonnullRefPtr<Painting::ChromeWidgetRegistry> m_chrome_widget_registry;
 
     GC::Ptr<Node> m_hovered_node;
     GC::Ptr<Node> m_inspected_node;
@@ -2078,9 +1960,6 @@ private:
     Optional<Vector<Utf16FlyString>> m_supported_color_schemes;
     bool m_supported_color_schemes_are_only { false };
 
-    GC::Ptr<HTML::HTMLParser> m_parser;
-    u64 m_parser_generation { 0 };
-
     // https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
     u32 m_video_frame_request_callback_identifier { 0 };
 
@@ -2089,20 +1968,9 @@ private:
         u64 generation { 0 };
     };
     Vector<PendingMarqueeFrame> m_pending_marquee_frames;
-    bool m_active_parser_was_aborted { false };
 
     bool m_has_been_destroyed { false };
     bool m_observers_consider_document_fully_active { false };
-
-    GC::Ptr<Element> m_pending_parsing_blocking_script;
-
-    Vector<GC::Ref<Element>> m_scripts_to_execute_when_parsing_has_finished;
-
-    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
-    Vector<GC::Ref<Element>> m_scripts_to_execute_in_order_as_soon_as_possible;
-
-    // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
-    Vector<GC::Ref<Element>> m_scripts_to_execute_as_soon_as_possible;
 
     HTML::ScriptRegistry m_script_registry;
 
@@ -2128,13 +1996,6 @@ private:
 
     bool m_parser_cannot_change_the_mode { false };
 
-    // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
-    GC::Ptr<Node> m_focused_area;
-    bool m_focused_container_has_explicit_focus { false };
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
-    GC::Ptr<Node> m_sequential_focus_navigation_starting_point;
-
     HTML::FocusTrigger m_last_focus_trigger { HTML::FocusTrigger::Other };
     bool m_last_user_focus_was_by_pointer { false };
     GC::Ptr<Node> m_focus_visibility_request_target;
@@ -2157,40 +2018,22 @@ private:
     mutable OwnPtr<AccessibilityRecordCache> m_accessibility_record_cache;
     bool m_accessibility_caches_bypassed { false };
 
-    // https://html.spec.whatwg.org/multipage/interaction.html#autofocus-candidates
-    Vector<GC::Ref<Element>> m_autofocus_candidates;
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#autofocus-processed-flag
-    bool m_autofocus_processed_flag { false };
-
     HashMap<CSS::StyleNodeID, u64> m_animated_custom_property_changes_in_stabilization_epoch;
     u64 m_animated_custom_property_moves_in_stabilization_epoch { 0 };
     HashMap<CSS::StyleNodeID, u64> m_size_container_moves_in_stabilization_epoch;
-    bool m_created_for_appropriate_template_contents { false };
     GC::Ptr<Document> m_associated_inert_template_document;
     GC::Ptr<Document> m_appropriate_template_contents_owner_document;
 
-    // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
-    // Each Document has a current document readiness, a string, initially "complete".
-    // Spec Note: For Document objects created via the create and initialize a Document object algorithm, this will be
-    //            immediately reset to "loading" before any script can observe the value of document.readyState.
-    //            This default applies to other cases such as initial about:blank Documents or Documents without a
-    //            browsing context.
-    HTML::DocumentReadyState m_readiness { HTML::DocumentReadyState::Complete };
-
     bool m_has_service_worker_jobs_waiting_for_dom_content_loaded { false };
     Utf16FlyString m_content_type { "application/xml"_utf16_fly_string };
-    Optional<Utf16String> m_pragma_set_default_language;
-    Optional<Utf16String> m_http_content_language;
     Optional<Utf16String> m_encoding;
 
     bool m_ready_for_post_load_tasks { false };
     bool m_opened_contents_still_loading { false };
-    bool m_print_when_loaded { false };
 
     GC::Ptr<DOMImplementation> m_implementation;
     GC::Ptr<FragmentDirective> m_fragment_directive;
-    Optional<Vector<HTML::TextDirective>> m_pending_text_directives;
+    Optional<String> m_pending_text_directives;
     Vector<GC::Ref<Range>> m_text_fragment_ranges;
     bool m_pending_text_directive_scroll_allowed { false };
     bool m_text_fragment_parser_progress_search_pending { false };
@@ -2202,7 +2045,6 @@ private:
     HTTP::CacheMode m_navigation_cache_mode { HTTP::CacheMode::Default };
     bool m_created_for_a_history_traversal { false };
 
-    u32 m_ignore_destructive_writes_counter { 0 };
     size_t m_document_write_depth { 0 };
     bool m_document_write_limit_reached { false };
 
@@ -2214,27 +2056,17 @@ private:
     mutable u64 m_full_activity_epoch { 0 };
     static u64 s_full_activity_epoch;
 
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
-    u32 m_throw_on_dynamic_markup_insertion_counter { 0 };
-
-    // https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
-    HashTable<GC::Ref<DOM::Element>> m_script_blocking_style_sheet_set;
-
     HashTable<NonnullRefPtr<CSS::StyleSheetImport>> m_pending_css_import_rules;
     size_t m_number_of_pending_style_sheet_requests { 0 };
 
     GC::Ptr<HTML::History> m_history;
 
     size_t m_number_of_things_delaying_the_load_event { 0 };
-    GC::Ptr<HTML::HTMLParserEndState> m_html_parser_end_state;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#concept-document-salvageable
     bool m_salvageable { true };
 
     bool m_window_is_taken_over_after_unload { false };
-
-    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#page-showing
-    bool m_page_showing { false };
 
     // Used by run_the_resize_steps().
     Optional<Gfx::IntSize> m_last_viewport_size;
@@ -2248,17 +2080,15 @@ private:
 
     HashTable<ViewportClient*> m_viewport_clients;
 
-    // https://drafts.csswg.org/cssom-view-1/#document-pending-scroll-events
-    // Each Document has an associated list of pending scroll events, which stores pairs of (EventTarget, DOMString), initially empty.
-    Vector<PendingScrollEvent> m_pending_scroll_events;
-
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
     bool m_needs_media_rule_evaluation { false };
+
+    // Viewport axes whose readers have been marked since the last style update.
+    StyleEnvironmentChange m_invalidated_viewport_axes {};
     Vector<GC::Weak<CSS::MediaQueryList>> m_media_query_lists;
 
     bool m_has_completed_style_update { false };
-    bool m_counter_style_scopes_need_update { true };
     // NB: Declared beside the flags above, so that they pack without padding.
     bool m_suppresses_attribute_style_invalidation { false };
     GC::WeakHashSet<Element> m_elements_with_dirty_style_attributes;
@@ -2267,7 +2097,6 @@ private:
     // engine read it then.
     GC::WeakHashSet<Element> m_elements_with_unreported_style_attributes;
     GC::WeakHashSet<Element> m_elements_with_viewport_dependent_style;
-    CSS::ScrollStateQueryContainers m_scroll_state_query_containers;
 
     bool m_is_decoded_svg { false };
     bool m_is_pdf_viewer { false };
@@ -2298,9 +2127,6 @@ private:
     // removal. This lets SVG elements notify interested use elements about mutations without traversing the entire
     // document. Not visited: registered elements are connected and thus kept alive by the tree.
     SVG::SVGUseElement::DocumentUseElementList m_svg_use_elements;
-
-    // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
-    bool m_is_initial_about_blank { false };
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
     bool m_iframe_load_in_progress { false };
@@ -2370,7 +2196,6 @@ private:
     GC::Ptr<NavigationTiming::PerformanceNavigationTiming> m_navigation_timing_entry;
 
     // https://w3c.github.io/selection-api/#dfn-selection
-    GC::Ptr<Selection::Selection> m_selection;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#fip-active-match
     GC::Ptr<Range> m_find_in_page_active_match;
@@ -2385,10 +2210,7 @@ private:
     u64 m_custom_highlight_states_row_generation { 0 };
     Utf16String m_find_in_page_active_match_text;
     Vector<GC::Ref<Range>> m_find_in_page_highlighted_matches;
-    OwnPtr<Editing::SpellingMarkers> m_spelling_markers;
-    OwnPtr<Editing::SpellCheckController> m_spell_check_controller;
     OwnPtr<Translation::DocumentTranslator> m_document_translator;
-    OwnPtr<Editing::WritingSuggestionController> m_writing_suggestion_controller;
     Vector<Utf16String> m_find_in_page_highlighted_match_texts;
     u64 m_find_in_page_highlighted_matches_dom_tree_version { 0 };
     u64 m_find_in_page_highlighted_matches_character_data_version { 0 };
@@ -2402,6 +2224,7 @@ private:
     // starting to need an update.
     u64 m_highlight_style_observability_dom_tree_version { 0 };
     HighlightStyleObservability& highlight_style_observability(CSS::PseudoElement);
+    HighlightStyleObservability const& highlight_style_observability(CSS::PseudoElement) const;
     void mark_highlight_styles_for_dom_tree_changes();
     void update_highlight_style_observability(CSS::PseudoElement);
     bool custom_highlight_static_ranges_may_have_changed() const;
@@ -2416,18 +2239,13 @@ private:
     URL::URL m_frozen_base_url;
 
     // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
-    GC::Ptr<HTML::ListOfAvailableImages> m_list_of_available_images;
+    // NB: libweb_rust keeps the list, which the document owns.
+    DOM::RustFFI::AvailableImages* m_list_of_available_images { nullptr };
 
     // https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
-    // FIXME: Entries leak until document destruction if a <link rel=preload> is never consumed.
-    HashMap<HTML::PreloadKey, GC::Ref<HTML::PreloadEntry>> m_map_of_preloaded_resources;
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#list-of-speculative-fetch-urls
-    HashTable<URL::URL> m_list_of_speculative_fetch_urls;
+    GC::Ptr<GC::ForeignCell> m_map_of_preloaded_resources;
 
     GC::Ptr<CSS::VisualViewport> m_visual_viewport;
-
-    PaintTiming::DocumentPaintTimingState m_paint_timing_state;
 
     GC::Ptr<GC::ForeignCell> m_intersection_observers;
 
@@ -2463,28 +2281,14 @@ private:
 
     // For a document that a use element's reference loaded, the document whose resource documents it shares.
     GC::Ptr<Document> m_svg_resource_document_owner;
-    HashMap<URL::URL, OwnPtr<CSS::ImageStyleValueResource>> m_css_image_resources;
-    // NB: The resources of url() values with request modifiers. m_css_image_resources holds those without any, which
-    //     most url() values are.
-    HashMap<CSS::ImageStyleValueResourceKey, OwnPtr<CSS::ImageStyleValueResource>> m_css_image_resources_with_request_url_modifiers;
-    // The keys of the resources above whose last user left since the rendering was last updated.
-    Vector<CSS::ImageStyleValueResourceKey> m_unused_css_image_resource_keys;
-
-    Vector<GC::Ref<SVG::SMILTimeContainer>> m_smil_time_containers_to_begin;
-    Vector<GC::Ref<SVG::SVGAnimateMotionElement>> m_animate_motion_elements_to_update;
+    GC::Ptr<GC::ForeignCell> m_css_image_resources;
 
     // The animations associated with the document's elements, and those associated with it during the current style
     // stabilization epoch, none of which the document keeps alive.
     // NB: The associated animations include those associated with elements in shadow trees, so they differ from
     //     getAnimations().
     Animations::RustFFI::DocumentAnimations* m_animations { nullptr };
-    // The tree position of every element of the document by its unique ID, valid for one DOM tree version. Sorting
-    // animations fills it once it asked the tree enough at that version.
-    HashMap<UniqueNodeID, u32> m_element_tree_positions;
-    u32 m_tree_order_compares_at_dom_tree_version { 0 };
-    u32 m_element_count_at_last_tree_positions_walk { 0 };
 
-    GC::Ptr<Animations::NamedTimelines> m_named_timelines;
     u64 m_timeline_declarations_generation { 0 };
     Optional<double> m_last_animation_frame_timestamp;
 
@@ -2496,9 +2300,17 @@ private:
 
     bool m_needs_to_call_page_did_load { false };
 
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scripts-may-run-for-the-newly-created-document
-    bool m_ready_to_run_scripts { false };
+    bool m_navigation_parser_was_aborted { false };
     GC::Ptr<GC::Function<void()>> m_deferred_parser_start;
+    enum class ParserStartHold : u8 {
+        None,
+        // The embedder holds the parser start, which the document has not reached yet.
+        Requested,
+        // Scripts may run for the document once the embedder releases it.
+        Holding,
+    };
+    ParserStartHold m_parser_start_hold { ParserStartHold::None };
+    GC::Ptr<Platform::Timer> m_parser_start_hold_cap;
 
     Vector<GC::Ref<DOM::Element>> m_potentially_named_elements;
 
@@ -2514,10 +2326,6 @@ private:
 
     bool m_design_mode_enabled { false };
 
-    bool m_image_map_areas_need_publication { false };
-
-    HashMap<Web::AsyncScrollNodeStableID, Compositing::SnappedAreas> m_scroll_container_snapped_areas;
-    Vector<Compositing::RustFFI::NodeSlotId> m_scroll_snap_containers;
     bool m_needs_scroll_container_resnap { false };
     // Whether an image box handed the provider it owns after a layout update found its image already there, so it lays
     // out again with it.
@@ -2554,9 +2362,8 @@ private:
     ShadowRoot::DocumentCounterStyleSettleList m_shadow_roots_with_counter_styles_to_settle;
     Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_changed;
     Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_change_flew_past;
-    u64 m_style_sheet_set_generation { 0 };
     // The `@keyframes` rows the style engine still holds for shadow roots that left this document.
-    Vector<CSS::StyleScope::DepartedAnimationKeyframes> m_departed_animation_keyframes;
+    Vector<CSS::StyleEngineFFI::FfiDepartedAnimationKeyframes> m_departed_animation_keyframes;
     // The style sheet set generation the `@keyframes` rows were last brought up to date at.
     Optional<u64> m_animation_keyframes_published_generation;
 
@@ -2577,20 +2384,12 @@ private:
     mutable u64 m_label_elements_dom_tree_version { NumericLimits<u64>::max() };
     u64 m_option_selectedness_version { 0 };
 
-    u64 m_style_environment_version { 0 };
-    u64 m_next_counter_style_environment_identity { 1 };
-
     Vector<GC::Ref<Element>> m_elements_with_pending_top_layer_membership_change;
-
-    // https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
-    HTML::HTMLParser::AllowDeclarativeShadowRoots m_allow_declarative_shadow_roots { HTML::HTMLParser::AllowDeclarativeShadowRoots::No };
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool m_has_scheduled_selectionchange_event { false };
 
-    GC::Ptr<JS::ConsoleClient> m_console_client;
-
-    i64 m_cursor_blink_cycle_start_time_ns { 0 };
+    GC::Ptr<GC::ForeignCell> m_devtools_console;
 
     // The cursor position most recently invalidated for caret painting, so that moving the caret to another node
     // also repaints the node it moved away from.
@@ -2608,28 +2407,7 @@ private:
     mutable OwnPtr<Unicode::Segmenter> m_line_segmenter;
     mutable OwnPtr<Unicode::Segmenter> m_word_segmenter;
 
-    GC::Ref<EditingHostManager> m_editing_host_manager;
     bool m_is_input_method_composing { false };
-
-    GC::Ptr<Editing::EditingHistory> m_editing_history;
-
-    bool m_inside_exec_command { false };
-    bool m_inside_script_edit_on_its_own { false };
-    bool m_had_user_edits { false };
-    bool m_inside_clipboard_exec_command { false };
-    bool m_running_editing_command_action { false };
-
-    // https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
-    Utf16FlyString m_default_single_line_container_name { HTML::TagNames::div };
-
-    // https://w3c.github.io/editing/docs/execCommand/#css-styling-flag
-    bool m_css_styling_flag { false };
-
-    // https://w3c.github.io/editing/docs/execCommand/#state-override
-    OrderedHashMap<Utf16FlyString, bool> m_command_state_override;
-
-    // https://w3c.github.io/editing/docs/execCommand/#value-override
-    HashMap<Utf16FlyString, Utf16String> m_command_value_override;
 
     // https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
     // A Document object has an associated session storage holder, which is null or a Storage object. It is initially null.
@@ -2641,6 +2419,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
     HashTable<GC::Ref<Element>> m_render_blocking_elements;
+    bool m_has_been_rendered { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
     GC::Ptr<ViewTransition::ViewTransition> m_active_view_transition;
@@ -2649,7 +2428,6 @@ private:
     bool m_rendering_suppression_for_view_transitions { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
-    RefPtr<CSS::StyleSheetState> m_dynamic_view_transition_style_sheet;
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
     bool m_show_view_transition_tree { false };
@@ -2660,13 +2438,10 @@ private:
     // https://www.w3.org/TR/css-properties-values-api-1/#dom-window-registeredpropertyset-slot
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> m_registered_property_set;
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> m_cached_registered_properties_from_css_property_rules;
-    bool m_needs_registered_properties_cache_update { true };
     size_t m_custom_property_registration_generation { 0 };
     void const* m_rust_custom_property_registry { nullptr };
     bool m_rust_custom_property_registry_synced { false };
     bool m_custom_property_environments_need_republishing { false };
-
-    CSS::StyleScope m_style_scope;
 
     // Cache of parsed selector queries for querySelectorAll/querySelector/matches/closest.
     // A null value means the selector string failed to parse.
@@ -2690,8 +2465,7 @@ private:
     // https://w3c.github.io/picture-in-picture/#picture-in-picture-element
     GC::Ptr<Element> m_picture_in_picture_element;
 
-    // https://dom.spec.whatwg.org/#document-custom-element-registry
-    GC::Ptr<HTML::CustomElementRegistry> m_custom_element_registry;
+    Vector<GC::Ref<GC::Cell>> m_web_extension_contexts;
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     Optional<Vector<URL::Origin>> m_internal_ancestor_origin_objects_list;

@@ -15,21 +15,23 @@ use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use super::code::EntryStatus;
 use super::entry_exit::{can_enter_jit_code, enter_jit_code};
-use super::{frame_of, frames_above};
+use super::{frame_of, visit_frames_above};
 use crate::bytecode::encoding::Operand;
 use crate::bytecode::executable::{Executable, PropertyLookupCache};
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::bytecode::property_access::{get_cached_property_value, remember_vm_cache_get};
+use crate::bytecode::property_access::{
+    cached_property_slot, call_cached_getter, get_after_property_cache_miss, remember_vm_cache_get,
+};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
-use crate::interpreter::slow_paths;
 use crate::interpreter::slow_paths::calls::{
-    ArgumentStorage, CallType, execute_asm_call, record_callback, throw_error, throw_if_needed_for_asm_call,
+    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_asm_call, record_callback,
+    throw_if_needed_for_asm_call,
 };
 use crate::interpreter::slow_paths::feedback::record_forwarded_call;
-use crate::interpreter::slow_paths::property_access::{CachedAccessors, try_get_by_id_cache_with};
+use crate::interpreter::slow_paths::{self, throw_error};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
@@ -43,7 +45,7 @@ use crate::runtime::abstract_operations::{
 };
 use crate::runtime::array::Array;
 use crate::runtime::bound_function::BoundFunction;
-use crate::runtime::completion::Must;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::{as_ecmascript_function_object, value_as_ecmascript_function_object};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -773,6 +775,24 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let control = Runtime::call_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
+        _ if opcode == OpCode::CallWithRestArguments as u8 => {
+            let call = instruction!(CallWithRestArguments);
+            let site = site(call.dst, op::CallWithRestArguments::LENGTH);
+            let callee = load(call.callee);
+            let this_value = load(call.this_value);
+            slow_paths::feedback::record_call(
+                vm,
+                call.call_feedback,
+                callee,
+                crate::bytecode::feedback::call_feedback_flags::NONE,
+            );
+            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), |arguments| {
+                if let Err(throw) = throw_if_needed_for_asm_call(vm, callee, CallType::Call) {
+                    return handle_asm_exception(vm, pc, throw.value());
+                }
+                call_from_jit_or_generic(vm, &site, callee, this_value, arguments, 0)
+            })
+        }
         _ if opcode == OpCode::CallDirectEvalWithArgumentArray as u8 => {
             let call = instruction!(CallDirectEvalWithArgumentArray);
             let site = site(call.dst, op::CallDirectEvalWithArgumentArray::LENGTH);
@@ -791,7 +811,6 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let mut values = op::CallConstructWithArgumentArrayValues {
                 dst: Value::EMPTY,
                 callee: load(call.callee),
-                this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
             let control = Runtime::call_construct_with_argument_array(vm, pc, call, &mut values);
@@ -972,12 +991,19 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame = NonNull::new(frame).expect("JIT code passes its frame");
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
-    let call = instruction_at::<op::Call>(&executable, pc);
+    // NB: The call stub makes the calls of CallWithRestArguments instructions too.
+    let (length, dst) = if executable.bytecode()[pc as usize] == OpCode::CallWithRestArguments as u8 {
+        let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
+        (op::CallWithRestArguments::LENGTH, call.dst)
+    } else {
+        let call = instruction_at::<op::Call>(&executable, pc);
+        (call.length(), call.dst)
+    };
     let site = JitCallSite {
         frame,
         pc,
-        return_pc: pc + call.length(),
-        dst: call.dst.0.into(),
+        return_pc: pc + length,
+        dst: dst.0.into(),
     };
     finish_direct_call_frames(vm, frame, &site, status).0
 }
@@ -992,9 +1018,10 @@ fn finish_direct_call_frames(
 ) -> SlowPathControl {
     // NB: The callee's frame, and the frames of the calls it inlined that its exit materialized, run in the
     //     interpreter from now on.
-    for callee_frame in frames_above(vm, frame).expect("the calling frame is on the running frame's chain") {
+    visit_frames_above(vm, frame, |callee_frame| {
         frame_of(callee_frame).runs_jit_code.set(false);
-    }
+    })
+    .expect("the calling frame is on the running frame's chain");
     if status != EntryStatus::ExitInterpreter as u64 {
         let callee_frame = vm.running_execution_context().expect("the callee frame is running");
         if frame_of(callee_frame).program_counter.get() == 0 {
@@ -1551,31 +1578,45 @@ pub fn get_by_id_from_jit(
     instruction: &op::GetById,
     values: &mut op::GetByIdValues,
 ) -> Option<SlowPathControl> {
-    let executable = vm.current_executable();
-    let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let value = try_get_by_id_cache_with(values.base, cache, CachedAccessors::Return);
-    if value == Value::EMPTY {
+    if !values.base.is_object() {
         return None;
     }
-    if !value.is_accessor() {
-        values.dst = value;
-        return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
-    }
-    let Some(function) = value
-        .as_accessor()
-        .getter()
-        .and_then(as_ecmascript_function_object)
-        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
-    else {
-        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
-        //               the full slow path after it has found the same accessor through the same cache again.
-        return Some(match get_cached_property_value(vm, value, values.base) {
+    let object = values.base.as_object();
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let mut finish = |result: ThrowCompletionOr<Value>| {
+        Some(match result {
             Ok(result) => {
                 values.dst = result;
                 SlowPathControl::continue_at(pc + op::GetById::LENGTH)
             }
             Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        })
+    };
+    let Some(value) = cached_property_slot(object, cache, 0) else {
+        // We already know the base is an object and this access missed the cache.
+        // Going through get_by_id() would probe the same entries again.
+        let key = executable.get_property_key(&instruction.property);
+        return finish(if object.is_proxy_object() {
+            object.get(vm, key)
+        } else {
+            get_after_property_cache_miss(vm, object, key, values.base, cache, 0)
         });
+    };
+    if value == Value::EMPTY {
+        return None;
+    }
+    if !value.is_accessor() {
+        return finish(Ok(value));
+    }
+    let getter = value.as_accessor().getter(vm);
+    let Some(function) = getter
+        .and_then(as_ecmascript_function_object)
+        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
+    else {
+        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
+        //               the full slow path after it has found the same accessor through the same cache again.
+        return finish(call_cached_getter(vm, getter, values.base));
     };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {

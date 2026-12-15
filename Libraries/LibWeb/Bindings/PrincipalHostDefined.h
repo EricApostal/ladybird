@@ -8,7 +8,6 @@
 
 #include <AK/TypeCasts.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Forward.h>
 
@@ -32,16 +31,6 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
 };
-
-[[nodiscard]] inline HTML::EnvironmentSettingsObject& principal_host_defined_environment_settings_object(JS::Realm& realm)
-{
-    return *host_defined_of(realm).principal_host_defined().environment_settings_object;
-}
-
-[[nodiscard]] inline Page& principal_host_defined_page(JS::Realm& realm)
-{
-    return *host_defined_of(realm).principal_host_defined().page;
-}
 
 }
 

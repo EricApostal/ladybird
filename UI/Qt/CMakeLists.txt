@@ -35,6 +35,8 @@ add_library(ladybird_impl STATIC
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
+    ExtensionInstall.cpp
+    ExtensionPopover.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
     HiddenPageSizing.cpp
@@ -51,6 +53,7 @@ add_library(ladybird_impl STATIC
     NotificationBar.cpp
     PageCard.cpp
     PerformanceMonitorWidget.cpp
+    PageHost.cpp
     PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp
@@ -76,6 +79,7 @@ add_library(ladybird_impl STATIC
     WaylandPointerLock.cpp
     WebCompatReportReview.cpp
     WebContentView.cpp
+    WheelInput.cpp
     WebUIPage.cpp
     WindowCloseCoordinator.cpp
     WindowControlButton.cpp
@@ -83,7 +87,7 @@ add_library(ladybird_impl STATIC
     WindowScreenObserver.cpp
     WindowToolbar.cpp
 )
-if (NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+if (NOT APPLE AND NOT ANDROID)
     target_sources(ladybird_impl PRIVATE
         AccessibilityInterface.cpp
     )
@@ -91,6 +95,9 @@ endif()
 
 target_link_libraries(ladybird_impl PUBLIC Qt::Core Qt::Gui Qt::Widgets)
 target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode)
+if (NOT APPLE AND TARGET Qt::GuiPrivate)
+    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate)
+endif()
 
 if (TARGET Qt6::Positioning)
     target_sources(ladybird_impl PRIVATE GeolocationProviderQt.cpp GeolocationProviderQt.h)
@@ -173,6 +180,7 @@ if (APPLE)
         MacWindowFocus.mm
         NativeTextEditingBindings.mm
         Menu.mm
+        PageHostMac.mm
         PlatformColorsMac.mm
         PlaybackSpeedMenuItemMac.mm
         ScrollbarPreferencesMac.mm
@@ -277,6 +285,7 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
     )
 
     target_sources(ladybird_impl PRIVATE
+        PageHostLinux.cpp
         WebContentViewLinux.cpp
         "${WEB_CONTENT_VIEW_LINUX_VERT_SHADER_HEADER}"
         "${WEB_CONTENT_VIEW_LINUX_FRAG_SHADER_HEADER}"
@@ -287,12 +296,13 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp WebContentViewWindows.cpp)
+    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp PageHostWindows.cpp)
     target_link_libraries(ladybird_impl PRIVATE d3d11 dcomp dxgi)
 endif()
 
 if (WIN32)
-    target_link_libraries(ladybird_impl PRIVATE dwmapi)
+    target_sources(ladybird_impl PRIVATE DefaultBrowserWindows.cpp SpellCheckerWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE dwmapi shlwapi)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)

@@ -58,6 +58,11 @@ pub trait Input: Copy {
     fn code_unit(self, pos: usize) -> u16;
 
     #[inline(always)]
+    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        (start..self.len()).find(|&pos| ranges.contains(u32::from(self.code_unit(pos))) != negated)
+    }
+
+    #[inline(always)]
     fn is_empty(self) -> bool {
         self.len() == 0
     }
@@ -126,6 +131,11 @@ impl Input for &[u16] {
     }
 
     #[inline(always)]
+    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        ranges.find(self.get(start..)?, negated).map(|pos| start + pos)
+    }
+
+    #[inline(always)]
     fn find_code_unit(self, start: usize, end: usize, ch16: u16) -> Option<usize> {
         let offset = self.get(start..end)?.iter().position(|&c| c == ch16)?;
         Some(start + offset)
@@ -156,6 +166,11 @@ impl Input for &[u8] {
     #[inline(always)]
     fn code_unit(self, pos: usize) -> u16 {
         self[pos] as u16
+    }
+
+    #[inline(always)]
+    fn find_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
+        ranges.find(self.get(start..)?, negated).map(|pos| start + pos)
     }
 
     #[inline(always)]
@@ -946,12 +961,10 @@ fn find_simple_scan<I: Input>(program: &Program, input: I, start_pos: usize, sca
         }
         SimpleScan::CharClass { ranges, negated } if !program.unicode => {
             // Without the u and v flags, every code unit is a character of its own.
-            (start_pos..input.len())
-                .find(|&pos| ranges.contains(u32::from(input.code_unit(pos))) != *negated)
-                .map(|pos| MatchPair {
-                    start: pos,
-                    end: pos + 1,
-                })
+            input.find_in_class(start_pos, ranges, *negated).map(|pos| MatchPair {
+                start: pos,
+                end: pos + 1,
+            })
         }
         _ => {
             let mut pos = start_pos;

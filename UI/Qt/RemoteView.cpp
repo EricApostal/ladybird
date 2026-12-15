@@ -101,6 +101,7 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .system_theme = move(initial_state.system_theme),
         .screen_rects = move(initial_state.screen_rects),
         .owner_view_id = initial_state.owner_view_id,
+        .page_host_id = initial_state.page_host_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
     });
@@ -293,6 +294,7 @@ void RemoteView::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids,
         return;
     }
     m_backing_stores_page_id = page_id;
+    let_go_of_backing_stores();
 }
 
 void RemoteView::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -431,14 +433,6 @@ NonnullRefPtr<Core::Promise<ByteString>> RemoteView::selected_text()
     m_pending_selected_text.set(request_id, promise);
     HubConnection::the().async_view_request_selected_text(view_id(), request_id);
     return promise;
-}
-
-void RemoteView::copy_selection()
-{
-    selected_text()->when_resolved([](ByteString const& text) {
-        if (!text.is_empty())
-            Application::the().set_clipboard_text(MUST(String::from_byte_string(text)));
-    });
 }
 
 void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text)
@@ -705,19 +699,25 @@ Vector<RemoteView::SessionHistoryTraversalMenuItem> RemoteView::session_history_
     return items;
 }
 
-void RemoteView::did_change_favicon(Optional<Gfx::Bitmap const&> favicon)
+void RemoteView::did_change_favicon(Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources)
 {
     m_favicon_hash.clear();
+    m_favicon_is_root = false;
     if (!favicon.has_value())
         return;
 
     if (auto favicon_png = Gfx::PNGWriter::encode(*favicon); !favicon_png.is_error())
         m_favicon_hash = Application::favicon_store(is_private()).add_favicon(favicon_png.release_value());
-    if (!m_favicon_hash.has_value() || is_private() == WebView::IsPrivate::Yes)
+    if (!m_favicon_hash.has_value())
         return;
 
-    Application::history_store().update_favicon(url(), *m_favicon_hash);
-    Application::bookmark_store().update_favicon(url(), *m_favicon_hash);
+    auto page_url = url();
+    m_favicon_is_root = icon_url.has_value() && WebView::is_root_favicon(page_url, *icon_url);
+    if (is_private() == WebView::IsPrivate::Yes)
+        return;
+
+    Application::history_store().update_favicon(page_url, *m_favicon_hash, m_favicon_is_root);
+    Application::bookmark_store().update_favicon(page_url, *m_favicon_hash, icon_url, redirect_sources);
 }
 
 void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition)
@@ -735,7 +735,7 @@ void RemoteView::did_change_visited_page_title(URL::URL const& url, String const
 void RemoteView::did_finish_loading(URL::URL const& url)
 {
     if (is_private() == WebView::IsPrivate::No && m_favicon_hash.has_value())
-        Application::history_store().update_favicon(url, *m_favicon_hash);
+        Application::history_store().update_favicon(url, *m_favicon_hash, m_favicon_is_root);
 }
 
 // The browser's own strings are English, so languages are named in English.

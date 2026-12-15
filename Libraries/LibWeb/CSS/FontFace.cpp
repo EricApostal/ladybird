@@ -27,22 +27,20 @@
 #include <LibWeb/CSS/FontLoading.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontSourceStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/UnicodeRangeStyleValue.h>
+#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/ValueParserRustFFI.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Promise.h>
 
@@ -53,20 +51,18 @@ static Vector<FontLoader::Source> loadable_sources_from_style_value(StyleValue c
 {
     Vector<FontLoader::Source> sources;
     auto add_source = [&](StyleValue const& source_value) {
-        auto const& font_source = source_value.as_font_source();
-        font_source.source().visit(
-            [&](FontSourceStyleValue::Local const& local) {
-                sources.append(string_from_style_value(local.name));
-            },
-            [&](URL const& url) {
-                // In order to avoid conflicts with the old WinIE style of @font-face, if there is no format specified,
-                // we check to see if the URL ends with .eot. We will not try to load those.
-                // This matches the behavior of other engines (Blink, WebKit).
-                auto format = font_source.format();
-                if (format.has_value() ? !font_format_is_supported(*format) : Utf16View { url.url() }.ends_with(".eot"sv))
-                    return;
-                sources.append(url);
-            });
+        auto const& font_source = *source_value.rust_style_value_data()->font_source._0;
+        if (font_source.is_local) {
+            sources.append(string_from_style_value(StyleValue::wrap_rust_child(font_source.local_name)));
+            return;
+        }
+        // In order to avoid conflicts with the old WinIE style of @font-face, if there is no format specified,
+        // we check to see if the URL ends with .eot. We will not try to load those.
+        // This matches the behavior of other engines (Blink, WebKit).
+        auto url = url_from_rust_data(font_source.url, font_source.url_type, font_source.url_modifiers);
+        if (font_source.has_format ? !font_format_is_supported(css_string_from_rust(&font_source.format)) : Utf16View { url.url() }.ends_with(".eot"sv))
+            return;
+        sources.append(move(url));
     };
 
     if (value.is_font_source()) {
@@ -141,7 +137,7 @@ static int compute_slope(StyleValue const& value)
     if (value.to_keyword() == Keyword::Auto || value.to_keyword() == Keyword::Normal)
         return 0;
 
-    return StyleComputer::compute_font_style(value)->as_font_style().to_font_slope();
+    return StyleComputer::font_slope(StyleComputer::compute_font_style(value));
 }
 
 static int compute_one_width(StyleValue const& value)
@@ -168,6 +164,30 @@ static int compute_width(StyleValue const& value)
         return clamp(100, min(first, second), max(first, second));
     }
     return 100;
+}
+
+static Optional<FontWidthRange> compute_width_descriptor(StyleValue const& value)
+{
+    if (value.to_keyword() == Keyword::Auto)
+        return {};
+    auto width_of = [](StyleValue const& width) {
+        return static_cast<float>(StyleComputer::compute_font_width(width)->as_percentage().raw_value());
+    };
+    if (!value.is_value_list()) {
+        auto width = width_of(value);
+        return FontWidthRange { width, width };
+    }
+    auto const& width_values = value.as_value_list().values();
+    if (width_values.size() == 1) {
+        auto width = width_of(width_values[0]);
+        return FontWidthRange { width, width };
+    }
+    if (width_values.size() == 2) {
+        auto first = width_of(width_values[0]);
+        auto second = width_of(width_values[1]);
+        return FontWidthRange { min(first, second), max(first, second) };
+    }
+    return {};
 }
 
 static NonnullRefPtr<Core::Promise<NonnullRefPtr<Gfx::Typeface const>>> load_vector_font(ByteBuffer data)
@@ -382,6 +402,8 @@ NonnullRefPtr<FontFaceState> FontFaceState::create_css_connected(HTML::Environme
 
     font_face->m_css_font_face_rule_identity = rule_identity;
     font_face->m_source_style_sheet = &sheet;
+    for (auto const* ancestor = &sheet; ancestor; ancestor = ancestor->parent_style_sheet())
+        font_face->m_is_from_injected_style_sheet |= ancestor->is_injected();
     font_face->reparse_connected_css_font_face_rule_descriptors();
 
     // NB: A change to the rule's src connects a new FontFace, so the sources stay the rule's for this one's lifetime.
@@ -722,7 +744,10 @@ i64 FontFaceState::font_download_elapsed_time() const
 
 bool FontFaceState::has_pending_rendering() const
 {
-    return m_font_download_timer_start.has_value() && m_status == FontFaceLoadStatus::Loading && !m_font_display_failed;
+    return m_font_download_timer_start.has_value()
+        && !m_font_download_completed
+        && m_status == FontFaceLoadStatus::Loading
+        && !m_font_display_failed;
 }
 
 bool FontFaceState::is_pending_rendering_from_cache() const
@@ -759,8 +784,12 @@ WebIDL::ExceptionOr<void> FontFaceState::set_descriptor(DescriptorID descriptor,
     if (!value)
         return WebIDL::SyntaxError::create(Utf16String::formatted("FontFace.{} setter: Invalid descriptor value", font_face_attributes[attribute_index(descriptor)].name));
 
-    if (m_css_font_face_rule_identity.has_value())
-        TRY(cssom_rule().descriptors()->set_property(to_string(descriptor), string, {}));
+    if (m_css_font_face_rule_identity.has_value()) {
+        auto& rule = cssom_rule();
+        flush_deferred_style_change_events_for_rule(rule);
+        RustDescriptorBlock { Parser::ValueParserFFI::rust_descriptor_block_retain(rule.native_rule().payload().descriptors) }.set(DescriptorNameAndID::from_id(descriptor), *value);
+        rule.handle_descriptor_change(descriptor == DescriptorID::Src, first_is_one_of(descriptor, DescriptorID::FontFamily, DescriptorID::FontStyle, DescriptorID::FontWeight, DescriptorID::FontWidth));
+    }
 
     auto registered_font_computer = [&] -> Optional<FontComputer&> {
         if (!should_be_registered_with_font_computer())
@@ -780,7 +809,7 @@ WebIDL::ExceptionOr<void> FontFaceState::set_descriptor(DescriptorID descriptor,
     if (auto font_computer = registered_font_computer(); font_computer.has_value()) {
         if (changes_matching_key)
             font_computer->register_font_face(*this);
-        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust))
+        else if (first_is_one_of(descriptor, DescriptorID::UnicodeRange, DescriptorID::SizeAdjust, DescriptorID::AscentOverride, DescriptorID::DescentOverride, DescriptorID::LineGapOverride, DescriptorID::FontFeatureSettings, DescriptorID::FontVariationSettings))
             font_computer->did_load_font(m_family);
     }
     return {};
@@ -810,14 +839,17 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
         break;
     case DescriptorID::FontWidth:
         m_cached_width = compute_width(*absolutized());
+        m_width_descriptor = compute_width_descriptor(*absolutized());
         break;
     case DescriptorID::UnicodeRange: {
         text = serialize_style_value_to_utf16(value);
         auto const& ranges = value.as_value_list().values();
         m_unicode_ranges.clear_with_capacity();
         m_unicode_ranges.ensure_capacity(ranges.size());
-        for (auto const& range : ranges)
-            m_unicode_ranges.unchecked_append(range->as_unicode_range().unicode_range());
+        for (auto const& range : ranges) {
+            auto const& data = range->rust_style_value_data()->unicode_range;
+            m_unicode_ranges.unchecked_append(Gfx::UnicodeRange(data.min_code_point, data.max_code_point));
+        }
         break;
     }
     case DescriptorID::SizeAdjust: {
@@ -827,6 +859,45 @@ void FontFaceState::apply_descriptor(DescriptorID descriptor, StyleValue const& 
             : computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
         break;
     }
+    case DescriptorID::AscentOverride:
+    case DescriptorID::DescentOverride:
+    case DescriptorID::LineGapOverride: {
+        auto computed_value = absolutized();
+        Optional<float> fraction;
+        if (computed_value->is_percentage())
+            fraction = computed_value->as_percentage().percentage().as_fraction();
+        else if (computed_value->is_calculated())
+            fraction = computed_value->as_calculated().resolve_percentage({}).value().as_fraction();
+        // AD-HOC: A calc() that resolves to infinity would clamp to the largest value, but a metric that large has no
+        //         use, so an infinite or NaN override counts as normal.
+        if (fraction.has_value() && !isfinite(*fraction))
+            fraction = {};
+        auto& override = descriptor == DescriptorID::AscentOverride ? m_metrics_overrides.ascent
+            : descriptor == DescriptorID::DescentOverride           ? m_metrics_overrides.descent
+                                                                    : m_metrics_overrides.line_gap;
+        override = fraction;
+        break;
+    }
+    case DescriptorID::FontFeatureSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_feature_settings.clear();
+        Parser::ValueParserFFI::rust_font_feature_settings(value.absolutized(computation_context())->rust_style_value_data(), &m_feature_settings, [](void* features, u32 tag, u32 setting) {
+            auto four_cc = Gfx::FourCC::from_u32(tag);
+            auto& feature_list = *static_cast<Gfx::ShapeFeatures*>(features);
+            // https://drafts.csswg.org/css-fonts-4/#font-feature-settings-prop
+            // If the same feature tag appears more than once, the value associated with the last appearance supersedes
+            // any previous value for that axis.
+            feature_list.remove_all_matching([&](auto const& feature) { return memcmp(feature.tag, four_cc.cc, 4) == 0; });
+            feature_list.append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, setting });
+        });
+        break;
+    case DescriptorID::FontVariationSettings:
+        text = serialize_style_value_to_utf16(value);
+        m_variation_settings = {};
+        Parser::ValueParserFFI::rust_font_variation_axes(value.absolutized(computation_context())->rust_style_value_data(), &m_variation_settings, [](void* variations, u32 tag, double axis_value) {
+            static_cast<Gfx::FontVariationSettings*>(variations)->axes.set(Gfx::FourCC::from_u32(tag), axis_value);
+        });
+        break;
     case DescriptorID::FontDisplay:
         text = serialize_style_value_to_utf16(value);
         m_font_display = keyword_to_font_display(value.to_keyword()).value_or(FontDisplay::Auto);

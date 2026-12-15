@@ -152,10 +152,7 @@ extern "C" fn marker_record(vm: *mut u64, pc: u32, instruction: *const u8, outpu
     unsafe {
         *outputs = MARKER;
         let opcode = *instruction;
-        if opcode == OpCode::PostfixIncrement as u8
-            || opcode == OpCode::PostfixDecrement as u8
-            || opcode == OpCode::GetCalleeAndThisFromEnvironment as u8
-        {
+        if opcode == OpCode::PostfixIncrement as u8 || opcode == OpCode::PostfixDecrement as u8 {
             *outputs.add(1) = MARKER;
         }
     }
@@ -297,11 +294,7 @@ fn set_marker_runtime(snapshot: &mut Snapshot) {
     ] {
         set(opcode, marker_put as *const () as u64);
     }
-    for opcode in [
-        O::GetBinding,
-        O::GetInitializedBinding,
-        O::GetCalleeAndThisFromEnvironment,
-    ] {
+    for opcode in [O::GetBinding, O::GetInitializedBinding] {
         set(opcode, throwing_binding_read as *const () as u64);
     }
     runtime.jit_call = marker_call as *const () as u64;
@@ -350,6 +343,7 @@ fn compile_program(program: &Program, prepare_snapshot: impl FnOnce(&mut Snapsho
     let mut snapshot = crate::builder::tests::snapshot_for(program, layout());
     set_marker_runtime(&mut snapshot);
     snapshot.executables[0].feedback.arith = snapshot.add(&[GENERAL_FEEDBACK]);
+    snapshot.executables[0].property_caches_address = NO_PROPERTY_CACHES.as_ptr() as u64;
     prepare_snapshot(&mut snapshot);
     let compiled = compile_for::<crate::asm::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
         .unwrap_or_else(|failure| panic!("compilation failed: {failure:?}"));
@@ -365,9 +359,7 @@ fn run_compiled_program(
     let mut machine = Machine::new(layout(), arguments);
     // Room for the words the fakes here use.
     machine.vm.resize(12, 0);
-    // An executable whose property lookup caches are all empty.
     machine.executable.resize(4, 0);
-    machine.executable[3] = NO_PROPERTY_CACHES.as_ptr() as u64;
     machine.frame[4] = machine.executable.as_ptr() as u64;
     prepare(&mut machine);
     let result = machine.run(snapshot, compiled);
@@ -1314,6 +1306,8 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_is_typed_array: FLAG_IS_TYPED_ARRAY,
         object_flag_is_htmldda: HTMLDDA_FLAG,
         object_flag_is_platform_object: FLAG_IS_PLATFORM_OBJECT,
+        host_object_host_class: 72,
+        host_class_parent: 0,
         object_flag_is_global_object: FLAG_IS_GLOBAL_OBJECT,
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
         named_properties_capacity: -8,
@@ -1361,9 +1355,11 @@ fn fake_object_layout() -> RuntimeLayout {
         builtin_math_tan: 18,
         builtin_math_pow: 19,
         builtin_math_random: 20,
+        empty_string: 0,
         typeof_strings: crate::snapshot::TypeofStrings::default(),
         fly_string_cache: 0,
-        fly_string_cache_mask: 0,
+        fly_string_hash_multiplier: 0,
+        fly_string_hash_shift: 0,
         key_concatenation_cache: 0,
         key_concatenation_cache_mask: 0,
         key_concatenation_cache_entry_size: 0,
@@ -1425,9 +1421,8 @@ fn fake_object_layout() -> RuntimeLayout {
         property_iterator_property_values: 40,
         property_iterator_property_value_count: 48,
         property_iterator_property_offsets: 56,
-        property_iterator_fast_path_none: 0,
+        property_iterator_fast_path_plain_named: 1,
         property_iterator_fast_path_packed_indexed: 2,
-        executable_property_lookup_caches: 24,
         property_lookup_cache_data_pointer_mask: !3,
         property_lookup_cache_entry_type: 0,
         property_lookup_cache_entry_property_offset: 4,
@@ -1460,14 +1455,13 @@ fn fake_object_layout() -> RuntimeLayout {
         keyed_lookup_cache_dictionary_generation: 8,
         keyed_lookup_cache_shape: 16,
         keyed_lookup_cache_name: 40,
-        keyed_lookup_cache_prototype: 0,
-        keyed_lookup_cache_prototype_chain_validity: 0,
+        keyed_lookup_cache_prototype: 24,
+        keyed_lookup_cache_prototype_chain_validity: 32,
         keyed_lookup_cache_new_shape: 0,
         property_lookup_cache_polymorphic_tag: 1,
         property_lookup_cache_polymorphic_entry_count: 4,
         property_lookup_cache_entry_size: 64,
         property_lookup_cache_entry_key: 48,
-        property_lookup_cache_keyed_generic: 3,
         property_lookup_cache_entry_new_shape: 16,
         property_lookup_cache_megamorphic_tag: 2,
         property_lookup_cache_megamorphic_primary_entries: 64,
@@ -1956,6 +1950,20 @@ fn property_iterator_next_reads_key_snapshots() {
         property_iterator_next(object.value(), named.value(), value::int32(2)),
         (empty, value::TRUE, value::int32(2), 0)
     );
+    // A snapshot larger than the int32 range still has keys at i32::MAX.
+    // The slow path must widen the cursor there, not report the end of the snapshot.
+    let mut large = FakeKeySnapshot::new(1, &shape, &keys);
+    large.words[6] = i32::MAX as u64 + 1;
+    assert_eq!(
+        property_iterator_next(object.value(), large.value(), value::int32(0)),
+        (keys[0], value::FALSE, value::int32(1), 0)
+    );
+    assert!(property_iterator_next_exits(
+        object.value(),
+        large.value(),
+        value::int32(i32::MAX)
+    ));
+
     // Other shapes, cursors and receivers are slow, and exit until an exit was taken there.
     let other_shape = low_cell(&[0; 12]);
     let other = FakeKeySnapshot::new(1, other_shape, &keys);
@@ -2123,14 +2131,12 @@ fn bindings() {
             Instruction::GetInitializedBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate(hops, index),
             }
         } else {
             Instruction::GetBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate(hops, index),
             }
         };
@@ -2156,48 +2162,15 @@ fn bindings() {
     // Initialized bindings are never checked; the returned empty value becomes undefined.
     assert_eq!(get(2, 1, true, &[]), returned(value::UNDEFINED));
 
-    // The callee and an undefined `this`.
-    let callee_and_this = |hops, index, returned_operand, exits: &[(usize, ExitKind)]| {
-        run_with_environments(
-            vec![
-                Instruction::Enter,
-                Instruction::GetCalleeAndThisFromEnvironment {
-                    value_feedback: 0,
-                    callee: r(5),
-                    this_value: r(6),
-                    identifier: crate::bytecode::IdentifierTableIndex(0),
-                    cache: coordinate(hops, index),
-                },
-                Instruction::Return {
-                    value: returned_operand,
-                },
-            ],
-            &[],
-            &inner,
-            &outer,
-            exits,
-        )
-        .0
-    };
-    assert_eq!(callee_and_this(2, 2, r(5), &[]), returned(value::int32(3)));
-    assert_eq!(callee_and_this(2, 2, r(6), &[]), returned(value::UNDEFINED));
-    assert_eq!(callee_and_this(2, 1, r(5), &[]).status, RESUME);
-    assert_eq!(
-        callee_and_this(2, 1, r(5), &uninitialized_exit).status,
-        EXIT_INTERPRETER
-    );
-
     // Sets of initialized mutable bindings, with their flags in the shape,
     // after the shape's in the rare data, or in rare data only.
     let set = |environment_kind: crate::ir::FrameField, hops, index| {
         let set = match environment_kind {
             crate::ir::FrameField::LexicalEnvironment => Instruction::SetLexicalBinding {
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 src: argument(0),
                 cache: coordinate(hops, index),
             },
             _ => Instruction::SetVariableBinding {
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 src: argument(0),
                 cache: coordinate(hops, index),
             },
@@ -2228,12 +2201,10 @@ fn bindings() {
         vec![
             Instruction::Enter,
             Instruction::InitializeVariableBinding {
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 src: argument(0),
                 cache: coordinate(0, 1),
             },
             Instruction::InitializeLexicalBinding {
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 src: argument(1),
                 cache: coordinate(1, 0),
             },
@@ -2266,7 +2237,6 @@ fn create_variable() {
                     identifier: crate::bytecode::IdentifierTableIndex(identifier),
                     mode,
                     is_immutable,
-                    is_global: false,
                     is_strict,
                 },
                 Instruction::Return { value: c(0) },
@@ -2946,23 +2916,13 @@ fn every_fast_path_compiles_for_both_architectures() {
             Instruction::GetBinding {
                 value_feedback: 0,
                 dst,
-                identifier,
                 cache: coordinate(2, 300),
             },
-            Instruction::GetCalleeAndThisFromEnvironment {
-                value_feedback: 0,
-                callee: r(6),
-                this_value: r(7),
-                identifier,
-                cache: coordinate(0, 1),
-            },
             Instruction::SetLexicalBinding {
-                identifier,
                 src,
                 cache: coordinate(1, 2),
             },
             Instruction::InitializeVariableBinding {
-                identifier,
                 src,
                 cache: coordinate(0, 3),
             },
@@ -3039,10 +2999,10 @@ struct FakeCachedObject {
     shape: &'static mut [u64],
     entry: Vec<u64>,
     caches: Vec<u64>,
-    executable: Vec<u64>,
     /// Whether the snapshot says cache 1 is megamorphic, which compiles
     /// lookups that start in its hash tables.
     megamorphic_in_snapshot: std::cell::Cell<bool>,
+    property_key_name: u64,
     /// The entries of the VM's keyed lookup cache the code looks in, or 0.
     keyed_lookup_cache: std::cell::Cell<u64>,
     /// The entries of the VM's keyed store cache the code looks in, or 0.
@@ -3060,8 +3020,8 @@ impl FakeCachedObject {
             shape: low_cell(&[0; 12]),
             entry: vec![0; 6],
             caches: vec![0; 2],
-            executable: vec![0; 4],
             megamorphic_in_snapshot: std::cell::Cell::new(false),
+            property_key_name: 0,
             keyed_lookup_cache: std::cell::Cell::new(0),
             keyed_store_cache: std::cell::Cell::new(0),
         });
@@ -3070,7 +3030,6 @@ impl FakeCachedObject {
         fake.object[7] = fake.properties[1..].as_ptr() as u64;
         fake.shape[10] = 5 << 32;
         fake.caches[1] = fake.entry.as_ptr() as u64 | 1;
-        fake.executable[3] = fake.caches.as_ptr() as u64;
         fake.set_entry(2, 1, true);
         fake
     }
@@ -3118,6 +3077,7 @@ impl FakeCachedObject {
                 snapshot.runtime.layout.keyed_lookup_cache_entries = self.keyed_lookup_cache.get();
                 snapshot.runtime.layout.keyed_store_cache_entries = self.keyed_store_cache.get();
                 if self.megamorphic_in_snapshot.get() {
+                    snapshot.executables[0].property_key_names = snapshot.add(&[self.property_key_name]);
                     snapshot.executables[0].property_caches = snapshot.add(&[
                         crate::snapshot::PropertyCacheSnapshot::default(),
                         crate::snapshot::PropertyCacheSnapshot {
@@ -3127,11 +3087,12 @@ impl FakeCachedObject {
                     ]);
                 }
                 let executable = &mut snapshot.executables[0];
+                executable.property_caches_address = self.caches.as_ptr() as u64;
                 executable.string_prototype = prototypes.string.map(crate::snapshot::CellId::from_address);
                 executable.number_prototype = prototypes.number.map(crate::snapshot::CellId::from_address);
                 executable.boolean_prototype = prototypes.boolean.map(crate::snapshot::CellId::from_address);
             },
-            |machine| machine.frame[4] = self.executable.as_ptr() as u64,
+            |_| {},
         );
         (result, machine.vm[VM_SLOW_PUTS_WORD])
     }
@@ -3179,6 +3140,38 @@ impl FakeCachedObject {
         assert_eq!(result.status, RETURNED);
         result.value
     }
+}
+
+#[test]
+fn compiled_get_by_id_follows_changes_to_the_cache_word() {
+    let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
+    let program = assemble(|_| {
+        vec![
+            Instruction::Enter,
+            Instruction::GetById {
+                dst: r(5),
+                base: argument(0),
+                property: crate::bytecode::PropertyKeyTableIndex(0),
+                cache: 1,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let (snapshot, compiled) = compile_program(&program, |snapshot| {
+        snapshot.executables[0].property_caches_address = fake.caches.as_ptr() as u64;
+    });
+    let get = |object: &FakeCachedObject| {
+        let (result, _) = run_compiled_program(&snapshot, &compiled, &[object.value()], |_| {});
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    assert_eq!(get(&fake), value::int32(11));
+    fake.caches[1] = 0;
+    assert_eq!(get(&fake), MARKER);
+    let mut replacement = fake.entry.clone();
+    replacement[0] = 2; // Own property at offset 0.
+    fake.caches[1] = replacement.as_ptr() as u64;
+    assert_eq!(get(&fake), value::int32(10));
 }
 
 #[test]
@@ -3250,11 +3243,538 @@ fn get_by_id_reads_direct_getter_wrappers_of_compressed_fields_inline() {
     get_by_id_reads_direct_getter_wrappers_inline_from(true);
 }
 
-fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
+fn read_direct_getter(
+    fake: &FakeCachedObject,
+    getters: &[(&[u64], crate::snapshot::DirectGetter)],
+    kind: crate::snapshot::PropertyCacheKind,
+    exit: Option<crate::code::ExitKind>,
+) -> u64 {
+    instruction_result(run_direct_getter(fake, getters, kind, exit, |_| {})).0
+}
+
+fn run_direct_getter(
+    fake: &FakeCachedObject,
+    getters: &[(&[u64], crate::snapshot::DirectGetter)],
+    kind: crate::snapshot::PropertyCacheKind,
+    exit: Option<crate::code::ExitKind>,
+    prepare: impl FnOnce(&mut Snapshot),
+) -> (JitResult, Machine) {
     use crate::builder::tests::property_access::{add_caches, cache, own};
+    use crate::snapshot::{AccessorFunctionSnapshot, CellId, NativeCallTarget, PropertyCacheEntryType};
+    let program = assemble(|_| {
+        vec![
+            Instruction::Enter,
+            Instruction::GetById {
+                dst: r(5),
+                base: argument(0),
+                property: crate::bytecode::PropertyKeyTableIndex(0),
+                cache: 1,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    run_program_with_snapshot(
+        &program,
+        &[fake.value()],
+        |snapshot| {
+            prepare(snapshot);
+            let mut entries = Vec::new();
+            for (index, &(function, fields)) in getters.iter().enumerate() {
+                let shape = if index == 0 { &*fake.shape } else { low_cell(&[0; 12]) };
+                let function = CellId::from_address(function.as_ptr() as u64);
+                let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape.as_ptr() as u64, 1);
+                entry.holds_accessor = true;
+                entry.accessor_function = Some(AccessorFunctionSnapshot {
+                    function,
+                    intrinsic: None,
+                    inline_executable: None,
+                    cached_value_offset: None,
+                    native: Some(NativeCallTarget {
+                        function,
+                        realm: CellId::from_address(crate::builder::tests::inlining::REALM),
+                        entry: core::num::NonZeroU64::new(fake_native_getter as *const () as u64),
+                        direct_getter: Some(crate::test_zone().alloc(fields)),
+                    }),
+                });
+                entries.push(entry);
+            }
+            let mut lookup = cache(entries);
+            lookup.kind = kind;
+            if let Some(exit) = exit {
+                snapshot.executables[0].exit_sites = snapshot.add(&[(program.offsets[1], exit)]);
+            }
+            snapshot.executables[0].property_caches_address = fake.caches.as_ptr() as u64;
+            snapshot.executables[0].property_caches = add_caches(snapshot, &[cache(Vec::new()), lookup]);
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn direct_getters_check_the_receiver_even_when_the_lookup_is_megamorphic() {
     use crate::snapshot::{
-        AccessorFunctionSnapshot, CellId, DirectGetterFields, NativeCallTarget, PropertyCacheEntryType,
+        ClassIdRange, DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, PropertyCacheKind,
     };
+    let function = low_cell(&[0; 4]);
+    let mut accessor = [0, compressed(function)];
+    let accessor_value = u64::from(value::ACCESSOR_TAG) << 48 | accessor.as_ptr() as u64;
+    let mut fake = FakeCachedObject::new(&[value::int32(10), accessor_value]);
+    let mut implementation = [0_u16, 0xffff, 0, 0];
+    fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    fake.object[10] = implementation.as_ptr() as u64;
+    let fields = DirectGetter {
+        wrapper_implementation: 80,
+        class: DirectGetterClass {
+            ids: ClassIdRange {
+                offset: 0,
+                first: 3,
+                last: 5,
+            },
+            ..Default::default()
+        },
+        field: DirectGetterField::immutable(2, FieldKind::Uint16),
+        wrappers: Default::default(),
+    };
+    let get = |fake: &FakeCachedObject, kind| read_direct_getter(fake, &[(function, fields)], kind, None);
+    // The cache has one recent entry, two tables of 16 entries each and a word of counters.
+    let mut megamorphic = vec![0_u64; 8 * (1 + 2 * 16) + 1];
+    let (primary, _) = megamorphic_indices(fake.shape.as_ptr() as u64, 0);
+    let offset = 8 * (1 + primary);
+    megamorphic[offset..offset + fake.entry.len()].copy_from_slice(&fake.entry);
+    for (kind, fallback) in [
+        (PropertyCacheKind::Monomorphic, EXITED),
+        (PropertyCacheKind::Megamorphic, MARKER),
+    ] {
+        if kind == PropertyCacheKind::Megamorphic {
+            fake.caches[1] = megamorphic.as_ptr() as u64 | 2;
+        }
+        for id in 2..=6 {
+            implementation[0] = id;
+            assert_eq!(
+                get(&fake, kind),
+                if (3..=5).contains(&id) {
+                    value::int32(65535)
+                } else {
+                    fallback
+                }
+            );
+        }
+        implementation[0] = 4;
+        let getter = accessor[1];
+        accessor[1] = 0;
+        assert_eq!(get(&fake, kind), fallback);
+        accessor[1] = getter;
+        fake.object[1] = 0;
+        assert_eq!(get(&fake, kind), fallback);
+        fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    }
+
+    // A hit in the VM cache must teach the empty site cache about the receiver,
+    // even when the accessor lives on a prototype.
+    #[jit_abi]
+    extern "C" fn remember(vm: *mut u64, base: u64, cache: u64, name: u64) {
+        test_state(vm).borrow_mut().vm_cache_lesson = Some((base, cache, name));
+    }
+    const NAME: u64 = 0x5001;
+    megamorphic.fill(0);
+    let prototype = FakeCachedObject::new(&[accessor_value]);
+    let validity = [1u64];
+    let shape = fake.shape.as_ptr() as u64;
+    let layout = fake_object_layout();
+    let mut storage = vec![0u64; (8 << 11) + 16];
+    let alignment = storage.as_ptr().align_offset(128);
+    let entries = &mut storage[alignment..];
+    let start = keyed_cache_index(shape, NAME) * 8;
+    entries[start..start + 6].copy_from_slice(&[
+        u64::from(layout.property_lookup_cache_entry_type_get_property_in_prototype_chain),
+        5, // The receiver's dictionary generation.
+        shape,
+        prototype.object.as_ptr() as u64,
+        validity.as_ptr() as u64,
+        NAME,
+    ]);
+    let read = || {
+        let (result, machine) = run_direct_getter(
+            &fake,
+            &[(function, fields)],
+            PropertyCacheKind::Megamorphic,
+            None,
+            |snapshot| {
+                snapshot.runtime.layout.keyed_lookup_cache_entries = entries.as_ptr() as u64;
+                snapshot.runtime.remember_vm_cache_get = remember as *const () as u64;
+                snapshot.executables[0].property_key_names = snapshot.add(&[NAME]);
+            },
+        );
+        assert_eq!(result.status, RETURNED);
+        assert_eq!(result.value, value::int32(65535));
+        machine.state.borrow().vm_cache_lesson
+    };
+    assert_eq!(
+        read(),
+        Some((fake.value(), core::ptr::from_ref(&fake.caches[1]) as u64, NAME))
+    );
+    *megamorphic.last_mut().unwrap() = u64::from(layout.property_lookup_cache_megamorphic_max_vm_cache_lessons) << 32;
+    assert_eq!(read(), None);
+    std::hint::black_box((&accessor, &implementation, &megamorphic));
+}
+
+#[test]
+fn property_cache_uses_the_field_of_the_matching_getter() {
+    use crate::snapshot::{
+        ClassIdRange, DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, PropertyCacheKind,
+    };
+    let first = low_cell(&[0; 4]);
+    let second = low_cell(&[0; 4]);
+    let mut accessor = [0, compressed(first)];
+    let accessor_value = u64::from(value::ACCESSOR_TAG) << 48 | accessor.as_ptr() as u64;
+    let mut fake = FakeCachedObject::new(&[value::int32(10), accessor_value]);
+    let implementation = [1_u16, 23, 45, 0];
+    fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    fake.object[10] = implementation.as_ptr() as u64;
+    let field = |offset| DirectGetter {
+        wrapper_implementation: 80,
+        class: DirectGetterClass {
+            ids: ClassIdRange {
+                offset: 0,
+                first: 1,
+                last: 1,
+            },
+            ..Default::default()
+        },
+        field: DirectGetterField::new(offset, FieldKind::Uint16),
+        wrappers: Default::default(),
+    };
+    let read = || {
+        read_direct_getter(
+            &fake,
+            &[(first, field(2)), (second, field(4))],
+            PropertyCacheKind::Polymorphic,
+            None,
+        )
+    };
+    assert_eq!(read(), value::int32(23));
+    accessor[1] = compressed(second);
+    assert_eq!(read(), value::int32(45));
+    accessor[1] = 0;
+    assert_eq!(read(), MARKER);
+    std::hint::black_box((&accessor, &implementation));
+}
+
+#[test]
+fn direct_indexed_getters_check_the_class_bounds_and_cache() {
+    use libjs_abi::direct_getter::{DirectIndexedGetter, FixedIndexedStorage};
+
+    static GENERATION: u64 = 1 << 32;
+    let getter = DirectIndexedGetter {
+        classes: &[0x1234, 0x5678],
+        wrapper_implementation: 80,
+        wrappers: Default::default(),
+        generation: 8,
+        current_generation: core::ptr::from_ref(&GENERATION) as u64,
+        extra_state: 16,
+        fixed: Some(FixedIndexedStorage {
+            flags: 17,
+            mask: 8,
+            length: 24,
+            items: 40,
+        }),
+        length: 20,
+        items: 32,
+        cached_item: 48,
+        cached_index: 52,
+    };
+    let program = assemble(|_| {
+        vec![
+            Instruction::Enter,
+            Instruction::GetByValue {
+                keyed_feedback: 0,
+                dst: r(5),
+                base: argument(0),
+                property: argument(1),
+                cache: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+
+    for fallback in [EXITED, MARKER] {
+        let (snapshot, compiled) = compile_program(&program, |snapshot| {
+            snapshot.runtime.direct_indexed_getter = Some(crate::test_zone().alloc(getter));
+            snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
+                bits: keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::DIRECT_INDEXED_GETTER,
+            }]);
+            if fallback == MARKER {
+                snapshot.executables[0].exit_sites =
+                    snapshot.add(&[(program.offsets[1], crate::code::ExitKind::SlowPath)]);
+            }
+        });
+        let mut object = [0u64; 11];
+        let mut weak = [object.as_ptr() as u64];
+        let result = [0u64; 2];
+        let mut result_weak = [result.as_ptr() as u64];
+        let target = low_cell(&[result_weak.as_ptr() as u64]);
+        let items = [0, compressed(target) as u32];
+        let fixed_items = [target.as_ptr() as u64];
+        let mut implementation = [
+            weak.as_ptr() as u64,
+            GENERATION,
+            2 << 32,
+            1,
+            items.as_ptr() as u64,
+            fixed_items.as_ptr() as u64,
+            0, // A single cached entry and its index
+        ];
+        object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+        object[9] = getter.classes[0];
+        object[10] = implementation.as_mut_ptr() as u64;
+        let read = |object: &[u64], index| {
+            let arguments = [object_value(object), value::int32(index)];
+            instruction_result(run_compiled_program(&snapshot, &compiled, &arguments, |_| {})).0
+        };
+        assert_eq!(read(&object, 1), object_value(&result));
+        for index in [-1, 0, 2, i32::MAX] {
+            assert_eq!(read(&object, index), fallback);
+        }
+        object[9] = getter.classes[1];
+        assert_eq!(read(&object, 1), object_value(&result));
+        object[9] += 1;
+        assert_eq!(read(&object, 1), fallback);
+        object[9] -= 1;
+        implementation[2] |= 1;
+        assert_eq!(read(&object, 1), fallback);
+        implementation[2] &= !1;
+        implementation[1] = 0;
+        assert_eq!(read(&object, 1), fallback);
+        implementation[2] |= 8 << 8;
+        assert_eq!(read(&object, 0), object_value(&result));
+        assert_eq!(read(&object, 1), fallback);
+        weak[0] = 0;
+        assert_eq!(read(&object, 0), fallback);
+        weak[0] = object.as_ptr() as u64;
+        result_weak[0] = 0;
+        assert_eq!(read(&object, 0), fallback);
+
+        // A live list with no known length or no cached items needs the ordinary getter.
+        result_weak[0] = result.as_ptr() as u64;
+        implementation[1] = GENERATION;
+        implementation[2] = u64::from(u32::MAX) << 32;
+        assert_eq!(read(&object, 1), fallback);
+        implementation[2] = 2 << 32;
+        implementation[4] = 0;
+        assert_eq!(read(&object, 1), fallback);
+        implementation[6] = compressed(target) | (1 << 32);
+        assert_eq!(read(&object, 1), object_value(&result));
+        assert_eq!(read(&object, 0), fallback);
+        assert_eq!(implementation[6], compressed(target) | (1 << 32));
+        implementation[1] = 0;
+        assert_eq!(read(&object, 1), fallback);
+        std::hint::black_box((&object, &weak, &implementation, &items, &fixed_items, &result_weak));
+    }
+}
+
+#[test]
+fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
+    use crate::snapshot::{DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, PropertyCacheKind};
+    use libjs_abi::direct_getter::{DirectIndexedGetter, FixedIndexedStorage};
+
+    #[repr(C)]
+    struct Implementation {
+        generation: u64,
+        cached: u32,
+        fixed: u32,
+        flags: u8,
+        extra_state: u8,
+    }
+
+    let function = low_cell(&[0; 4]);
+    let accessor = [0, compressed(function)];
+    let accessor_value = u64::from(value::ACCESSOR_TAG) << 48 | accessor.as_ptr() as u64;
+    let mut fake = FakeCachedObject::new(&[value::int32(10), accessor_value]);
+    fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    let generation = 1_u64 << 32;
+    let mut implementation = Implementation {
+        generation,
+        cached: 21,
+        fixed: 42,
+        flags: 0,
+        extra_state: 0,
+    };
+    fake.object[10] = core::ptr::from_ref(&implementation) as u64;
+    let fixed = Some(FixedIndexedStorage {
+        flags: 16,
+        mask: 8,
+        length: 12,
+        items: 0,
+    });
+    fake.object[9] = 0x1234;
+    let read = |fixed| {
+        let storage = DirectIndexedGetter {
+            classes: &[0x1234],
+            wrapper_implementation: 80,
+            wrappers: Default::default(),
+            generation: 0,
+            current_generation: core::ptr::from_ref(&generation) as u64,
+            extra_state: 17,
+            fixed,
+            length: 8,
+            items: 0,
+            cached_item: 0,
+            cached_index: 0,
+        };
+        let fields = DirectGetter {
+            wrapper_implementation: 80,
+            class: DirectGetterClass {
+                host: storage.classes[0],
+                subclasses: true,
+                ..Default::default()
+            },
+            field: DirectGetterField::new(8, FieldKind::IndexedLength),
+            wrappers: Default::default(),
+        };
+        instruction_result(run_direct_getter(
+            &fake,
+            &[(function, fields)],
+            PropertyCacheKind::Monomorphic,
+            None,
+            |snapshot| snapshot.runtime.direct_indexed_getter = Some(crate::test_zone().alloc(storage)),
+        ))
+        .0
+    };
+    assert_eq!(read(fixed), value::int32(21));
+    implementation.extra_state = 1;
+    assert_eq!(read(fixed), EXITED);
+    implementation.extra_state = 0;
+    implementation.generation = 0;
+    assert_eq!(read(fixed), EXITED);
+    implementation.flags = 8;
+    assert_eq!(read(fixed), value::int32(42));
+    assert_eq!(read(None), EXITED);
+    implementation.generation = generation;
+    implementation.cached = u32::MAX;
+    assert_eq!(read(None), EXITED);
+    std::hint::black_box((&accessor, &implementation, &generation));
+}
+
+#[test]
+fn floating_point_getters_box_numbers_just_like_arithmetic() {
+    use crate::snapshot::{DirectGetter, DirectGetterField, FieldKind, PropertyCacheKind};
+    let function = low_cell(&[0; 4]);
+    let accessor = [0, compressed(function)];
+    let accessor_value = u64::from(value::ACCESSOR_TAG) << 48 | accessor.as_ptr() as u64;
+    let mut fake = FakeCachedObject::new(&[value::int32(10), accessor_value]);
+    fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    fake.object[9] = 0x1234;
+    for (value, bits, expected) in [
+        (FieldKind::Float32, u64::from(0.75f32.to_bits()), 0.75f64.to_bits()),
+        (FieldKind::Float64, 42.0f64.to_bits(), value::int32(42)),
+        (FieldKind::Float64, NEGATIVE_ZERO, NEGATIVE_ZERO),
+        (FieldKind::Float64, f64::INFINITY.to_bits(), f64::INFINITY.to_bits()),
+        (FieldKind::Float64, u64::MAX, CANONICAL_NAN),
+    ] {
+        let fields = DirectGetter {
+            wrapper_implementation: 80,
+            class: crate::snapshot::DirectGetterClass {
+                host: 0x1234,
+                ..Default::default()
+            },
+            field: DirectGetterField::new(0, value),
+            wrappers: Default::default(),
+        };
+        fake.object[10] = core::ptr::from_ref(&bits) as u64;
+        // Exercise both an unboxed load and the tagged result of the accessor call's inline path.
+        for exit in [None, Some(crate::code::ExitKind::SlowPath)] {
+            assert_eq!(
+                read_direct_getter(&fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit),
+                expected
+            );
+        }
+        std::hint::black_box(&bits);
+    }
+    std::hint::black_box(&accessor);
+}
+
+#[test]
+fn direct_getters_check_the_host_class_and_unsigned_range() {
+    use crate::snapshot::{DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, PropertyCacheKind};
+    let function = low_cell(&[0; 4]);
+    let accessor = [0, compressed(function)];
+    let accessor_value = u64::from(value::ACCESSOR_TAG) << 48 | accessor.as_ptr() as u64;
+    let mut fake = FakeCachedObject::new(&[value::int32(10), accessor_value]);
+    let parent_class = [0_u64];
+    let host_class = [parent_class.as_ptr() as u64];
+    let mut implementation = [0_u32];
+    fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    fake.object[9] = host_class.as_ptr() as u64;
+    fake.object[10] = implementation.as_ptr() as u64;
+    let read = |class: &[u64], subclasses: bool, field, exit| {
+        let fields = DirectGetter {
+            wrapper_implementation: 80,
+            class: DirectGetterClass {
+                host: class.as_ptr() as u64,
+                subclasses,
+                ..Default::default()
+            },
+            field,
+            wrappers: Default::default(),
+        };
+        read_direct_getter(&fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
+    };
+    implementation[0] = u32::from_ne_bytes([0x84, 0, 0, 0]);
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::flag(0, 4), None),
+        value::TRUE
+    );
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::flag(0, 2), None),
+        value::FALSE
+    );
+    assert_eq!(
+        read(&parent_class, false, DirectGetterField::new(0, FieldKind::Uint8), None),
+        EXITED
+    );
+    assert_eq!(
+        read(&parent_class, true, DirectGetterField::new(0, FieldKind::Uint8), None),
+        value::int32(0x84)
+    );
+    assert_eq!(
+        read(&[1], true, DirectGetterField::new(0, FieldKind::Uint8), None),
+        EXITED
+    );
+    implementation[0] = u32::MAX;
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::new(0, FieldKind::Int16), None),
+        value::int32(-1)
+    );
+    implementation[0] = i32::MIN as u32;
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::new(0, FieldKind::Int32), None),
+        value::int32(i32::MIN)
+    );
+    implementation[0] = i32::MAX as u32;
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::new(0, FieldKind::Uint32), None),
+        value::int32(i32::MAX)
+    );
+    implementation[0] += 1;
+    assert_eq!(
+        read(&host_class, false, DirectGetterField::new(0, FieldKind::Uint32), None),
+        EXITED
+    );
+    assert_eq!(
+        read(
+            &host_class,
+            false,
+            DirectGetterField::new(0, FieldKind::Uint32),
+            Some(crate::code::ExitKind::SlowPath)
+        ),
+        NATIVE_GETTER_RESULT,
+    );
+    std::hint::black_box((&accessor, &implementation, &parent_class, &host_class));
+}
+
+fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
+    use crate::snapshot::{DirectGetter, DirectGetterField, FieldKind, PropertyCacheKind, WrapperOffsets};
+
     // A wrapper whose implementation is in its word 10, with an accessor
     // property 1 whose getter reads the implementation's word 2 (or, as a
     // compressed pointer, the high half of it), and the main world wrapper
@@ -3276,73 +3796,59 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
     let mut weak = vec![0, fake.object.as_ptr() as u64];
     let mut implementation = vec![0, weak.as_ptr() as u64, result_implementation_field];
     fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
+    fake.object[9] = 0x1234;
     fake.object[10] = implementation.as_ptr() as u64;
-    let target = NativeCallTarget {
-        function: CellId::from_address(function.as_ptr() as u64),
-        realm: CellId::from_address(crate::builder::tests::inlining::REALM),
-        entry: core::num::NonZeroU64::new(fake_native_getter as *const () as u64),
-        direct_getter: Some(DirectGetterFields {
-            wrapper_implementation: 80,
-            implementation_value: if compressed_field { 20 } else { 16 },
-            implementation_value_is_compressed: compressed_field,
+    let fields = DirectGetter {
+        wrapper_implementation: 80,
+        class: crate::snapshot::DirectGetterClass {
+            host: 0x1234,
+            ..Default::default()
+        },
+        field: if compressed_field {
+            DirectGetterField::new(20, FieldKind::CompressedPointer)
+        } else {
+            DirectGetterField::new(16, FieldKind::Pointer)
+        },
+        wrappers: WrapperOffsets {
             main_world_wrapper: 8,
             weak_impl_value: 8,
-        }),
+        },
     };
-    let mut entry = own(PropertyCacheEntryType::GetOwnProperty, fake.shape.as_ptr() as u64, 1);
-    entry.holds_accessor = true;
-    entry.accessor_function = Some(AccessorFunctionSnapshot {
-        function: target.function,
-        intrinsic: None,
-        inline_executable: None,
-        cached_value_offset: None,
-        native: Some(target),
-    });
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetById {
-                dst: r(5),
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                cache: 1,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
-    let get = |fake: &FakeCachedObject| {
-        let (result, _) = run_program_with_snapshot(
-            &program,
-            &[fake.value()],
-            |snapshot| {
-                snapshot.executables[0].property_caches =
-                    add_caches(snapshot, &[cache(Vec::new()), cache(vec![entry])]);
-            },
-            |machine| machine.frame[4] = fake.executable.as_ptr() as u64,
+    let get = |fake: &FakeCachedObject, exit| {
+        read_direct_getter(fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
+    };
+    let check = |fake: &FakeCachedObject, expected| {
+        assert_eq!(get(fake, None), expected);
+        assert_eq!(
+            get(fake, Some(crate::code::ExitKind::SlowPath)),
+            if expected == EXITED {
+                NATIVE_GETTER_RESULT
+            } else {
+                expected
+            }
         );
-        assert_eq!(result.status, RETURNED);
-        result.value
     };
-    assert_eq!(get(&fake), object_value(&result));
+    check(&fake, object_value(&result));
     implementation[2] = 0;
-    assert_eq!(get(&fake), value::NULL);
+    check(&fake, value::NULL);
     implementation[2] = result_implementation_field;
 
-    // The getter runs for a global object (which it returns as its window
+    // The load exits (and the recompiled code calls the getter) for a
+    // global object (which the getter returns as its window
     // proxy), an implementation without a main world wrapper, a receiver
     // that is not its implementation's main world wrapper, and an object
     // that is no platform object.
     result[1] = u64::from(FLAG_IS_GLOBAL_OBJECT);
-    assert_eq!(get(&fake), NATIVE_GETTER_RESULT);
+    check(&fake, EXITED);
     result[1] = 0;
     result_weak[1] = 0;
-    assert_eq!(get(&fake), NATIVE_GETTER_RESULT);
+    check(&fake, EXITED);
     result_weak[1] = result.as_ptr() as u64;
     weak[1] = 0x8000;
-    assert_eq!(get(&fake), NATIVE_GETTER_RESULT);
+    check(&fake, EXITED);
     weak[1] = fake.object.as_ptr() as u64;
     fake.object[1] = 0;
-    assert_eq!(get(&fake), NATIVE_GETTER_RESULT);
+    check(&fake, EXITED);
     std::hint::black_box((&function, &accessor, &result, &result_weak, &weak, &implementation));
 }
 
@@ -3416,9 +3922,10 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         &program,
         &[fake.value(), value::int32(42)],
         |snapshot| {
+            snapshot.executables[0].property_caches_address = fake.caches.as_ptr() as u64;
             snapshot.executables[0].property_caches = add_caches(snapshot, &[cache(Vec::new()), cache(vec![entry])]);
         },
-        |machine| machine.frame[4] = fake.executable.as_ptr() as u64,
+        |_| {},
     );
     assert_eq!(result.status, RETURNED);
     assert_eq!(machine.vm[VM_SLOW_PUTS_WORD], 0);
@@ -4123,26 +4630,18 @@ fn strict_equality_of_strings_by_length_and_short_storage() {
     assert_eq!(equals(fake_string_of_length(3, 0), short(b"abc")), MARKER);
 }
 
-/// `u64_hash()` of the runtime: the MurmurHash3 64-bit finalizer.
-fn murmur3_finalizer(mut key: u64) -> u64 {
-    key ^= key >> 33;
-    key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    key ^= key >> 33;
-    key = key.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    key ^= key >> 33;
-    key
-}
-
 #[test]
 fn short_string_concatenations_through_the_fly_string_cache() {
+    const MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
+    let index = |word: u64| (word.wrapping_mul(MULTIPLIER) >> 54) as usize;
     let cache: &'static mut [u64; 1024] = Box::leak(Box::new([0; 1024]));
     let cache_address = cache.as_ptr() as u64;
     let ab = short_string_word(b"ab");
     let cached = fake_string_of_length(2, ab);
-    cache[(murmur3_finalizer(ab) & 1023) as usize] = cached & ((1 << 48) - 1);
+    cache[index(ab)] = cached & ((1 << 48) - 1);
     let a7 = short_string_word(b"a7");
     let cached_a7 = fake_string_of_length(2, a7);
-    cache[(murmur3_finalizer(a7) & 1023) as usize] = cached_a7 & ((1 << 48) - 1);
+    cache[index(a7)] = cached_a7 & ((1 << 48) - 1);
     // The VM's strings of the integers below 10: only 7 has one.
     let numbers: &'static mut [u64; 10] = Box::leak(Box::new([0; 10]));
     numbers[7] = fake_string_of_length(1, short_string_word(b"7")) & ((1 << 48) - 1);
@@ -4151,7 +4650,7 @@ fn short_string_concatenations_through_the_fly_string_cache() {
     // integer and its string: only 1000 has one, in the entry of 1004 too.
     let a1000 = short_string_word(b"a1000");
     let cached_a1000 = fake_string_of_length(5, a1000);
-    cache[(murmur3_finalizer(a1000) & 1023) as usize] = cached_a1000 & ((1 << 48) - 1);
+    cache[index(a1000)] = cached_a1000 & ((1 << 48) - 1);
     let large_numbers: &'static mut [[u64; 2]; 4] = Box::leak(Box::new([[0; 2]; 4]));
     large_numbers[0] = [
         1000,
@@ -4184,10 +4683,12 @@ fn short_string_concatenations_through_the_fly_string_cache() {
                     rhs_offset: 36,
                     length_offset: 16,
                     min_length: 8,
+                    max_length: (1 << 30) - 2,
                     slow_path: 0,
                 };
                 snapshot.runtime.layout.fly_string_cache = cache_address;
-                snapshot.runtime.layout.fly_string_cache_mask = 1023;
+                snapshot.runtime.layout.fly_string_hash_multiplier = MULTIPLIER;
+                snapshot.runtime.layout.fly_string_hash_shift = 54;
                 snapshot.runtime.layout.numeric_string_cache = numbers_address;
                 snapshot.runtime.layout.numeric_string_cache_size = 10;
                 snapshot.runtime.layout.large_numeric_string_cache = large_numbers_address;
@@ -4269,17 +4770,24 @@ fn typeof_of_every_kind_of_value() {
     assert_eq!(type_of(fake_function(None)), strings.function);
 }
 
+fn keyed_cache_index(shape: u64, name: u64) -> usize {
+    let mixed = (shape ^ name ^ (name >> 32)) as u32;
+    (mixed.wrapping_mul(0x9e37_79b9) >> 21) as usize
+}
+
 #[test]
-fn get_by_value_through_the_vm_keyed_lookup_cache() {
+fn named_and_keyed_loads_through_the_vm_keyed_lookup_cache() {
     const ENTRY_WORDS: usize = 8;
-    const NAME: u64 = 0x5001;
+    const NAME: u64 = 0x1234_5678_0000_5001;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
     // The access's own cache has nothing.
     fake.caches[1] = 0;
-    let mut cache = vec![0u64; ENTRY_WORDS << 11];
+    let mut storage = vec![0u64; (ENTRY_WORDS << 11) + 16];
+    let start = storage.as_ptr().align_offset(128);
+    let cache = &mut storage[start..];
     fake.keyed_lookup_cache.set(cache.as_ptr() as u64);
     let shape = fake.shape.as_ptr() as u64;
-    let index = ((shape as u32 ^ NAME as u32).wrapping_mul(0x9e37_79b9) >> 21) as usize;
+    let index = keyed_cache_index(shape, NAME);
     let (key, other_key) = (FakeKeyString::new(NAME), FakeKeyString::new(0x6001));
     let get = |fake: &FakeCachedObject, key: u64| {
         let (result, _) = fake.run(
@@ -4303,6 +4811,23 @@ fn get_by_value_through_the_vm_keyed_lookup_cache() {
     entry[2] = shape;
     entry[5] = NAME;
     assert_eq!(get(&fake, key.value()), value::int32(11));
+    // A named load that misses both megamorphic tables must find the same VM entry.
+    let tables = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
+    fake.caches[1] = tables.as_ptr() as u64 | 2;
+    fake.megamorphic_in_snapshot.set(true);
+    fake.property_key_name = NAME;
+    assert_eq!(fake.get(fake.value()), value::int32(11));
+    // A colliding lookup displaced the entry to the other slot.
+    let other = (index ^ 1) * ENTRY_WORDS;
+    let primary = index * ENTRY_WORDS;
+    for word in 0..ENTRY_WORDS {
+        cache.swap(primary + word, other + word);
+    }
+    assert_eq!(fake.get(fake.value()), value::int32(11));
+    assert_eq!(get(&fake, key.value()), value::int32(11));
+    let index = index ^ 1;
+    fake.megamorphic_in_snapshot.set(false);
+    fake.caches[1] = 0;
     // Other names, keys that are not strings, other generations and other
     // kinds of entries miss.
     assert_eq!(get(&fake, other_key.value()), MARKER);
@@ -4318,14 +4843,16 @@ fn get_by_value_through_the_vm_keyed_lookup_cache() {
 #[test]
 fn put_by_value_through_the_vm_keyed_store_cache() {
     const ENTRY_WORDS: usize = 8;
-    const NAME: u64 = 0x5001;
+    const NAME: u64 = 0x1234_5678_0000_5001;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
     // The access's own cache has nothing.
     fake.caches[1] = 0;
-    let mut cache = vec![0u64; ENTRY_WORDS << 11];
+    let mut storage = vec![0u64; (ENTRY_WORDS << 11) + 16];
+    let start = storage.as_ptr().align_offset(128);
+    let cache = &mut storage[start..];
     fake.keyed_store_cache.set(cache.as_ptr() as u64);
     let shape = fake.shape.as_ptr() as u64;
-    let index = ((shape as u32 ^ NAME as u32).wrapping_mul(0x9e37_79b9) >> 21) as usize;
+    let index = keyed_cache_index(shape, NAME);
     let (key, other_key) = (FakeKeyString::new(NAME), FakeKeyString::new(0x6001));
     // Returns how often the slow path ran.
     let put = |fake: &FakeCachedObject, key: u64, value: u64| {
@@ -4347,6 +4874,9 @@ fn put_by_value_through_the_vm_keyed_store_cache() {
     assert_eq!(fake.properties[2], value::int32(11));
     // A writable own data property of the shape, with the shape's
     // dictionary generation.
+    // Put the matching entry in the second slot with the same name on a different shape in the first.
+    cache[index * ENTRY_WORDS + 5] = NAME;
+    let index = index ^ 1;
     let entry = &mut cache[index * ENTRY_WORDS..(index + 1) * ENTRY_WORDS];
     entry[0] = 2 | 1 << 32;
     entry[1] = 5;
@@ -4742,6 +5272,7 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
                     rhs_offset: 36,
                     length_offset: 16,
                     min_length: 8,
+                    max_length: (1 << 30) - 2,
                     slow_path: fake_create_rope_string as *const () as u64,
                 };
                 let allocation = &mut snapshot.runtime.object_allocation;
@@ -4842,6 +5373,7 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
                     rhs_offset: 36,
                     length_offset: 16,
                     min_length: 8,
+                    max_length: (1 << 30) - 2,
                     slow_path: fake_create_rope_string as *const () as u64,
                 };
                 snapshot.runtime.layout.key_concatenation_cache = cache.as_ptr() as u64;
@@ -4892,9 +5424,13 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
         assert_eq!(result, rope);
     }
 
-    // Short strings never come from this cache.
+    // Short strings never come from the key cache. With no fly string
+    // cache, the runtime makes them directly.
     let (short_lhs, short_rhs) = (fake_string_of_length(3, 0), fake_string_of_length(4, 0));
     let entry = 4 * index(short_lhs, short_rhs);
     cache[entry..entry + 3].copy_from_slice(&[short_lhs, short_rhs, remembered]);
-    assert_eq!(concatenate(&cache, short_lhs, short_rhs, true).0, MARKER);
+    let from_runtime = u64::from(STRING_TAG) << 48 | ROPE_FROM_RUNTIME;
+    for key in [false, true] {
+        assert_eq!(concatenate(&cache, short_lhs, short_rhs, key).0, from_runtime);
+    }
 }

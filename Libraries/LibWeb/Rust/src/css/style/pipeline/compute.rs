@@ -623,6 +623,7 @@ impl RetainedState {
             substitution_reads,
             custom_property_reads,
             reads_unnamed_custom_properties,
+            undeclared_by_revert,
         } = reads;
         // Both longhands of a logical pair take their value from the one declared with higher
         // priority, so where the alias's physical counterpart is declared as well, the alias's
@@ -931,7 +932,10 @@ impl RetainedState {
                 unreachable!("the style engine answers every row");
             }
             let author_disables_native_appearance = !appearance_is_none(&writer)
-                && crate::css::style_compute::has_author_value_disabling_native_appearance(&store.view(self));
+                && crate::css::style_compute::has_author_value_disabling_native_appearance(
+                    &store.view(self),
+                    &undeclared_by_revert,
+                );
             (length, Some(font), author_disables_native_appearance)
         } else {
             // https://drafts.csswg.org/css-fonts/#font-size-prop
@@ -1011,7 +1015,17 @@ impl RetainedState {
                 });
             (length, font, author_disables_native_appearance)
         };
-        writer.set_native_appearance_disabled(author_disables_native_appearance);
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+        // A select's appearance in the devolved state, as well as its appearance when the computed value of its
+        // 'appearance' property is 'menulist-button', is that of a drop-down box.
+        let is_menulist_button_select = !is_pseudo_element
+            && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0
+            && matches!(
+                writer.get(prop::APPEARANCE).map(RetainedStyleValueData::data),
+                Some(StyleValueData::Keyword { keyword })
+                    if *keyword == crate::css::style_compute::keyword::MENULIST_BUTTON
+            );
+        writer.set_native_appearance_disabled(author_disables_native_appearance || is_menulist_button_select);
         // https://html.spec.whatwg.org/multipage/rendering.html#margin-collapsing-quirks
         // Layout ignores some margins the user agent's style sheet sets where they collapse into the start or end of
         // a quirks-mode body or table cell, so it reads which margins those are. Only a quirks-mode document
@@ -1067,11 +1081,17 @@ impl RetainedState {
             view.dependency_flags & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE != 0
         });
         let display_is_none = crate::css::style_compute::display_of(values.value(prop::DISPLAY)).is_none();
-        let facts = super::pipeline::RecordFacts::of_values(
+        let mut facts = super::pipeline::RecordFacts::of_values(
             |property| values.value(property),
             dependency_flags,
             parent_in_display_none_subtree || display_is_none,
         );
+        // https://drafts.csswg.org/css-display-3/#transformations
+        // If an inline box (inline flow) is inlinified, it recursively inlinifies all of its in-flow children, so that
+        // no block-level descendants break up the inline formatting context in which it participates.
+        if box_type_input.parent_inlinifies {
+            facts.set_in_ruby_context();
+        }
         // Every group but the font group builds from the element's group values.
         let group_values = crate::css::table_group_builder::LonghandSource::Values {
             values: &values,
@@ -1171,19 +1191,27 @@ impl RetainedState {
                     }
                     None => {
                         // SAFETY: The parent payloads are live for the parent's record.
-                        let payload = unsafe {
-                            crate::css::table_group_builder::assemble_group_from_source(
-                                &group_values,
-                                group,
-                                font.as_ref(),
-                                crate::css::computed_values::GroupShares::new(
-                                    &self.process_style.default_groups,
+                        let parent = crate::css::computed_values::GroupShares::new(
+                            &self.process_style.default_groups,
+                            group,
+                            unsafe { crate::css::computed_values::GroupPayloadRef::new(group, parent_payload) },
+                        );
+                        let payload = if group == group_index::SVG_RESET
+                            && let Some(built) = values.svg_reset_with_geometry(initial.group_seed())
+                        {
+                            crate::css::computed_values::build_svg_reset_group_payload(group, built, parent)
+                        } else {
+                            // SAFETY: The parent payloads are live for the parent's record.
+                            unsafe {
+                                crate::css::table_group_builder::assemble_group_from_source(
+                                    &group_values,
                                     group,
-                                    crate::css::computed_values::GroupPayloadRef::new(group, parent_payload),
-                                ),
-                                color_inputs,
-                                &length,
-                            )
+                                    font.as_ref(),
+                                    parent,
+                                    color_inputs,
+                                    &length,
+                                )
+                            }
                         };
                         assembled.extend(key);
                         payload
@@ -1508,8 +1536,9 @@ impl RetainedState {
                     .append(&mut classified.reads.custom_properties);
                 decided.reads.reads_unnamed_custom_properties |= classified.reads.unnamed_custom_properties;
                 decided.reads.substitution_reads |= classified.reads.substitution;
-                let Some(operator @ (CascadeOperator::Revert | CascadeOperator::RevertLayer)) =
-                    classified.cascade_operator()
+                let Some(
+                    operator @ (CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule),
+                ) = classified.cascade_operator()
                 else {
                     break Some(classified);
                 };
@@ -1519,7 +1548,7 @@ impl RetainedState {
                 ));
                 // What the property rolls back to is decided by declarations the winners do not name.
                 decided.reads.element_dependent = true;
-                match cascade.winner_below(target_property, counterpart, &reverted) {
+                match cascade.winner_below(target_property, counterpart, &mut reverted) {
                     Some((lower_priority, lower)) => (priority, winner) = (Some(lower_priority), lower),
                     // Nothing below declares the property, which is undeclared and computes as the
                     // element's seed holds it.
@@ -1535,9 +1564,10 @@ impl RetainedState {
                              ..
                          }| {
                             counterpart == Some(other)
-                                && reverted[0]
-                                    .0
-                                    .reverts_past(reverted[0].1, &cascade.priority_of(other_source, other_important))
+                                && reverted.iter().any(|(reverting, operator)| {
+                                    reverting
+                                        .reverts_past(*operator, &cascade.priority_of(other_source, other_important))
+                                })
                         },
                     ) =>
                     {
@@ -1545,6 +1575,7 @@ impl RetainedState {
                     }
                     None => {
                         // The revert decides in its own place.
+                        decided.reads.undeclared_by_revert.push(target_property);
                         winner = winners[position];
                         priority = None;
                         break Some(ClassifiedWinner {
@@ -1607,7 +1638,7 @@ impl RetainedState {
             let rolled_back = priority.map(|priority| RolledBack {
                 place: (priority, winner.index),
                 revert: (reverted[0].0, winners[position].index),
-                operator: reverted[0].1,
+                reverts: reverted.clone(),
             });
             rolled_below |= rolled_back.is_some();
             resolved.push((winner, classified, rolled_back));
@@ -1639,7 +1670,10 @@ impl RetainedState {
                         !rolled
                             && logical_counterpart(places[position].0, flow.0, flow.1) == Some(property)
                             && rolled_back.revert > counterpart
-                            && rolled_back.revert.0.reverts_past(rolled_back.operator, &counterpart.0)
+                            && rolled_back
+                                .reverts
+                                .iter()
+                                .any(|(reverting, operator)| reverting.reverts_past(*operator, &counterpart.0))
                     }) =>
                 {
                     rolled_back.revert
@@ -2442,6 +2476,9 @@ struct ElementWinnerReads {
     /// The custom properties the winners substitute, and whether one may read others.
     custom_property_reads: Vec<std::sync::Arc<[u16]>>,
     reads_unnamed_custom_properties: bool,
+    /// The longhands a revert rolled back past every declaration of them and their counterpart, which compute as
+    /// `unset` in the revert's place but have no cascaded value.
+    undeclared_by_revert: smallvec::SmallVec<[u16; 2]>,
 }
 
 /// What a CSS-wide keyword computes from.
@@ -2633,7 +2670,7 @@ impl ClassifiedWinner<'_> {
     fn rolls_back(&self) -> bool {
         matches!(
             self.cascade_operator(),
-            Some(CascadeOperator::Revert | CascadeOperator::RevertLayer)
+            Some(CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule)
         )
     }
 
@@ -2783,12 +2820,13 @@ pub(in crate::css::style) trait CascadeBelow {
     fn priority_of(&self, source: WinnerSource, important: bool) -> CascadePriority;
 
     /// The highest declaration of `property` or its mapped counterpart that none of the reverting declarations,
-    /// at their priorities with the keywords they substituted to, roll back past, with its priority.
+    /// at their priorities with the keywords they substituted to, roll back past, with its priority. The reverting
+    /// declarations the lookup meets on the way are added to `reverted`.
     fn winner_below(
         &self,
         property: u16,
         counterpart: Option<u16>,
-        reverted: &[(CascadePriority, CascadeOperator)],
+        reverted: &mut smallvec::SmallVec<[(CascadePriority, CascadeOperator); 2]>,
     ) -> Option<(CascadePriority, Winner)>;
 
     /// The own declarations of an element no rule reaches, which its winners name in place of
@@ -2823,7 +2861,9 @@ impl ResolvedWinnerValue<'_> {
 struct RolledBack {
     place: (CascadePriority, usize),
     revert: (CascadePriority, usize),
-    operator: CascadeOperator,
+    /// Every revert the property rolled back below, from the winner's down, as the counterpart may be rolled back past
+    /// by one below the winner's.
+    reverts: smallvec::SmallVec<[(CascadePriority, CascadeOperator); 2]>,
 }
 
 /// The logical or physical counterpart of `property` in the element's resolved writing mode and direction.
@@ -2988,6 +3028,7 @@ fn font_group_carries_longhand(property: u16) -> bool {
             prop::FONT_FEATURE_SETTINGS
                 | prop::FONT_KERNING
                 | prop::FONT_LANGUAGE_OVERRIDE
+                | prop::FONT_PALETTE
                 | prop::FONT_VARIANT_ALTERNATES
                 | prop::FONT_VARIANT_CAPS
                 | prop::FONT_VARIANT_EAST_ASIAN

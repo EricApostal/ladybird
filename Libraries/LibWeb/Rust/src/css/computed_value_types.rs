@@ -440,6 +440,8 @@ pub struct InheritedListTableValues {
     pub quotes: ComputedStyleValueHandle,
     pub border_spacing_horizontal: i32,
     pub border_spacing_vertical: i32,
+    pub ruby_align: u8,
+    pub ruby_position: u8,
 }
 
 /// One physical overflow-clip-margin side.
@@ -1089,7 +1091,7 @@ pub struct ComputedFilter {
     pub operations: RetainedComputedFilterOperationList,
 }
 
-/// Layout-compatible with CSS::ShadowData.
+/// One computed shadow layer, whose color may be `currentcolor`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ComputedShadow {

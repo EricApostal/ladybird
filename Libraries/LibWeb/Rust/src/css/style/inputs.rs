@@ -30,12 +30,14 @@ pub enum ReplacedContentInput {
     TextArea { cols: u32, rows: u32 },
     /// An `<input>`'s preferred character count and whether its type makes it a text entry widget.
     /// Number inputs with a range-derived or explicit count reserve space for their stepper too. A file input with
-    /// at most one selected file elides the text that doesn't fit in the middle of its line.
+    /// at most one selected file elides the text that doesn't fit in the middle of its line. A date and time input is
+    /// as wide as its fields.
     Input {
         size: u32,
         is_text_entry: bool,
         include_number_stepper: bool,
         applies_middle_ellipsis: bool,
+        is_sized_by_its_fields: bool,
     },
     /// An `<input>` in the Range state, a slider.
     RangeInput,
@@ -79,6 +81,7 @@ impl ReplacedContentInput {
                 is_text_entry: kind == Kind::TextEntryInput as u8,
                 include_number_stepper: values[1] != 0,
                 applies_middle_ellipsis: values[2] != 0,
+                is_sized_by_its_fields: values[3] != 0,
             },
             kind if kind == Kind::RangeInput as u8 => Self::RangeInput,
             kind if kind == Kind::Canvas as u8 => Self::Canvas {
@@ -429,7 +432,11 @@ impl RetainedState {
             }
         }
         match self.atoms.raw_identities_of(name_atoms) {
-            Some(raws) => resolved.names.extend(raws),
+            Some(raws) => {
+                resolved.names.extend(raws);
+                resolved.names.sort_unstable();
+                resolved.names.dedup();
+            }
             None => resolved.reached_by_any_arrival = true,
         }
         self.relational_arrival_keys = Arc::new(resolved);
@@ -1667,10 +1674,16 @@ impl StyleEngine {
         self.retained.process_style = process;
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::with_process_style(&Arc::default())
+    }
+
+    /// Start with the process's atoms and default groups so each document can use them from the outset.
+    #[must_use]
+    pub(crate) fn with_process_style(process_style: &Arc<super::ProcessStyle>) -> Self {
         let tree = HostTree::new();
-        let process_style = Arc::<super::ProcessStyle>::default();
         Self {
             retained: RetainedState {
                 counters: Counters::new(),
@@ -1679,7 +1692,7 @@ impl StyleEngine {
                 tree,
                 deepest_element: Arc::default(),
                 rules: crate::fork::ForkShared::new(RuleStore::new()),
-                process_style: Arc::clone(&process_style),
+                process_style: Arc::clone(process_style),
                 declaration_block_version: Arc::new(std::sync::atomic::AtomicU32::new(1)),
 
                 document_style_computation_inputs: Default::default(),
@@ -1718,6 +1731,7 @@ impl StyleEngine {
                 html_element_namespace: StyleAtomID::NONE,
                 sibling_positions: crate::fork::ForkReset::default(),
                 containers_counted_by_style_queries: Default::default(),
+                containers_whose_attributes_style_queries_read: Default::default(),
                 live_style: None,
                 live_style_may_start: crate::fork::ForkReset::original(),
                 live_counters: Default::default(),
@@ -2622,6 +2636,8 @@ impl RetainedState {
             sibling_positions: _,
             // Too many only walk more, and an element's identity is used again.
             containers_counted_by_style_queries: _,
+            // Too many only restyle more, and an element's identity is used again.
+            containers_whose_attributes_style_queries_read: _,
             // Dropped in `forget_departed_elements` when a relation holds a departed element.
             // Scratch of one transaction.
             // Not keyed by style node.

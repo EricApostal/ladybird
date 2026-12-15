@@ -271,15 +271,17 @@ pub enum SimpleMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharRanges {
     ranges: Vec<CharRange>,
-    ascii: [u64; 2],
+    // The low nibble selects a byte and the high nibble selects a bit in that byte.
+    // This lets a byte shuffle look up sixteen characters at once.
+    ascii: [u8; 16],
 }
 
 impl CharRanges {
     pub fn new(ranges: Vec<CharRange>) -> Self {
-        let mut ascii = [0u64; 2];
+        let mut ascii = [0u8; 16];
         for range in &ranges {
             for code_point in range.start..=range.end.min(0x7F) {
-                ascii[(code_point / 64) as usize] |= 1 << (code_point % 64);
+                ascii[(code_point % 16) as usize] |= 1 << (code_point / 16);
             }
         }
         Self { ranges, ascii }
@@ -289,9 +291,64 @@ impl CharRanges {
     #[inline(always)]
     pub fn contains(&self, code_point: u32) -> bool {
         if code_point < 0x80 {
-            return self.ascii[(code_point / 64) as usize] & (1 << (code_point % 64)) != 0;
+            return self.ascii[(code_point % 16) as usize] & (1 << (code_point / 16)) != 0;
         }
         crate::vm::char_in_ranges(code_point, &self.ranges)
+    }
+
+    /// The first code unit that matches the class. In an ASCII class, non-ASCII units can
+    /// only match when the class is negated, so they never need a search through the ranges.
+    #[inline(always)]
+    pub(crate) fn find<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
+        if self.last().is_none_or(|range| range.end < 128) {
+            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+            if units.len() >= 16 {
+                return self.find_ascii(units, negated);
+            }
+            return units.iter().position(|&unit| {
+                let code_point = u32::from(unit.into());
+                (code_point < 128 && self.contains(code_point)) != negated
+            });
+        }
+        units
+            .iter()
+            .position(|&unit| self.contains(u32::from(unit.into())) != negated)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    fn find_ascii<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
+        use core::arch::x86_64::*;
+
+        debug_assert!(self.last().is_none_or(|range| range.end < 128));
+        let last = units.len().checked_sub(16)?;
+        // SAFETY: SSSE3 is enabled. The bitmap and `bytes` each hold 16 bytes.
+        // `offset` never exceeds `last`, so there are at least 16 code units to read,
+        // with the same alignment as [T; 16]. The last block can overlap its predecessor.
+        unsafe {
+            let table = _mm_loadu_si128(self.ascii.as_ptr().cast());
+            let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+            let mut offset = 0;
+            loop {
+                // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
+                let block = units.as_ptr().add(offset).cast::<[T; 16]>().read();
+                let bytes = block.map(|unit| unit.into().min(0xff) as u8);
+                let input = _mm_loadu_si128(bytes.as_ptr().cast());
+                // PSHUFB yields zero for a non-ASCII byte, which is outside this class.
+                let masks = _mm_shuffle_epi8(table, input);
+                let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
+                let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
+                let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
+                let matches = if negated { absent } else { !absent };
+                if matches != 0 {
+                    return Some(offset + matches.trailing_zeros() as usize);
+                }
+                if offset == last {
+                    return None;
+                }
+                offset = (offset + 16).min(last);
+            }
+        }
     }
 
     pub fn into_vec(self) -> Vec<CharRange> {

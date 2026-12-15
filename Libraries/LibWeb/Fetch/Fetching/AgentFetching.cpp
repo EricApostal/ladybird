@@ -13,6 +13,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/ImmutableBytes.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
 #include <LibFetch/Fetch/Engine/FetchByteChannel.h>
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
@@ -26,7 +27,6 @@
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/CORS.h>
-#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
@@ -36,15 +36,13 @@
 #include <LibHTTP/Cache/MemoryCache.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/Method.h>
-#include <LibMedia/ContainerID.h>
-#include <LibMedia/DemuxerRegistry.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
@@ -58,21 +56,21 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/SupportedImageTypes.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/MediaClient/RustFFI.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HighResolutionTime/Clocks.h>
@@ -85,6 +83,21 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/fetch/fetching.rs.
 void* web_fetch_response_body_stream_for_consumer(Streams::ReadableStream* stream, GC::Function<void()>* process_response_end_of_body);
+void web_fetch_process_response_consume_body(GC::Cell& process_response_consume_body, Infrastructure::ResponseView&, bool is_failure, Core::ImmutableBytes const* body_bytes);
+
+// Called by Bindings/Rust/src/fetch/fetching.rs.
+Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject&, Infrastructure::Request&, Engine::BodyIntent, GC::Cell* process_response_consume_body, bool use_parallel_queue);
+
+// Defined in Bindings/Rust/src/html/preload_entry.rs.
+bool web_html_consume_a_preloaded_resource(DOM::Document&, Infrastructure::Request*, GC::Cell& on_response_available, bool consumer_is_sync_xhr, bool& preload_reports_timing);
+
+// Called by Bindings/Rust/src/html/preload_entry.rs.
+void web_fetch_call_on_preloaded_response_available(GC::Function<void(RefPtr<Infrastructure::Response>)>& on_response_available, Infrastructure::Response* response);
+}
+
+void web_fetch_call_on_preloaded_response_available(GC::Function<void(RefPtr<Infrastructure::Response>)>& on_response_available, Infrastructure::Response* response)
+{
+    on_response_available.function()(response);
 }
 
 // The view of the body of response, for the document that loads it, which takes the channel the body's bytes arrive
@@ -117,6 +130,22 @@ GC::Ref<Infrastructure::FetchController> fetch(HTML::EnvironmentSettingsObject& 
 GC::Ref<Infrastructure::FetchController> fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, GC::Ref<CreateBodyStreamSteps> create_body_stream_steps)
 {
     return fetch_with_body_streams(settings_object, request, algorithms, UseParallelQueue::No, CreateResponseBodyTransferLease::No, create_body_stream_steps);
+}
+
+GC::Ref<ProcessResponseConsumeBodyFunction> create_process_response_consume_body(GC::Cell& steps)
+{
+    return GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { steps }), [](GC::Ref<GC::Cell>& steps, GC::Ref<Infrastructure::ResponseView> response, Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
+        auto is_failure = body_bytes.has<Infrastructure::FetchAlgorithms::ConsumeBodyFailureTag>();
+        web_fetch_process_response_consume_body(steps, response, is_failure, body_bytes.get_pointer<Core::ImmutableBytes>());
+    });
+}
+
+Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Engine::BodyIntent body_intent, GC::Cell* process_response_consume_body, bool use_parallel_queue)
+{
+    Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { body_intent };
+    if (process_response_consume_body)
+        fetch_algorithms_input.process_response_consume_body = create_process_response_consume_body(*process_response_consume_body);
+    return fetch(settings_object, request, Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), use_parallel_queue ? UseParallelQueue::Yes : UseParallelQueue::No).ptr();
 }
 
 // https://fetch.spec.whatwg.org/#concept-fetch
@@ -199,7 +228,7 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
     // AD-HOC: The blob URL entry of request’s URL is resolved here, when the fetch starts, so that scheme fetch needs no
     //         page. It is the entry of request’s current URL there, since no redirect leads to a blob URL.
     if (request.url().scheme() == "blob"sv) {
-        auto& page = Bindings::principal_host_defined_page(settings_object.realm());
+        auto& page = settings_object.page();
         auto blob_url_entry = FileAPI::blob_url_entry_in_the_user_agent_store(page, request.url());
         fetch_params->set_blob_url_entry(move(blob_url_entry));
     }
@@ -249,15 +278,11 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
         //    window, given request’s URL, request’s destination, request’s mode, request’s credentials mode,
         //    request’s integrity metadata, and onPreloadedResponseAvailable.
         bool preload_reports_timing = false;
-        auto found_preloaded_resource = HTML::consume_a_preloaded_resource(
-            *client_window,
-            request.url(),
-            request.destination(),
-            request.mode(),
-            request.credentials_mode(),
-            request.integrity_metadata(),
+        auto found_preloaded_resource = web_html_consume_a_preloaded_resource(
+            client_window->associated_document(),
+            &NonnullRefPtr { request }.leak_ref(),
             on_preloaded_response_available,
-            fetch_params->control_block().body_intent(),
+            fetch_params->control_block().body_intent() == Engine::BodyIntent::SyncAccumulate,
             preload_reports_timing);
         controller->set_preload_reports_timing(preload_reports_timing);
 
@@ -431,12 +456,13 @@ static bool is_supported_by_the_user_agent(MimeSniff::MimeType const& mime_type)
 {
     if (mime_type.is_html() || mime_type.essence().is_one_of("text/css"sv, "text/plain"sv, "text/vtt"sv))
         return true;
-    if (mime_type.is_image())
-        return HTML::is_supported_image_type(Utf16String::from_utf8(mime_type.essence()));
-    if (mime_type.is_audio_or_video()) {
-        auto container = Media::container_mime_type_from_mime_type(mime_type.type(), mime_type.subtype());
-        return container.has_value() && Media::is_supported_file_container(*container);
+    if (mime_type.is_image()) {
+        // NB: The essence of a MIME type is ASCII, so its bytes are its Latin-1 code units.
+        auto essence = mime_type.essence().bytes();
+        return DOM::RustFFI::rust_html_is_supported_image_type(essence.data(), nullptr, essence.size());
     }
+    if (mime_type.is_audio_or_video())
+        return MediaClient::RustFFI::media_client_is_supported_file_container(mime_type.type().bytes(), mime_type.subtype().bytes());
     return false;
 }
 
@@ -803,8 +829,12 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSe
 
     HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
+    // Every document reads the whole body of its navigation response, so holding that body back saves no memory. It
+    // only makes the rest of the body wait until the document gets to read the start of it.
+    static constexpr Engine::FetchByteChannel::Watermarks navigation_body_watermarks { .low = 4 * MiB, .high = 16 * MiB };
+
     // No bytes are delivered until the document is created.
-    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held);
+    auto body_pump = NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, navigation_body_watermarks);
     body_pump->set_response(response);
 
     auto network_transport = Engine::NetworkTransportHandle::create(*request);

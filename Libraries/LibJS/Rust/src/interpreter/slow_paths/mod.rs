@@ -25,6 +25,9 @@ use crate::bytecode::op;
 use crate::bytecode::property_access::Strict;
 use crate::gc::root::{MarkedValues, MarkedVec};
 use crate::layout::value::Value;
+use crate::runtime::error::ErrorKind;
+use crate::runtime::error_types::ErrorType;
+use crate::utf16::Utf16Display;
 use libjs_abi::PutKind;
 use property_access::KeyedSiteCache;
 
@@ -73,6 +76,21 @@ pub(super) fn operand_list<'a>(vm: &'a Vm, is_in_array: bool, values: &'a [Value
         list.push(array.indexed_get(index).expect("a dense array").value);
     }
     OperandList::InArray(list)
+}
+
+/// Throws a new error and hands it to the interpreter.
+#[cold]
+pub(crate) fn throw_error(
+    vm: &Vm,
+    pc: u32,
+    kind: ErrorKind,
+    error_type: ErrorType,
+    arguments: &[&dyn Utf16Display],
+) -> SlowPathControl {
+    match vm.throw_completion::<()>(kind, error_type, arguments) {
+        Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        Ok(()) => unreachable!("throw_completion always throws"),
+    }
 }
 
 /// Whether the code at the bytecode offset `pc` of the running executable is strict.
@@ -755,7 +773,8 @@ impl RuntimeFunctions for Runtime {
         instruction: &op::GetPrivateById,
         values: &mut op::GetPrivateByIdValues,
     ) -> SlowPathControl {
-        property_access::get_private_by_id(vm, pc, instruction, values)
+        let control = property_access::get_private_by_id(vm, pc, instruction, values);
+        feedback::record_cache_value_after(vm, control, instruction.cache, || values.dst)
     }
 
     fn put_private_by_id(
@@ -792,15 +811,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::InitObjectLiteralPropertyValues,
     ) -> SlowPathControl {
         property_access::init_object_literal_property(vm, pc, instruction, values)
-    }
-
-    fn cache_object_shape(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CacheObjectShape,
-        values: &mut op::CacheObjectShapeValues,
-    ) -> SlowPathControl {
-        property_access::cache_object_shape(vm, pc, instruction, values)
     }
 
     fn new_object(vm: &Vm, pc: u32, instruction: &op::NewObject, values: &mut op::NewObjectValues) -> SlowPathControl {
@@ -919,24 +929,6 @@ impl RuntimeFunctions for Runtime {
     }
 
     // Bindings and environments: bindings.rs.
-
-    fn create_mutable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CreateMutableBinding,
-        values: &mut op::CreateMutableBindingValues,
-    ) -> SlowPathControl {
-        bindings::create_mutable_binding(vm, pc, instruction, values)
-    }
-
-    fn create_immutable_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::CreateImmutableBinding,
-        values: &mut op::CreateImmutableBindingValues,
-    ) -> SlowPathControl {
-        bindings::create_immutable_binding(vm, pc, instruction, values)
-    }
 
     fn create_lexical_environment(
         vm: &Vm,
@@ -1104,16 +1096,6 @@ impl RuntimeFunctions for Runtime {
         bindings::initialize_variable_binding(vm, pc, instruction, values)
     }
 
-    fn get_callee_and_this(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::GetCalleeAndThisFromEnvironment,
-        values: &mut op::GetCalleeAndThisFromEnvironmentValues,
-    ) -> SlowPathControl {
-        let control = bindings::get_callee_and_this(vm, pc, instruction, values);
-        feedback::record_value_after(vm, control, instruction.value_feedback, || values.callee)
-    }
-
     fn get_global(vm: &Vm, pc: u32, instruction: &op::GetGlobal, values: &mut op::GetGlobalValues) -> SlowPathControl {
         let control = bindings::get_global(vm, pc, instruction, values);
         feedback::record_value_after(vm, control, instruction.value_feedback, || values.dst)
@@ -1244,24 +1226,6 @@ impl RuntimeFunctions for Runtime {
         bindings::delete_variable(vm, pc, instruction, values)
     }
 
-    fn typeof_binding(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::TypeofBinding,
-        values: &mut op::TypeofBindingValues,
-    ) -> SlowPathControl {
-        bindings::typeof_binding(vm, pc, instruction, values)
-    }
-
-    fn verify_environment_coordinate(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::VerifyEnvironmentCoordinate,
-        values: &mut op::VerifyEnvironmentCoordinateValues,
-    ) -> SlowPathControl {
-        bindings::verify_environment_coordinate(vm, pc, instruction, values)
-    }
-
     // Calls, functions and classes: calls.rs.
 
     fn try_inline_call(
@@ -1370,6 +1334,17 @@ impl RuntimeFunctions for Runtime {
     ) -> SlowPathControl {
         feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
         let control = calls::call_with_argument_array(vm, pc, instruction, values);
+        feedback::record_call_value_after(vm, control, instruction.call_feedback, || values.dst)
+    }
+
+    fn call_with_rest_arguments(
+        vm: &Vm,
+        pc: u32,
+        instruction: &op::CallWithRestArguments,
+        values: &mut op::CallWithRestArgumentsValues,
+    ) -> SlowPathControl {
+        feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+        let control = calls::call_with_rest_arguments(vm, pc, instruction, values);
         feedback::record_call_value_after(vm, control, instruction.call_feedback, || values.dst)
     }
 
@@ -1588,15 +1563,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::IteratorCloseValues,
     ) -> SlowPathControl {
         control::iterator_close_slow_path(vm, pc, instruction, values)
-    }
-
-    fn iterator_next(
-        vm: &Vm,
-        pc: u32,
-        _instruction: &op::IteratorNext,
-        values: &mut op::IteratorNextValues,
-    ) -> SlowPathControl {
-        control::iterator_next_slow_path(vm, pc, values)
     }
 
     fn iterator_step(

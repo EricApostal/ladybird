@@ -212,7 +212,7 @@ impl FunctionConstructor {
             };
 
         // 25. Let proto be ? GetPrototypeFromConstructor(newTarget, fallbackProto).
-        let mut prototype = get_prototype_from_constructor(vm, new_target, fallback_prototype)?;
+        let prototype = get_prototype_from_constructor(vm, new_target, fallback_prototype)?;
 
         // 26. Let env be currentRealm.[[GlobalEnv]].
         let environment = realm.global_environment();
@@ -232,34 +232,14 @@ impl FunctionConstructor {
         // FIXME: Remove the name argument from create() and do this instead.
         // 29. Perform SetFunctionName(F, "anonymous").
 
-        let names = &vm.names;
-
         // 30. If kind is generator, then
-        if kind == FunctionKind::Generator {
-            // a. Let prototype be OrdinaryObjectCreate(%GeneratorFunction.prototype.prototype%).
-            prototype = Object::create_prototype(vm, realm, Some(realm.generator_function_prototype_prototype()));
-
-            // b. Perform ! DefinePropertyOrThrow(F, "prototype", PropertyDescriptor { [[Value]]: prototype, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
-            function.define_direct_property(
-                vm,
-                &names.prototype,
-                Value::from_object(prototype),
-                PropertyAttributes::new(Attribute::WRITABLE),
-            );
-        }
+        //     a. Let prototype be OrdinaryObjectCreate(%GeneratorFunction.prototype.prototype%).
+        //     b. Perform ! DefinePropertyOrThrow(F, "prototype", PropertyDescriptor { [[Value]]: prototype, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
         // 31. Else if kind is asyncGenerator, then
-        else if kind == FunctionKind::AsyncGenerator {
-            // a. Let prototype be OrdinaryObjectCreate(%AsyncGeneratorFunction.prototype.prototype%).
-            prototype = Object::create_prototype(vm, realm, Some(realm.async_generator_function_prototype_prototype()));
+        //     a. Let prototype be OrdinaryObjectCreate(%AsyncGeneratorFunction.prototype.prototype%).
+        //     b. Perform ! DefinePropertyOrThrow(F, "prototype", PropertyDescriptor { [[Value]]: prototype, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
+        // AD-HOC: EcmascriptFunctionObject::initialize performs steps 30 and 31 when creating the function above.
 
-            // b. Perform ! DefinePropertyOrThrow(F, "prototype", PropertyDescriptor { [[Value]]: prototype, [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false }).
-            function.define_direct_property(
-                vm,
-                &names.prototype,
-                Value::from_object(prototype),
-                PropertyAttributes::new(Attribute::WRITABLE),
-            );
-        }
         // 32. Else if kind is normal, perform MakeConstructor(F).
         // NB: Normal functions make their "prototype" property the first time something looks for it (see
         //     EcmascriptFunctionObject::instantiate_lazy_prototype()).
@@ -325,10 +305,9 @@ pub fn compile_dynamic_function(
     kind: FunctionKind,
 ) -> Result<Gc<SharedFunctionInstanceData>, ParserError> {
     let source_code = SourceCode::create(Utf16String::default(), source_text.clone());
-    let description =
-        crate::compile::parse_dynamic_function(&source_code.code(), parameters_string, body_parse_string, kind)
-            .and_then(crate::compile::ParsedDynamicFunction::into_description);
-    let description = match description {
+    let result =
+        crate::compile::parse_dynamic_function(&source_code.code(), parameters_string, body_parse_string, kind);
+    let description = match result {
         Ok(description) => description,
         Err(errors) => {
             let error = errors.first().expect("a failed compilation reports an error");
@@ -340,7 +319,7 @@ pub fn compile_dynamic_function(
         }
     };
 
-    let function_data = SharedFunctionInstanceData::create(vm, &description, description.strict, Some(&source_code));
+    let function_data = SharedFunctionInstanceData::create(vm, &description, false, Some(&source_code));
     function_data.set_source_text_owner(source_text.clone());
     Ok(function_data)
 }

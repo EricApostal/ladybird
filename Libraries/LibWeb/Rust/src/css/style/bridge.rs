@@ -64,7 +64,6 @@ mod native_rules;
 mod records;
 pub(crate) use animations::*;
 pub(crate) use container_effects::*;
-#[cfg(test)]
 pub(crate) use native_rules::*;
 pub(crate) use records::*;
 
@@ -373,6 +372,7 @@ pub enum FontResolutionFeatureInput {
     FontVariantAlternates,
     FontKerning,
     TextRendering,
+    FontPalette,
 }
 
 /// What a resolution request's `font-size-adjust` asks of the resolver.
@@ -392,8 +392,8 @@ pub enum FontSizeAdjustKind {
 }
 
 /// How many values a resolution request names, one per `FontResolutionFeatureInput`.
-pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 11;
-const _: () = assert!(FontResolutionFeatureInput::TextRendering as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
+pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 12;
+const _: () = assert!(FontResolutionFeatureInput::FontPalette as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
 
 /// The bits of `FfiFontResolutionRequest::font_synthesis`.
 pub const FONT_SYNTHESIS_NO_WEIGHT: u8 = 1;
@@ -805,9 +805,13 @@ pub mod element_construction_fact {
     /// The element is a shape, a text or a use element, the elements that can draw a clipPath's clipping path.
     /// https://drafts.fxtf.org/css-masking/#ClipPathElement
     pub const IS_SVG_CLIP_PATH_CONTENT_ELEMENT: u32 = 1 << 14;
+    /// An input whose type makes it a text field, whatever its appearance.
+    pub const IS_TEXT_FIELD: u32 = 1 << 15;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
+    /// A select element that renders as a drop-down box, rather than as a list box.
+    pub const IS_DROP_DOWN_SELECT_ELEMENT: u32 = 1 << 21;
 }
 
 /// Which principal box an element asks for before its computed style has a say. The element's own
@@ -854,6 +858,12 @@ pub enum ElementBoxKind {
 }
 
 impl ElementBoxKind {
+    pub(crate) fn from_raw(raw: u8) -> Self {
+        assert!(raw <= Self::WordBreakOpportunity as u8);
+        // SAFETY: The kinds are numbered from zero without gaps.
+        unsafe { core::mem::transmute::<u8, Self>(raw) }
+    }
+
     /// Whether `appearance: none` suppresses the kind's native widget, leaving the box to the
     /// element's computed display.
     /// https://drafts.csswg.org/css-ui/#appearance-switching
@@ -1541,35 +1551,38 @@ pub unsafe extern "C" fn style_engine_install_host_style_record(
 
 /// The record of the document's own style, whose computed values are `values`, with the flags
 /// and dependency flags its computation settled, which no element holds and which holds the
-/// default groups until [`intern_document_style`] builds its own. Answers one reference to it.
+/// default groups until [`intern_document_style`] builds its own.
 pub(crate) fn document_style_record(
     values: crate::css::computed_values::GroupValues<'_>,
     flags: crate::css::computed_longhand_table::LonghandTableFlags,
     dependency_flags: u8,
     defaults: &crate::css::computed_values::DefaultGroups,
-) -> *const super::pipeline::Record {
-    let record = super::pipeline::Record::from_values(values, flags, dependency_flags, defaults);
-    std::sync::Arc::into_raw(std::sync::Arc::new(record))
+) -> super::pipeline::Record {
+    super::pipeline::Record::from_values(values, flags, dependency_flags, defaults)
 }
 
 /// Builds every style group of the document's own style from the longhands of `record`, which
 /// [`document_style_record`] made, against the used color-scheme and `color` they computed, and
-/// installs the record no element holds. Answers the record.
-///
-/// # Safety
-/// `record` must be a record `document_style_record` made, which the caller holds. `font` must
-/// borrow platform font resources that stay live across the call.
-pub(crate) unsafe fn intern_document_style(
+/// installs the record no element holds, with the font the document's font resolver resolves for it, which a request
+/// it refills notes as `node`'s. Answers the record, or 0 where the document published no font resolver.
+pub(crate) fn intern_document_style(
     engine: &mut StyleEngine,
-    record: *const c_void,
-    font: &crate::css::table_group_builder::FfiFontGroupBuildInputs,
+    record: &super::pipeline::Record,
+    node: StyleNodeID,
     length: &crate::css::style_compute::FfiLengthResolutionContext,
 ) -> u64 {
     use crate::css::table_group_builder::{
         LonghandSource, assemble_group_from_source, assembly_color_inputs_from_source,
     };
-    // SAFETY: Guaranteed by the caller.
-    let record = unsafe { &*record.cast::<super::pipeline::Record>() };
+    let Some(font) = engine.font_group_inputs(
+        super::ViewLonghands::of_record(record),
+        None,
+        node,
+        TreeScopeID::DOCUMENT,
+    ) else {
+        return 0;
+    };
+    let font = &font;
     let source = LonghandSource::Longhands {
         longhands: super::ViewLonghands::of_record(record),
         animated_overlay: None,

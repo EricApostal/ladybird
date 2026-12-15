@@ -48,11 +48,9 @@ struct BlockLevelBoxOutcome {
     is_placed: bool,
     /// The sizes and box sides of the box, in the frame of its containing block.
     cells: used_values::RootInputCells,
-    /// The baselines of the contents of the box, relative to its content box.
-    content_baselines: DerivedBaselines,
     collapses_through: bool,
     is_invisible_for_line_clamp: bool,
-    can_break_inside: bool,
+    has_unbreakable_lines: bool,
     broken_inside: Option<BrokenInside>,
     /// The baselines the box gives its containing block, relative to the containing block's content box.
     baselines_in_containing_block: DerivedBaselines,
@@ -460,11 +458,6 @@ impl FragmentationState {
             last_child_allowing_break_before: None,
         }
     }
-}
-
-struct FloatAvoidanceProbe {
-    opportunity: Option<CssPixels>,
-    content_inline_size: Option<CssPixels>,
 }
 
 /// The sides whose floats the `clear` of a box names, or on which a scan of boxes found floats.
@@ -1445,6 +1438,8 @@ pub(crate) struct BlockFormattingContext<'pass> {
     parent_last_placed_in: Cell<Option<(Node, bool)>>,
     /// The margin states of the block containers whose contents this flow is laying out, the innermost last.
     margin_states: RefCell<Vec<BlockMarginState>>,
+    /// The adjustment for the last box we measured, until any margin state changes.
+    last_margin_adjustment: Cell<Option<(Node, CssPixels)>>,
     /// The outside markers of the list items whose first line box is yet to be laid out.
     outside_marker_line: Cell<Option<OutsideMarkerLine>>,
     /// The block size of the line box that the outside marker of the root creates, where its contents hold no line
@@ -1669,6 +1664,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 .filter(|_| !aligns_content_in_block_axis(&NodeFacts::new(&run.pass, run.box_))),
             block_offset_of_current_block_container: Cell::new(None),
             children_stamp: Cell::new(None),
+            last_margin_adjustment: Cell::new(None),
             margin_states: RefCell::new(vec![BlockMarginState::of_flow_root(run.box_).ignoring_quirky_margins(
                 NodeFacts::new(&run.pass, run.box_).ignores_quirky_margins_at_its_edges(),
             )]),
@@ -1841,8 +1837,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         })
     }
 
+    fn margin_states_mut(&self) -> std::cell::RefMut<'_, Vec<BlockMarginState>> {
+        self.last_margin_adjustment.set(None);
+        self.margin_states.borrow_mut()
+    }
+
     fn margin_state_mut(&self) -> std::cell::RefMut<'_, BlockMarginState> {
-        std::cell::RefMut::map(self.margin_states.borrow_mut(), |states| {
+        std::cell::RefMut::map(self.margin_states_mut(), |states| {
             states
                 .last_mut()
                 .expect("the flow of the run's root has a margin state")
@@ -1850,12 +1851,12 @@ impl<'pass> BlockFormattingContext<'pass> {
     }
 
     fn enter_margin_state_of_contents(&self, contents: BlockMarginState) {
-        self.margin_states.borrow_mut().push(contents);
+        self.margin_states_mut().push(contents);
     }
 
     /// Leaves the margin state of the contents of `block_container`, and returns what they left in it.
     fn leave_margin_state_of_contents(&self, block_container: Node) -> BlockMarginState {
-        let mut states = self.margin_states.borrow_mut();
+        let mut states = self.margin_states_mut();
         assert!(states.len() > 1, "the flow of the run's root keeps its margin state");
         let contents = states.pop().expect("a block container's contents have a margin state");
         debug_assert!(contents.block_container == block_container);
@@ -1960,7 +1961,7 @@ impl<'pass> BlockFormattingContext<'pass> {
     /// Takes out the top margin group of the innermost margin state, whose margins collapse into the block-start margin
     /// of its block container, and returns it with that margin, collapsed with the margins before the container.
     fn resolve_own_top_margin_group(&self) -> (TopMarginGroup, CssPixels) {
-        let mut states = self.margin_states.borrow_mut();
+        let mut states = self.margin_states_mut();
         let [.., enclosing, contents] = states.as_mut_slice() else {
             panic!("a block container's contents have a margin state of their own");
         };
@@ -2257,8 +2258,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         containing_block_inline_size
     }
 
-    fn box_should_avoid_floats_because_it_establishes_fc(&self, node: Node) -> bool {
-        box_avoids_floats_because_it_establishes_formatting_context(&self.run.pass, node)
+    fn box_should_avoid_floats_because_it_establishes_fc(&self, child: ChildSizedHere<'_>) -> bool {
+        // Replaced boxes and boxes establishing a formatting context both have a run
+        // of their own. A child laid out in this flow can overlap floats.
+        if child.cells_laid_out_here().is_some() {
+            return false;
+        }
+        box_avoids_floats_because_it_establishes_formatting_context(&self.run.pass, child.node)
     }
 
     /// The definite inline space left for this box after the float bands that intrude at its position are subtracted,
@@ -2275,7 +2281,7 @@ impl<'pass> BlockFormattingContext<'pass> {
     ) -> Option<CssPixels> {
         let node = sized_child.node;
         if !matches!(available_space.inline_size, AvailableSize::Definite(_))
-            || !self.box_should_avoid_floats_because_it_establishes_fc(node)
+            || !self.box_should_avoid_floats_because_it_establishes_fc(sized_child)
         {
             return None;
         }
@@ -2470,7 +2476,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         if depends_on_percentage_block_size || self.own_style_takes_in_block_size_of_containing_block(node) {
             held = held.with(SizeHeld::TAKES_IN_BLOCK_SIZE_OF_CONTAINING_BLOCK);
         }
-        let avoids_floats = self.box_should_avoid_floats_because_it_establishes_fc(node);
+        let avoids_floats = self.box_should_avoid_floats_because_it_establishes_fc(sized_child);
         if avoids_floats {
             held = held.with(SizeHeld::SEALED);
         }
@@ -2668,6 +2674,11 @@ impl<'pass> BlockFormattingContext<'pass> {
                 sizing_context::SizedBox::new(node, &self.metrics_of(sized_child)),
                 available_space,
             );
+        // https://www.w3.org/TR/CSS22/tables.html#model
+        // The margins of a table are used on its table wrapper box and not on the table box. The wrapper takes the
+        // size of the table box, so a table box whose specified inline size its contents outgrow is not
+        // over-constrained, and its margins do not take up the difference.
+        let is_table_box_in_wrapper = facts.is_table_box() && self.facts(containing_block).is_table_wrapper();
         let compute = |input: Option<CssPixels>,
                        margin_left: &mut CssPixels,
                        margin_right: &mut CssPixels,
@@ -2717,9 +2728,9 @@ impl<'pass> BlockFormattingContext<'pass> {
                     debug_assert!(matches!(available_space.inline_size, AvailableSize::Definite(_)));
                     inline_size = Some(underflow.max(CssPixels::default()));
                 } else if !*margin_left_is_auto && !*margin_right_is_auto {
-                    if containing_block_direction == direction::RTL {
+                    if containing_block_direction == direction::RTL && !is_table_box_in_wrapper {
                         *margin_left += underflow;
-                    } else if !is_content_sized_orthogonal_flow && !is_auto_sized_legend {
+                    } else if !is_content_sized_orthogonal_flow && !is_auto_sized_legend && !is_table_box_in_wrapper {
                         *margin_right += underflow;
                     }
                 } else if !*margin_left_is_auto && *margin_right_is_auto {
@@ -2768,13 +2779,18 @@ impl<'pass> BlockFormattingContext<'pass> {
                 self.keep_table_inline_layout_of(node, table_inline_layout);
             }
             Some(inline_size)
-        } else if facts.uses_button_layout() && style.width().is_auto() {
+        } else if (facts.uses_button_layout() || facts.is_select_box() || facts.is_form_control_sized_by_its_content())
+            && style.width().is_auto()
+        {
             // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
             // If the computed value of 'inline-size' is 'auto', then the used value is the fit-content inline size.
+            // AD-HOC: The spec gives a select, a date and time input, or a text control with "field-sizing: content" no
+            //         such rule, but pages expect a block-level one to fit its content, rather than to stretch to the
+            //         width of its container.
             Some(sizing.calculate_fit_content_size(
                 sizing_context::SizedBox::new(node, &self.metrics_of(sized_child)),
                 SizingAxis::Inline,
-                available_space,
+                remaining_available_space,
                 constraints,
             ))
         } else if is_content_sized_orthogonal_flow {
@@ -3427,6 +3443,29 @@ impl<'pass> BlockFormattingContext<'pass> {
         })
     }
 
+    /// Whether a border box reaches past the space that the floats beside it leave in its containing block. Unlike
+    /// [`Self::border_box_overlaps_floats`], this also catches a border box with no inline size, which has no area to
+    /// overlap a float with, but still has to fit in the space between them.
+    fn border_box_crosses_float_intrusions(
+        &self,
+        border_rect: CssPixelRect,
+        containing_block_rect_in_root: CssPixelRect,
+    ) -> bool {
+        if border_rect.height <= CssPixels::default() {
+            return false;
+        }
+        let band_rect = CssPixelRect {
+            y: border_rect.y,
+            height: border_rect.height,
+            ..containing_block_rect_in_root
+        };
+        let space = self.intrusions_for_band_into_rect(self.merged_band(band_rect.y, band_rect.bottom()), band_rect);
+        let left = border_rect.x - containing_block_rect_in_root.x;
+        let right = left + border_rect.width;
+        (space.left > CssPixels::default() && left < space.left)
+            || (space.right > CssPixels::default() && right > containing_block_rect_in_root.width - space.right)
+    }
+
     /// The block size of the border box of `sized_child`, a box that avoids floats, which the floats beside it are
     /// measured over, and whether its contents may still grow it. A box that was laid out has the block size that gave
     /// it (see [`Self::laid_out_block_size_of_box_avoiding_floats`]).
@@ -3514,23 +3553,25 @@ impl<'pass> BlockFormattingContext<'pass> {
             true,
         );
         let content_sizes_asked_for_before = self.run.state.content_sizes_asked_for();
-        let mut probe = FloatAvoidanceProbe {
-            opportunity,
-            content_inline_size: self.resolve_root_inline_metrics_and_content_size(
-                sized_child,
-                available_space,
-                input.containing_block_constraints,
-                opportunity,
-            ),
-        };
-        let content_block_offset = self.avoid_float_intrusions(
+        let mut content_inline_size = self.resolve_root_inline_metrics_and_content_size(
             sized_child,
             available_space,
             input.containing_block_constraints,
-            content_block_offset,
-            containing_block_rect_in_root_now,
-            &mut probe,
+            opportunity,
         );
+        // Only a box with a definite opportunity tries to find a better one below the floats.
+        let content_block_offset = if opportunity.is_some() {
+            self.avoid_float_intrusions(
+                sized_child,
+                available_space,
+                input.containing_block_constraints,
+                content_block_offset,
+                containing_block_rect_in_root_now,
+                &mut content_inline_size,
+            )
+        } else {
+            content_block_offset
+        };
         let facts = self.facts(node);
         let mut forced_by_table_wrapper = false;
         if let Some(forced) = input.sizing.forced_table_box_border_box_inline_size.get()
@@ -3541,11 +3582,11 @@ impl<'pass> BlockFormattingContext<'pass> {
             //     that size (see TableFormattingContext::used_table_inline_size).
             let metrics = self.metrics_of(sized_child);
             let offsets = metrics.border_box_left(false) + metrics.border_box_right(false);
-            probe.content_inline_size = Some((forced - offsets).max(CssPixels::default()));
+            content_inline_size = Some((forced - offsets).max(CssPixels::default()));
             forced_by_table_wrapper = true;
         }
-        if let Some(content_inline_size) = probe.content_inline_size {
-            let avoids_floats = opportunity.is_some() || probe.opportunity.is_some();
+        if let Some(content_inline_size) = content_inline_size {
+            let avoids_floats = opportunity.is_some();
             let follows_layout_input = !forced_by_table_wrapper
                 && self.inline_size_follows_layout_input(
                     sized_child,
@@ -3577,9 +3618,8 @@ impl<'pass> BlockFormattingContext<'pass> {
                 "a block-level table wrapper arrives at its run with the inline size its parent resolved for it"
             );
         }
-        let content_inline_size = probe
-            .content_inline_size
-            .unwrap_or_else(|| self.metrics_of(sized_child).content_inline_size());
+        let content_inline_size =
+            content_inline_size.unwrap_or_else(|| self.metrics_of(sized_child).content_inline_size());
         let content_inline_offset = self.compute_normal_flow_inline_offset(
             sized_child,
             available_space,
@@ -3600,14 +3640,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         constraints: ContainingBlockConstraints,
         mut content_block_offset: CssPixels,
         containing_block_rect_in_root: CssPixelRect,
-        probe: &mut FloatAvoidanceProbe,
+        content_inline_size: &mut Option<CssPixels>,
     ) -> CssPixels {
         let node = sized_child.node;
-        if !matches!(available_space.inline_size, AvailableSize::Definite(_))
-            || !self.box_should_avoid_floats_because_it_establishes_fc(node)
-        {
-            return content_block_offset;
-        }
         let alignment = self.prefixed_block_alignment(node);
         // https://drafts.csswg.org/css2/#floats
         // If necessary, implementations should clear the said element by placing it below any preceding floats, but may
@@ -3616,9 +3651,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             let metrics = self.metrics_of(sized_child);
             let (border_box_block_size, block_size_is_unresolved) =
                 self.block_extent_of_box_avoiding_floats(sized_child);
-            let candidate_border_box_inline_size = probe
-                .content_inline_size
-                .unwrap_or_else(|| metrics.content_inline_size())
+            let candidate_border_box_inline_size = content_inline_size.unwrap_or_else(|| metrics.content_inline_size())
                 + metrics.border_box_left(false)
                 + metrics.border_box_right(false);
             let border_box_block_offset_in_root =
@@ -3675,19 +3708,29 @@ impl<'pass> BlockFormattingContext<'pass> {
             };
             // Deliberately re-run inline sizing after every band descent,
             // without committing: only the winning candidate is committed.
-            probe.opportunity = self.float_reduced_inline_opportunity(sized_child, available_space, position, true);
-            probe.content_inline_size = self.resolve_root_inline_metrics_and_content_size(
+            let opportunity = self.float_reduced_inline_opportunity(sized_child, available_space, position, true);
+            *content_inline_size = self.resolve_root_inline_metrics_and_content_size(
                 sized_child,
                 available_space,
                 constraints,
-                probe.opportunity,
+                opportunity,
             );
         }
         content_block_offset
     }
 
     pub(crate) fn block_offset_adjustment_from_pending_ancestor_block_start_margins(&self, node: Node) -> CssPixels {
-        self.block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(node, None)
+        // A line asks about floats several times at the same position in the flow.
+        // Its block container keeps the same adjustment even across lines until a margin changes.
+        if let Some((previous, adjustment)) = self.last_margin_adjustment.get()
+            && previous == node
+        {
+            return adjustment;
+        }
+        let adjustment = self
+            .block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(node, None);
+        self.last_margin_adjustment.set(Some((node, adjustment)));
+        adjustment
     }
 
     /// As [`Self::block_offset_adjustment_from_pending_ancestor_block_start_margins`], with
@@ -4266,33 +4309,58 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn prefixed_block_alignment(&self, node: Node) -> Option<box_alignment::SelfAlignment> {
         use box_alignment::{AxisDirections, OverflowSafety, SelfKeyword};
 
-        let container = self.style(self.containing_block(node));
+        let containing_block = self.containing_block(node);
+        let container = self.style(containing_block);
         let style = self.style(node);
+        let directions = || AxisDirections {
+            self_start_is_low: geometry::start_is_low_side_in_frame(
+                self.run.pass.frame,
+                style.writing_mode(),
+                style.direction(),
+                true,
+            ),
+            ..AxisDirections::of(container.direction() != direction::RTL, Some(true))
+        };
+        let margins_are_auto = style.margin_left().is_auto() || style.margin_right().is_auto();
+
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
+        // The element is expected to be positioned in the inline direction as is normal for blocks (e.g., taking into
+        // account margins and the 'justify-self' property).
+        if !margins_are_auto && self.facts(containing_block).rendered_legend() == node {
+            let (keyword, safety) = SelfKeyword::justify_self_of(*style, Some(*container));
+            if !matches!(
+                keyword,
+                SelfKeyword::Normal | SelfKeyword::Stretch | SelfKeyword::Baseline
+            ) {
+                return Some(keyword.resolve(safety, directions()));
+            }
+            // AD-HOC: A legend without a justify-self of its own aligns by its text-align, which it inherits from its
+            //         fieldset, as pages expect.
+            let legend_keyword = match style.text_align() {
+                text_align::LEFT => Some(SelfKeyword::Left),
+                text_align::CENTER => Some(SelfKeyword::Center),
+                text_align::RIGHT => Some(SelfKeyword::Right),
+                _ => None,
+            };
+            if let Some(legend_keyword) = legend_keyword {
+                return Some(legend_keyword.resolve(OverflowSafety::Safe, directions()));
+            }
+        }
+
         let legacy_keyword = match container.text_align() {
             text_align::_WEBKIT_LEFT => Some(SelfKeyword::Left),
             text_align::_WEBKIT_CENTER => Some(SelfKeyword::Center),
             text_align::_WEBKIT_RIGHT => Some(SelfKeyword::Right),
             _ => None,
         };
-        legacy_keyword
-            .filter(|_| !style.margin_left().is_auto() && !style.margin_right().is_auto())
-            .map(|legacy| {
-                let directions = AxisDirections {
-                    self_start_is_low: geometry::start_is_low_side_in_frame(
-                        self.run.pass.frame,
-                        style.writing_mode(),
-                        style.direction(),
-                        true,
-                    ),
-                    ..AxisDirections::of(container.direction() != direction::RTL, Some(true))
-                };
-                let (keyword, safety) = SelfKeyword::justify_self_of(*style, Some(*container));
-                if keyword == SelfKeyword::Normal {
-                    legacy.resolve(OverflowSafety::Safe, directions)
-                } else {
-                    keyword.resolve(safety, directions)
-                }
-            })
+        legacy_keyword.filter(|_| !margins_are_auto).map(|legacy| {
+            let (keyword, safety) = SelfKeyword::justify_self_of(*style, Some(*container));
+            if keyword == SelfKeyword::Normal {
+                legacy.resolve(OverflowSafety::Safe, directions())
+            } else {
+                keyword.resolve(safety, directions())
+            }
+        })
     }
 
     fn compute_normal_flow_inline_offset(
@@ -4306,7 +4374,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let metrics = self.metrics_of(sized_child);
         let alignment = self.prefixed_block_alignment(node);
         let available_inline_size = available_space.inline_size.to_px_or_zero();
-        let space = if self.box_should_avoid_floats_because_it_establishes_fc(node) {
+        let space = if self.box_should_avoid_floats_because_it_establishes_fc(sized_child) {
             let uses_whole_line = alignment.is_some()
                 || self.box_avoiding_floats_is_placed_from_right(node)
                 || matches!(
@@ -4526,10 +4594,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         //     and borders at the start of the list item move its contents, but not its marker.
         // A disc, circle or square marker is its symbol followed by a space, which leaves it closer to the list item's
         // text than markers usually sit. So it ends a little further from the list item's border box.
-        const PREDEFINED_SYMBOL_MARKER_END_SPACING: i64 = 5;
         let end_spacing = if super::generated_content::marker_shows_predefined_symbol(*marker_style, *list_item_style) {
-            CssPixels::from_integer(PREDEFINED_SYMBOL_MARKER_END_SPACING)
+            CssPixels::from_integer(generated_content::PREDEFINED_SYMBOL_MARKER_END_SPACING)
                 .scaled(f64::from(marker_style.effective_zoom()))
+        } else if generated_content::marker_shows_list_style_image(*marker_style) {
+            CssPixels::from_integer(generated_content::IMAGE_MARKER_END_SPACING)
         } else {
             CssPixels::default()
         };
@@ -4734,10 +4803,9 @@ impl<'pass> BlockFormattingContext<'pass> {
             content_offset,
             is_placed: laid_out.content_offset.is_some(),
             cells,
-            content_baselines,
             collapses_through: laid_out.collapses_through,
             is_invisible_for_line_clamp: laid_out.fragment_facts.show.is_invisible_for_line_clamp,
-            can_break_inside: self.box_can_break_inside(node, laid_out.has_unbreakable_lines),
+            has_unbreakable_lines: laid_out.has_unbreakable_lines,
             broken_inside: laid_out.broken_inside,
             baselines_in_containing_block,
             margin_box_block_end: laid_out.margin_box_block_end,
@@ -4809,7 +4877,9 @@ impl<'pass> BlockFormattingContext<'pass> {
             node,
             input.containing_block_constraints,
         ));
-        let sized_child = if formatting_context::formatting_context_type_created_by_box(facts).is_some() {
+        let has_independent_formatting_context =
+            formatting_context::formatting_context_type_created_by_box(facts).is_some();
+        let sized_child = if has_independent_formatting_context {
             ChildSizedHere::ahead_of_its_run(node, &cells_of_child)
         } else {
             ChildSizedHere::laid_out_in(node, &cells_of_child)
@@ -4964,7 +5034,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let block_size_is_definite_from_aspect_ratio =
             self.resolve_block_size_known_ahead_of_contents(sized_child, &input);
 
-        if formatting_context::formatting_context_type_created_by_box(facts).is_none() && !facts.is_block_container() {
+        if !has_independent_formatting_context && !facts.is_block_container() {
             // Keep the C++ behavior: diagnose and skip this unsupported box after its
             // vertical metrics have been resolved.
             ak::warnln!("FIXME: Block-level box is not BlockContainer but does not create formatting context");
@@ -5044,7 +5114,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let avoids_floats = flow_places_box
             && self.has_floating_boxes()
             && matches!(available_space.inline_size, AvailableSize::Definite(_))
-            && self.box_should_avoid_floats_because_it_establishes_fc(node);
+            && self.box_should_avoid_floats_because_it_establishes_fc(sized_child);
         let laid_out = loop {
             let inside_layout_input = LayoutInput {
                 available_space,
@@ -5106,15 +5176,18 @@ impl<'pass> BlockFormattingContext<'pass> {
                 .laid_out_block_size_of_box_avoiding_floats
                 .get()
                 .is_some_and(|(_, measured)| border_box_block_size <= measured);
+            let laid_out_border_rect = CssPixelRect {
+                x: containing_block_rect_in_root_now.x + placement.content_inline_offset
+                    - cells.border_box_left(collapses_borders),
+                y: containing_block_rect_in_root_now.y + placement.content_block_offset
+                    - cells.border_box_top(collapses_borders),
+                width: cells.border_box_inline_size(collapses_borders),
+                height: border_box_block_size,
+            };
             if is_measured_over_its_block_size
-                || !self.border_box_overlaps_floats(CssPixelRect {
-                    x: containing_block_rect_in_root_now.x + placement.content_inline_offset
-                        - cells.border_box_left(collapses_borders),
-                    y: containing_block_rect_in_root_now.y + placement.content_block_offset
-                        - cells.border_box_top(collapses_borders),
-                    width: cells.border_box_inline_size(collapses_borders),
-                    height: border_box_block_size,
-                })
+                || !(self.border_box_overlaps_floats(laid_out_border_rect)
+                    || self
+                        .border_box_crosses_float_intrusions(laid_out_border_rect, containing_block_rect_in_root_now))
             {
                 break (layout, pre_run_table_border_box);
             }
@@ -5163,8 +5236,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let available_space = input.available_space;
         let facts = self.facts(node);
         let style = self.style(node);
-        let independent_type = formatting_context::formatting_context_type_created_by_box(facts);
-        let has_independent_formatting_context = independent_type.is_some();
+        // We set aside cells ahead of a child's run exactly when it has a formatting
+        // context of its own. A child laid out ahead of the walk is always in this flow.
+        let has_independent_formatting_context = sized_child.cells_laid_out_here().is_none();
         let block_offset = self
             .block_offset_of_current_block_container
             .get()
@@ -5656,8 +5730,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             margins_after_clearance,
         } = unplaced;
         let node = sized_child.node;
-        let has_independent_formatting_context =
-            formatting_context::formatting_context_type_created_by_box(self.facts(node)).is_some();
+        let has_independent_formatting_context = laid_out_box_handed_back_by_its_run.is_some();
         let margins_collapse_through_without_clearance = !has_independent_formatting_context
             && self.margins_collapse_through(sized_child, false, summary_of_children_laid_out_in_this_flow.as_ref());
         // NB: Clearance separates the margins of a box, whatever its contents left of theirs.
@@ -6281,6 +6354,10 @@ impl<'pass> BlockFormattingContext<'pass> {
     /// Checks that laying out and placing `child`, a child of `block_container`, again, which gave `fold` and put its
     /// content box at `content_offset`, left what placing it from its kept layout left, and kept the same layout
     /// again. The memos the store keeps of the child, and the trace, are as placing the child left them.
+    // NB: Kept out of the walk over the children of a block container, whose frame each nesting level of blocks
+    //     stacks once.
+    #[cold]
+    #[inline(never)]
     fn check_clean_child(
         &self,
         child: Node,
@@ -6946,7 +7023,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.resolve_block_size_known_ahead_of_contents(sized_child, child_input);
             let available_space = child_input.available_space;
             let opportunity_beside_no_floats = (matches!(available_space.inline_size, AvailableSize::Definite(_))
-                && self.box_should_avoid_floats_because_it_establishes_fc(child))
+                && self.box_should_avoid_floats_because_it_establishes_fc(sized_child))
             .then(|| available_space.inline_size.to_px_or_zero());
             self.resolve_inline_size_of_in_flow_box(
                 sized_child,
@@ -7441,7 +7518,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(block_container)
                 + outcome.content_offset.y
                 + outcome.content_block_size();
-            let is_breakable = outcome.can_break_inside
+            let is_breakable = self.box_can_break_inside(child, outcome.has_unbreakable_lines)
                 && !fragmentation::avoids_column_break_inside(self.style(child).break_inside());
             if !is_breakable {
                 fragmentainer.note_unbreakable_block_size(border_box_block_size);
@@ -8698,13 +8775,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             line_box::BlockLevelBoxOnLine {
                 content_offset: outcome.content_offset,
                 cells: outcome.cells,
-                baselines: formatting_context::baselines_of_block_level_box_on_line(
-                    &self.run.pass,
-                    node,
-                    &outcome.cells,
-                    outcome.content_baselines,
-                    outcome.content_offset.y,
-                ),
+                baselines: outcome.baselines_in_containing_block,
             },
         );
         outcome.collapses_through

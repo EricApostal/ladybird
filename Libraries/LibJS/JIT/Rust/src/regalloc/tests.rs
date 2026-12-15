@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::artifact::Artifact;
 use crate::artifact::Tail;
@@ -86,6 +89,36 @@ fn straight_line_code() {
         spill slots: 0
         ",
     );
+}
+
+#[test]
+fn helpers_save_only_values_live_across_the_call() {
+    let program = assemble(|_| {
+        vec![
+            Instruction::NewArray {
+                dst: r(7),
+                element_count: 1,
+                elements: crate::test_zone().alloc_slice_copy(&[a(0)]),
+            },
+            Instruction::Return { value: r(7) },
+        ]
+    });
+    let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
+    snapshot.runtime.array_allocation.slow_path = 1;
+    let graph = crate::builder::tests::optimized_graph(&snapshot);
+    let mut allocation = allocate_and_verify(&graph);
+    let argument = find_node(&graph, |node| node.op == Op::LoadSlot { slot: a(0).raw() });
+    let call = find_node(&graph, |node| matches!(node.op, Op::AllocateArray { .. }));
+    let Some(Location::Register(register)) = allocation.node(argument).output else {
+        panic!("expected the argument in a register");
+    };
+    let saved = allocation.node(call).live_gprs;
+    assert_eq!(saved.len(), 1);
+    assert!(saved.contains(Gpr(register)));
+
+    allocation.nodes[call.index()].live_gprs = GprSet::EMPTY;
+    let registers = RegisterSet::test_configuration();
+    assert!(verify(&graph, &registers, &allocation, crate::test_zone()).is_err());
 }
 
 #[test]
@@ -780,6 +813,29 @@ fn float64_operations_write_over_their_first_input_where_it_dies() {
     );
 }
 
+fn exit_artifact(graph: &Graph, allocation: &Allocation, exit: NodeId) -> crate::artifact::ArtifactWriter<'static> {
+    let work = crate::test_zone();
+    let mut sites = crate::codegen::sites::SiteScratch::new_in(graph, work).unwrap();
+    let mut artifact = crate::artifact::ArtifactWriter::new_in(work);
+    SiteSource {
+        graph,
+        allocation,
+        node: exit,
+        kind: SiteKind::Exit(ExitKind::NoFeedback),
+        stack_slot_offset: &|slot| -8 * (i32::try_from(slot).unwrap() + 1),
+        saves: &[],
+        work,
+        embedded: &crate::relocation::EmbeddedCells::new_in(
+            &[],
+            crate::codegen::cell_encoding(&crate::snapshot::RuntimeInfo::default()),
+            work,
+        ),
+    }
+    .write(&mut sites, &mut artifact)
+    .unwrap();
+    artifact
+}
+
 #[test]
 fn exits_find_constants_registers_and_spilled_values() {
     let program = assemble(|_| {
@@ -798,25 +854,7 @@ fn exits_find_constants_registers_and_spilled_values() {
     let graph = build_with_layout(&program, test_layout(), &[2]);
     let allocation = allocate_and_verify(&graph);
     let exit = find_node(&graph, |node| matches!(node.op, Op::Exit { .. }));
-    let work = crate::test_work();
-    let mut sites = crate::codegen::sites::SiteScratch::new_in(&graph, &work).unwrap();
-    let mut artifact = crate::artifact::ArtifactWriter::new_in(&work);
-    SiteSource {
-        graph: &graph,
-        allocation: &allocation,
-        node: exit,
-        kind: SiteKind::Exit(ExitKind::NoFeedback),
-        stack_slot_offset: &|slot| -8 * (i32::try_from(slot).unwrap() + 1),
-        saves: &[],
-        work: crate::test_zone(),
-        embedded: &crate::relocation::EmbeddedCells::new_in(
-            &[],
-            crate::codegen::cell_encoding(&crate::snapshot::RuntimeInfo::default()),
-            &work,
-        ),
-    }
-    .write(&mut sites, &mut artifact)
-    .unwrap();
+    let mut artifact = exit_artifact(&graph, &allocation, exit);
     let mut words = ak::Column::new(crate::artifact::MAX_WORDS, c"test");
     let layout = artifact.finish(&Tail::default(), &mut words).unwrap();
     let artifact = Artifact::new(&words, &layout);
@@ -844,6 +882,64 @@ fn exits_find_constants_registers_and_spilled_values() {
     assert!(frame.in_frame().is_empty());
     assert_eq!(frame.passed_argument_count(), None);
     assert_eq!(frame.legacy_arguments(), 0..0);
+}
+
+#[test]
+fn exit_locations_are_sorted_separately_for_each_frame() {
+    use crate::code::{CALLEE_SLOT, ResumeMode};
+    use crate::ir::{Block, FrameState};
+
+    let mut graph = Graph::default();
+    graph.add_block(Block::default());
+    let mut constant = |n| graph.add(Op::Constant(value::int32(n)), &[], Some(Repr::Tagged), 0);
+    let first = constant(1);
+    let second = constant(2);
+    let callee = constant(3);
+    let caller = graph.add_frame_state(FrameState {
+        executable: 0,
+        pc: 0,
+        mode: ResumeMode::ResumeAt,
+        values: graph.list(&[(0, first), (1, second)]),
+        in_frame: graph.list(&[]),
+        parent: None,
+        passed_argument_count: None,
+        legacy_arguments: 0..0,
+    });
+    let inner = graph.add_frame_state(FrameState {
+        executable: 1,
+        pc: 0,
+        mode: ResumeMode::ResumeAt,
+        values: graph.list(&[(1, first), (CALLEE_SLOT, callee), (0, second)]),
+        in_frame: graph.list(&[]),
+        parent: Some(caller),
+        passed_argument_count: Some(1),
+        legacy_arguments: 0..1,
+    });
+    let exit = graph.add(
+        Op::Exit {
+            kind: ExitKind::NoFeedback,
+        },
+        &[],
+        None,
+        0,
+    );
+    graph.nodes[exit.index()].frame_state = Some(inner);
+    graph.blocks[0].control = Some(exit);
+    let allocation = allocate_and_verify(&graph);
+    let mut artifact = exit_artifact(&graph, &allocation, exit);
+    let mut words = ak::Column::new(crate::artifact::MAX_WORDS, c"test");
+    let layout = artifact.finish(&Tail::default(), &mut words).unwrap();
+    let site = Artifact::new(&words, &layout).site(0);
+    let location = |n| ValueLocation::Constant(value::int32(n));
+    assert_eq!(
+        site.frame(0).values().collect::<Vec<_>>(),
+        [(0, location(2)), (1, location(1)), (CALLEE_SLOT, location(3))]
+    );
+    assert_eq!(site.frame(0).callee(), Some(location(3)));
+    assert_eq!(
+        site.frame(1).values().collect::<Vec<_>>(),
+        [(0, location(1)), (1, location(2))]
+    );
 }
 
 #[test]
@@ -1248,6 +1344,25 @@ fn cold_blocks_cost_the_code_around_them_no_spills() {
     );
 }
 
+/// Run `check` for each seed in `seeds`, spread over as many threads as there are cores.
+fn for_each_seed(seeds: RangeInclusive<u64>, check: impl Fn(u64) + Sync) {
+    let next_seed = AtomicU64::new(*seeds.start());
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let seed = next_seed.fetch_add(1, Ordering::Relaxed);
+                    if seed > *seeds.end() {
+                        break;
+                    }
+                    check(seed);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn random_structured_programs_with_cold_blocks_allocate_correctly() {
     let layout = FrameLayout {
@@ -1256,7 +1371,7 @@ fn random_structured_programs_with_cold_blocks_allocate_correctly() {
         number_of_constants: 2,
         number_of_arguments: 2,
     };
-    for seed in 1..=1000u64 {
+    for_each_seed(1..=1000, |seed| {
         let program = ProgramGenerator::generate(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), layout);
         let mut graph = build_with_layout(&program, layout, &[]);
         let mut random = Random(seed);
@@ -1282,7 +1397,7 @@ fn random_structured_programs_with_cold_blocks_allocate_correctly() {
                 dump_allocation(&graph, &allocation)
             );
         }
-    }
+    });
 }
 
 #[test]
@@ -1293,7 +1408,7 @@ fn random_structured_programs_allocate_correctly() {
         number_of_constants: 2,
         number_of_arguments: 2,
     };
-    for seed in 1..=2000u64 {
+    for_each_seed(1..=2000, |seed| {
         let program = ProgramGenerator::generate(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), layout);
         let mut random = Random(seed);
         let never_ran = (0..program.offsets.len())
@@ -1310,7 +1425,7 @@ fn random_structured_programs_allocate_correctly() {
                 dump_allocation(&graph, &allocation)
             );
         }
-    }
+    });
 }
 
 #[test]
@@ -1335,7 +1450,7 @@ fn float64_values_get_floating_point_registers() {
         target_builtin: Some(13),
         ..Default::default()
     }]);
-    let mut graph = crate::builder::build_graph_with_feedback(&snapshot, &|_| true, crate::test_zone()).unwrap();
+    let mut graph = crate::builder::build_graph_with_feedback(&snapshot, Some(&|_| true), crate::test_zone()).unwrap();
     crate::passes::optimize(
         &mut graph,
         &snapshot.executables[0].layout,

@@ -310,6 +310,12 @@
 #    define CLOCK_MONOTONIC_COARSE CLOCK_MONOTONIC
 #endif
 
+// NB: Android's compiler says 64 for AArch64, where the others say 256, which the Rust side of shared memory layouts
+//     assumes of the architecture.
+#if !defined(AK_SYSTEM_CACHE_ALIGNMENT_SIZE) && defined(AK_OS_ANDROID) && ARCH(AARCH64)
+#    define AK_SYSTEM_CACHE_ALIGNMENT_SIZE 256
+#endif
+
 #ifndef AK_SYSTEM_CACHE_ALIGNMENT_SIZE
 #    define AK_SYSTEM_CACHE_ALIGNMENT_SIZE __GCC_DESTRUCTIVE_SIZE
 #endif

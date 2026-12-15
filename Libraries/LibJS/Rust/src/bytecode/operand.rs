@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::layout::executable::WIDE_NAME_INDEX_MARK;
+
 /// Why the length of the encoded instruction at some offset cannot be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstructionLengthError {
@@ -18,6 +20,20 @@ pub const UNCACHED_SITE: u32 = u16::MAX as u32;
 /// operands of the instruction.
 pub(crate) const MAX_OPERAND_LIST_LENGTH: usize = 200;
 
+/// The completion saved on entry to a finalizer. A break, continue or return
+/// uses the index of its dispatch arm starting at FINALLY_FIRST_EXIT.
+pub(crate) const FINALLY_NORMAL: i32 = 0;
+pub(crate) const FINALLY_THROW: i32 = 1;
+pub(crate) const FINALLY_FIRST_EXIT: i32 = 2;
+
+/// The kind of a disposable resource, as the hint operand of AddDisposableResource encodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum DisposableResourceKind {
+    SyncDispose = 0,
+    AsyncDispose = 1,
+}
+
 /// A cache index as an instruction holds it. `u32::MAX` means none, which stays all bits set.
 #[inline]
 pub fn narrow_index(index: u32) -> u16 {
@@ -26,10 +42,6 @@ pub fn narrow_index(index: u32) -> u16 {
     }
     u16::try_from(index).expect("cache indices fit in 16 bits")
 }
-
-/// The first value of a name table index field that is not an index itself. From there up to `NO_NAME_INDEX`, the field
-/// holds how many bytes back from it the index is, in the WideNameIndices right before the instruction.
-pub const WIDE_NAME_INDEX_MARK: u16 = 0xff00;
 
 /// What an optional name table index field holds if it holds none.
 pub const NO_NAME_INDEX: u16 = u16::MAX;
@@ -201,15 +213,9 @@ pub enum OperandType {
     Argument,
 }
 
-/// A bytecode label.
-///
-/// During compilation, holds a basic block index. After linking,
-/// holds the final byte offset in the flat bytecode stream.
-/// Stored as a single `u32`.
+/// The number of a label during compilation, and the byte offset that it is bound to after linking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Label(pub u32);
-
-impl Label {}
 
 /// Index into the string table.
 #[derive(Debug, Clone, Copy)]

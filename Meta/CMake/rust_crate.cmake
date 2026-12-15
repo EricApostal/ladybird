@@ -1,70 +1,16 @@
 set_property(GLOBAL PROPERTY JOB_POOLS "${JOB_POOLS};cargo=1")
 
-# Do not assume this is the top-level CMake project: embedders such as the
-# Flutter Android wrapper include Ladybird as a subdirectory, so the toolchain
-# file lives in LADYBIRD_SOURCE_DIR rather than CMAKE_SOURCE_DIR.
-set(rust_toolchain_file "${CMAKE_SOURCE_DIR}/rust-toolchain.toml")
-if (DEFINED LADYBIRD_SOURCE_DIR)
-    set(rust_toolchain_file "${LADYBIRD_SOURCE_DIR}/rust-toolchain.toml")
-endif()
-
-# The build directory is outside the Ladybird checkout in embedder builds, so
-# rustup cannot discover rust-toolchain.toml on its own. Pass the pinned
-# channel to cargo explicitly.
-file(READ "${rust_toolchain_file}" rust_toolchain_contents)
-string(REGEX MATCH "channel[ \t]*=[ \t]*\"([^\"]+)\"" _ "${rust_toolchain_contents}")
-set(RUST_TOOLCHAIN_CHANNEL "${CMAKE_MATCH_1}")
-
-# Detect the Rust toolchain.
-find_program(RUST_CARGO cargo REQUIRED)
-find_program(RUST_RUSTC rustc REQUIRED)
-
-if (NOT DEFINED RUSTC_WRAPPER)
-    set(RUSTC_WRAPPER "$ENV{RUSTC_WRAPPER}" CACHE FILEPATH "Path to a rustc wrapper program, e.g. sccache")
-endif()
-if (NOT RUSTC_WRAPPER)
-    find_program(SCCACHE_PROGRAM sccache)
-    if (SCCACHE_PROGRAM)
-        set(RUSTC_WRAPPER "${SCCACHE_PROGRAM}" CACHE FILEPATH "Path to a rustc wrapper program, e.g. sccache" FORCE)
-    endif()
-endif()
-
-set(rust_is_android_build FALSE)
-if (CMAKE_SYSTEM_NAME STREQUAL "Android" OR ANDROID OR VCPKG_TARGET_ANDROID OR CMAKE_ANDROID_ARCH_ABI OR ANDROID_ABI)
-    set(rust_is_android_build TRUE)
-endif()
-
-# An Android build must replace a host triple left in the cache by an earlier
-# configure of the same build tree.
-if (rust_is_android_build OR NOT DEFINED CACHE{RUST_TARGET_TRIPLE})
-    if (rust_is_android_build)
-        set(android_abi "${CMAKE_ANDROID_ARCH_ABI}")
-        if (NOT android_abi)
-            set(android_abi "${ANDROID_ABI}")
-        endif()
-
-        if (android_abi STREQUAL "arm64-v8a")
-            set(target_triple "aarch64-linux-android")
-        elseif (android_abi STREQUAL "x86_64")
-            set(target_triple "x86_64-linux-android")
-        elseif (android_abi STREQUAL "armeabi-v7a")
-            set(target_triple "armv7-linux-androideabi")
-        elseif (android_abi STREQUAL "x86")
-            set(target_triple "i686-linux-android")
-        else()
-            message(FATAL_ERROR "Unsupported Android ABI: ${android_abi}")
-        endif()
-    else()
-        execute_process(COMMAND "${RUST_RUSTC}" -vV OUTPUT_VARIABLE rustc_verbose)
-        string(REGEX MATCH "host: ([^\n]+)" _ "${rustc_verbose}")
-        string(STRIP "${CMAKE_MATCH_1}" target_triple)
-    endif()
-
-    set(RUST_TARGET_TRIPLE "${target_triple}" CACHE INTERNAL "Rust target triple" FORCE)
-endif()
+include(rust_toolchain)
 
 # Compiler flags shared by Rust libraries, binaries, and tests.
-set(RUSTC_TARGET_FLAGS -Dwarnings ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS})
+set(RUSTC_TARGET_FLAGS -Dwarnings -Csymbol-mangling-version=v0 ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS} ${RUSTC_TARGET_PGO_FLAGS})
+if (LADYBIRD_ENABLE_LTO AND LAGOM_USE_LINKER STREQUAL "lld" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT WIN32)
+    # The static libraries of vcpkg are bitcode in such a build, which rustc needs LLD to link.
+    list(APPEND RUSTC_TARGET_FLAGS -Clink-arg=-fuse-ld=lld)
+    if (RUST_TARGET_TRIPLE STREQUAL "x86_64-unknown-linux-gnu")
+        list(APPEND RUSTC_TARGET_FLAGS -Clinker-features=-lld)
+    endif()
+endif()
 list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
 
 # import_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [PANIC_UNWIND] [NO_DEFAULT_FEATURES]
@@ -156,6 +102,11 @@ function(import_rust_crate)
 
     add_rust_crate_initializer(${ARG_CRATE_NAME})
     target_link_libraries(${ARG_CRATE_NAME} INTERFACE $<TARGET_OBJECTS:${ARG_CRATE_NAME}_init>)
+
+    if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+        # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first.
+        target_link_options(${ARG_CRATE_NAME} INTERFACE "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rust_crate_symbols.map")
+    endif()
 
     _rust_crate_link_runtime_libraries(${ARG_CRATE_NAME})
 
@@ -388,8 +339,13 @@ function(test_rust_crate)
     list(SUBLIST cargo_common_flags 0 ${rustc_flags_start} cargo_test_flags)
     # Unit tests exercise internal invariants even when using optimized build artifacts.
     list(APPEND cargo_env "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true")
+    # Windows finds the DLLs of the build that test binaries load only on the PATH.
+    set(path_modification)
+    if (WIN32)
+        set(path_modification --modify "PATH=path_list_prepend:${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    endif()
     add_custom_target(${ARG_CRATE_NAME}-test
-        COMMAND ${CMAKE_COMMAND} -E env ${cargo_env}
+        COMMAND ${CMAKE_COMMAND} -E env ${path_modification} ${cargo_env}
             "${RUST_CARGO}" test --lib ${cargo_test_flags}
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         USES_TERMINAL
@@ -483,7 +439,17 @@ function(_rust_crate_common_setup)
         list(APPEND cargo_env "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN_CHANNEL}")
     endif()
 
-    list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${RUSTC_TARGET_FLAGS}")
+    # rustc itself links the crates of the other target directories.
+    set(rustc_target_flags "${RUSTC_TARGET_FLAGS}")
+    if (RUSTC_TARGET_LTO_FLAGS AND NOT ARG_TARGET_DIR)
+        string(APPEND rustc_target_flags " ${RUSTC_TARGET_LTO_FLAGS}")
+    endif()
+    list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${rustc_target_flags}")
+
+    # Cargo would use these in place of the flags above, which carry the profile.
+    if (RUSTC_TARGET_PGO_FLAGS)
+        list(APPEND cargo_env --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS)
+    endif()
 
     # The optimized builds otherwise leave out every debug assertion, which then runs only in unit tests. A sanitizer
     # build is one that is run to find bugs, so it checks them too.

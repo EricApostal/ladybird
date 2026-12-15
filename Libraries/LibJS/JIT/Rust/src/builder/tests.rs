@@ -53,7 +53,7 @@ pub(crate) fn build_with_layout(program: &Program, layout: FrameLayout, never_ra
         .map(|index| program.offsets[*index])
         .collect::<Vec<_>>();
     let mut graph =
-        build_graph_with_feedback(&snapshot, &|pc| !never_ran_pcs.contains(&pc), crate::test_zone()).unwrap();
+        build_graph_with_feedback(&snapshot, Some(&|pc| !never_ran_pcs.contains(&pc)), crate::test_zone()).unwrap();
     crate::passes::optimize(
         &mut graph,
         &layout,
@@ -424,6 +424,45 @@ fn instructions_whose_feedback_is_empty_never_ran() {
 }
 
 #[test]
+fn no_feedback_exit_covers_the_rest_of_its_block_only() {
+    let program = assemble(|label| {
+        let add = |slot| Instruction::Add {
+            arith_feedback: slot,
+            dst: r(5),
+            lhs: a(0),
+            rhs: a(0),
+        };
+        vec![
+            add(0),
+            add(1),
+            Instruction::JumpIf {
+                condition: r(5),
+                true_target: label(3),
+                false_target: label(5),
+            },
+            add(2),
+            Instruction::Return { value: r(5) },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[0, 0, 0]);
+    snapshot.executables[0].exit_sites = snapshot.add(&[(program.offsets[0], crate::code::ExitKind::NoFeedback)]);
+    let graph = optimized_graph(&snapshot);
+    let exits = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.op {
+            Op::Exit {
+                kind: crate::code::ExitKind::NoFeedback,
+            } => Some(node.pc),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exits, [program.offsets[3]]);
+}
+
+#[test]
 fn unsupported_instructions_fail_cleanly() {
     let program = assemble(|_| {
         vec![
@@ -496,27 +535,19 @@ fn nested_loops_get_phis_for_slots_slow_paths_assign() {
           [[V6]] = Phi (#0, [[V20]])
           EnsureFrameInitialized
           [[V8]]:int32 = CallSlowPath JumpLessThan @4 ([[V6]], [[V7]]) [[[FS0]]]
-          BranchOnPc @17 ([[V8]]) -> [[B3]], [[B4]]
-        [[B3]] <- [[B2]]:
-          Jump [[B6]]
-        [[B4]] <- [[B2]]:
-          Jump [[B5]]
-        [[B5]] (pc 55) <- [[B4]]:
+          BranchOnPc @17 ([[V8]]) -> [[B6]], [[B5]]
+        [[B5]] (pc 55) <- [[B2]]:
           Return ([[V6]])
-        [[B6]] (pc 17) <- [[B3]]:
+        [[B6]] (pc 17) <- [[B2]]:
           Jump [[B7]]
         [[B7]] (pc 20) <- [[B6]], [[B11]] loop:
           [[V14]] = Phi (#0, [[V22]])
           [[V15]]:int32 = CallSlowPath JumpLessThan @20 ([[V14]], [[V7]]) [[[FS1]]]
-          BranchOnPc @33 ([[V15]]) -> [[B8]], [[B9]]
-        [[B8]] <- [[B7]]:
-          Jump [[B11]]
-        [[B9]] <- [[B7]]:
-          Jump [[B10]]
-        [[B10]] (pc 44) <- [[B9]]:
+          BranchOnPc @33 ([[V15]]) -> [[B11]], [[B10]]
+        [[B10]] (pc 44) <- [[B7]]:
           [[V20]] = CallSlowPath Exp @44 ([[V6]], #10) [[[FS2]]]
           Jump [[B2]]
-        [[B11]] (pc 33) <- [[B8]]:
+        [[B11]] (pc 33) <- [[B7]]:
           [[V22]] = CallSlowPath Exp @33 ([[V14]], #10) [[[FS3]]]
           Jump [[B7]]
         frame states:
@@ -563,16 +594,34 @@ fn truthiness_values_and_tag_branches() {
           Jump [[B7]]
         [[B7]] <- [[B2]], [[B3]], [[B5]], [[B6]]:
           [[V11]] = Phi (#false, #true, #false, #true)
-          BranchNullish ([[V11]]) -> [[B8]], [[B9]]
-        [[B8]] <- [[B7]]:
-          Jump [[B11]]
-        [[B9]] <- [[B7]]:
-          Jump [[B10]]
-        [[B10]] (pc 15) <- [[B9]]:
+          BranchNullish ([[V11]]) -> [[B11]], [[B10]]
+        [[B10]] (pc 15) <- [[B7]]:
           Return ([[V1]])
-        [[B11]] (pc 13) <- [[B8]]:
+        [[B11]] (pc 13) <- [[B7]]:
           Return ([[V11]])
         ",
+    );
+}
+
+#[test]
+fn truthiness_fallback_calls_stay_in_loops() {
+    // `do { } while (a0)`, whose truthiness fallback calls the runtime.
+    let program = assemble(|label| {
+        vec![
+            Instruction::Mov { dst: l(0), src: c(0) },
+            Instruction::JumpIf {
+                condition: a(0),
+                true_target: label(1),
+                false_target: label(2),
+            },
+            Instruction::Return { value: a(0) },
+        ]
+    });
+    let text = dump(&optimized_graph(&snapshot_for(&program, test_layout())), &test_layout());
+    let header = text.find(" loop:").expect("the loop has a header");
+    assert!(
+        text.find("ToBoolean").is_some_and(|position| position > header),
+        "{text}"
     );
 }
 
@@ -715,12 +764,44 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
     let text = dump(&optimized_graph(&snapshot), &test_layout());
     assert!(text.contains("CheckIdentityComparable"), "{text}");
     assert!(text.contains("TaggedEquals"), "{text}");
-    // Numbers compare as numbers, other values in the slow path.
+    // Numbers compare as numbers, values of those kinds by their bits, other values in the slow path.
     snapshot.executables[0].feedback.arith = snapshot.add(&[(1 << 5) | (1 << 1)]);
     let text = dump(&optimized_graph(&snapshot), &test_layout());
     assert!(text.contains("Float64StrictlyEquals"), "{text}");
+    assert_eq!(text.matches("BranchIdentityComparable").count(), 1, "{text}");
     assert!(text.contains("CallSlowPath StrictlyEquals"), "{text}");
     assert!(!text.contains("CheckIdentityComparable"), "{text}");
+}
+
+#[test]
+fn loose_equality_with_null_tests_htmldda_objects_inline() {
+    // `return a0 == null`.
+    let program = assemble(|_| {
+        vec![
+            Instruction::LooselyEquals {
+                arith_feedback: 0,
+                dst: r(5),
+                lhs: a(0),
+                rhs: c(1),
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    let constants = snapshot.executables[0].constants;
+    snapshot[constants][1] = value::NULL;
+    snapshot.runtime.no_htmldda_objects = true;
+    let graph = optimized_graph(&snapshot);
+    let text = dump(&graph, &test_layout());
+    assert!(!text.contains("CallSlowPath"), "{text}");
+    assert_eq!(graph.dependencies, vec![crate::code::Dependency::NoHtmlDdaObjects]);
+    // Objects test for the [[IsHTMLDDA]] internal slot instead.
+    snapshot.runtime.no_htmldda_objects = false;
+    let graph = optimized_graph(&snapshot);
+    let text = dump(&graph, &test_layout());
+    assert!(text.contains("BranchHtmlDdaObject"), "{text}");
+    assert!(!text.contains("CallSlowPath"), "{text}");
+    assert!(graph.dependencies.is_empty());
 }
 
 #[test]
@@ -1136,22 +1217,29 @@ pub(crate) mod property_access {
     }
 
     #[test]
-    fn native_getters_read_wrappers_directly_only_through_validated_entries() {
+    fn native_getters_inline_a_guarded_field_and_keep_a_fallback_after_an_exit() {
         use crate::snapshot::AccessorFunctionSnapshot;
-        use crate::snapshot::DirectGetterFields;
+        use crate::snapshot::DirectGetter;
         use crate::snapshot::NativeCallTarget;
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let entry = |shape: u64, validated: bool| {
+        let entry = |shape: u64, direct: bool| {
             let target = NativeCallTarget {
                 function: CellId::from_address(0x9000),
                 realm: CellId::from_address(inlining::REALM),
                 entry: core::num::NonZeroU64::new(0xb000),
-                direct_getter: validated.then_some(DirectGetterFields {
-                    wrapper_implementation: 8,
-                    implementation_value: 16,
-                    implementation_value_is_compressed: false,
-                    main_world_wrapper: 24,
-                    weak_impl_value: 32,
+                direct_getter: direct.then(|| {
+                    &*crate::test_zone().alloc(DirectGetter {
+                        wrapper_implementation: 8,
+                        class: crate::snapshot::DirectGetterClass {
+                            host: 0x1234,
+                            ..Default::default()
+                        },
+                        field: crate::snapshot::DirectGetterField::new(16, crate::snapshot::FieldKind::Pointer),
+                        wrappers: crate::snapshot::WrapperOffsets {
+                            main_world_wrapper: 24,
+                            weak_impl_value: 32,
+                        },
+                    })
                 }),
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
@@ -1165,14 +1253,24 @@ pub(crate) mod property_access {
             });
             entry
         };
-        let text = dump_with_caches(&program, vec![cache(vec![entry(0x100, true)])], Vec::new());
+        let dump_entries = |direct, exits: &[(u32, ExitKind)]| {
+            let mut snapshot = snapshot_for(&program, test_layout());
+            let entries = vec![entry(0x100, direct), entry(0x200, direct)];
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
+            snapshot.executables[0].exit_sites = snapshot.add(exits);
+            snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+        let text = dump_entries(true, &[]);
+        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
+        assert!(text.contains("LoadDirectGetter +16"), "{text}");
+        assert!(!text.contains("CallNativeAccessor"), "{text}");
+        let text = dump_entries(true, &[(0, ExitKind::SlowPath)]);
         assert!(text.contains("CallNativeAccessor @0 Getter 0x9000 direct"), "{text}");
-        // The interpreter validates only the first entry of a cache.
-        for entries in [vec![entry(0x100, false)], vec![entry(0x100, true), entry(0x200, false)]] {
-            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
-            assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
-            assert!(!text.contains("0x9000 direct"), "{text}");
-        }
+        let text = dump_entries(false, &[]);
+        assert!(text.contains("CallNativeAccessor @0 Getter 0x9000"), "{text}");
+        assert!(!text.contains("LoadDirectGetter"), "{text}");
+        assert!(!text.contains("0x9000 direct"), "{text}");
 
         // GetLength sites that saw arrays do not speculate on the getter of the other receivers.
         let get_length = assemble(|_| {
@@ -1186,22 +1284,25 @@ pub(crate) mod property_access {
                 Instruction::Return { value: r(5) },
             ]
         });
-        for (feedback, calls_getter) in [
+        for (feedback, reads_getter) in [
             (None, true),
             (Some(crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH), false),
         ] {
             let mut snapshot = snapshot_for(&get_length, test_layout());
-            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry(0x100, true)])]);
+            let entry = entry(0x100, true);
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry])]);
             let keyed = feedback.map(|bits| crate::snapshot::KeyedFeedbackSnapshot { bits });
             snapshot.executables[0].feedback.keyed = snapshot.add(keyed.as_slice());
             snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
             let text = dump(&optimized_graph(&snapshot), &test_layout());
-            assert_eq!(text.contains("CallNativeAccessor"), calls_getter, "{text}");
+            assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
 
-        // Entries that validated the getter differently still share its cached value.
-        let cached = |shape: u64, validated: bool| {
-            let mut entry = entry(shape, validated);
+        // A cached value takes precedence over the field read.
+        let mut snapshot = snapshot_for(&program, test_layout());
+        let cached = |shape: u64| {
+            let mut entry = entry(shape, true);
             entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
             entry.prototype = Some(CellId::from_address(0x7000));
             entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1210,11 +1311,10 @@ pub(crate) mod property_access {
             }
             entry
         };
-        let text = dump_with_caches(
-            &program,
-            vec![cache(vec![cached(0x100, true), cached(0x200, false)])],
-            Vec::new(),
-        );
+        let cache = cache(vec![cached(0x100), cached(0x200)]);
+        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
+        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
@@ -1389,7 +1489,17 @@ pub(crate) mod property_access {
             snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot { bits: keyed_bits }]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
         snapshot.runtime.layout.typed_array_kind_uint16 = 3;
+        snapshot.runtime.layout.typed_array_kind_float32 = 10;
+        snapshot.runtime.layout.typed_array_kind_float64 = 11;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn unprofiled_indexed_loads_cover_sparse_typed_array_kind_ids() {
+        let text = dump_element_loads(0, vec![(0, ExitKind::NoFeedback)]);
+        for element in ["Float32", "Float64"] {
+            assert!(text.contains(&format!("LoadElementAt TypedArray({element})")), "{text}");
+        }
     }
 
     #[test]
@@ -1430,11 +1540,19 @@ pub(crate) mod property_access {
         let text = dump_element_loads(1 | (1 << 5) | (1 << 6), Vec::new());
         assert!(text.contains("LoadElementAt Holey"), "{text}");
         assert!(text.contains("CheckNotHole"), "{text}");
-        // Out of bounds accesses, other keys, several kinds and failed
+        // Sites that have seen missing elements handle them directly and exit for
+        // unexpected receivers until an exit shows the slow path is needed.
+        for kind in [1 << 5, 1 << 6] {
+            let text = dump_element_loads(1 | kind | (1 << 8), Vec::new());
+            assert!(text.contains("BranchPlainArrayPrototypeChain"), "{text}");
+            assert!(text.contains("Exit SlowPath"), "{text}");
+            assert!(!text.contains("CallSlowPath GetByValue"), "{text}");
+        }
+        // Other keys, several kinds and failed
         // speculations branch on the elements kinds the feedback saw, and
         // take the slow path for anything else.
         for (bits, exit_sites) in [
-            (1 | (1 << 5) | (1 << 8), Vec::new()),
+            (1 | (1 << 5) | (1 << 8), vec![(0, ExitKind::SlowPath)]),
             (1 | 2 | (1 << 5), Vec::new()),
             (1 | (1 << 5) | (1 << 9), Vec::new()),
             (
@@ -1565,22 +1683,28 @@ pub(crate) mod property_access {
         layout.typed_array_kind_uint8_clamped = 1;
         layout.typed_array_kind_uint16 = 2;
         layout.typed_array_kind_uint32 = 3;
-        layout.typed_array_kind_int8 = 4;
-        layout.typed_array_kind_int16 = 5;
-        layout.typed_array_kind_int32 = 6;
-        layout.typed_array_kind_float32 = 7;
-        layout.typed_array_kind_float64 = 8;
+        layout.typed_array_kind_int8 = 5;
+        layout.typed_array_kind_int16 = 6;
+        layout.typed_array_kind_int32 = 7;
+        layout.typed_array_kind_float32 = 10;
+        layout.typed_array_kind_float64 = 11;
+        snapshot.executables[0].exit_sites = snapshot.add(&[(0, ExitKind::NoFeedback)]);
+        let unprofiled = dump(&optimized_graph(&snapshot), &test_layout());
         for (kind, element) in [
             (0, TypedArrayElement::Uint8),
             (1, TypedArrayElement::Uint8Clamped),
             (2, TypedArrayElement::Uint16),
             (3, TypedArrayElement::Uint32),
-            (4, TypedArrayElement::Int8),
-            (5, TypedArrayElement::Int16),
-            (6, TypedArrayElement::Int32),
-            (7, TypedArrayElement::Float32),
-            (8, TypedArrayElement::Float64),
+            (5, TypedArrayElement::Int8),
+            (6, TypedArrayElement::Int16),
+            (7, TypedArrayElement::Int32),
+            (10, TypedArrayElement::Float32),
+            (11, TypedArrayElement::Float64),
         ] {
+            assert!(
+                unprofiled.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                "{unprofiled}"
+            );
             snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
                 bits: 1 | (1 << (9 + kind)),
             }]);
@@ -1790,6 +1914,85 @@ pub(crate) mod inlining {
                 Instruction::Return { value: r(5) },
             ]
         })
+    }
+
+    #[test]
+    fn only_a_fresh_closure_can_spend_the_last_partial_inlining_budget() {
+        let fresh = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::NewFunction {
+                    dst: r(6),
+                    shared_function_data_index: 0,
+                    home_object: None,
+                },
+                call(r(5), r(6), c(0), vec![c(1)]),
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let function = function(true, false);
+        let template = |shared_data, index| {
+            Some(crate::snapshot::ClosureTemplateSnapshot {
+                sample_slot: crate::snapshot::SampleSlot(0x1000 + u64::from(index) * 8),
+                shape: CellId::from_address(0x2000),
+                shared_data,
+                words: List::empty(),
+                slots: List::empty(),
+                inline_executable: Some(index),
+            })
+        };
+        let mut snapshot = snapshot_with_callee(&fresh, &identity, function);
+        snapshot.executables[0].closure_templates = snapshot.add(&[template(function.shared_data, 1)]);
+        snapshot.options.inlining.always_inlined_instructions = 0;
+        snapshot.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(!text.contains("AllocateFunction"), "{text}");
+
+        snapshot.options.inlining.budget_instructions = 0;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(text.contains("AllocateFunction"), "{text}");
+
+        // The outer closure spends the last instruction before its body calls the inner one.
+        let mut nested = snapshot_with_callee(&fresh, &fresh, function);
+        let inner = InlinedFunctionSnapshot {
+            function: CellId::from_address(0x6000),
+            shared_data: CellId::from_address(0x6100),
+            ..function
+        };
+        add_program(&mut nested, &identity, test_layout());
+        nested.executables[2].cell = CellId::from_address(0x300);
+        nested.executables[2].function = Some(inner);
+        nested.executables[2].environment = Some(CellId::from_address(ENVIRONMENT));
+        nested.executables[0].closure_templates = nested.add(&[template(function.shared_data, 1)]);
+        nested.executables[1].closure_templates = nested.add(&[template(inner.shared_data, 2)]);
+        nested.options.inlining.always_inlined_instructions = 0;
+        nested.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&nested), &test_layout());
+        assert!(text.contains("CallSlowPath Call @e1:"), "{text}");
+
+        nested.options.inlining.budget_instructions = 5;
+        let text = dump(&optimized_graph(&nested), &test_layout());
+        assert!(!text.contains("AllocateFunction"), "{text}");
+
+        let mut ordinary = snapshot_with_callee(&caller(), &identity, function);
+        ordinary.options.inlining.always_inlined_instructions = 0;
+        ordinary.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&ordinary), &test_layout());
+        assert!(text.contains("Call"), "{text}");
+    }
+
+    #[test]
+    fn inlining_a_polymorphic_call_does_not_embed_the_sample_closure() {
+        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let function = function(true, false);
+        let mut snapshot = snapshot_with_callee(&caller(), &identity, function);
+        let calls = snapshot.executables[0].feedback.call;
+        snapshot[calls][0].flags |= crate::snapshot::call_feedback_flags::POLYMORPHIC;
+        let graph = optimized_graph(&snapshot);
+        assert!(dump(&graph, &test_layout()).contains("CheckClosure"));
+        assert!(graph.embedded_cells.contains(&function.shared_data));
+        assert!(!graph.embedded_cells.contains(&function.function));
     }
 
     /// The IR of `return a0.value` whose cache entries call getters that
@@ -2002,7 +2205,6 @@ pub(crate) mod inlining {
                     Instruction::GetInitializedBinding {
                         value_feedback: 0,
                         dst: r(5),
-                        identifier: crate::bytecode::IdentifierTableIndex(0),
                         cache: crate::bytecode::EnvironmentCoordinate { hops: 1, index: 2 },
                     },
                     Instruction::GetGlobal {
@@ -2018,7 +2220,6 @@ pub(crate) mod inlining {
                         rhs: r(6),
                     },
                     Instruction::SetLexicalBinding {
-                        identifier: crate::bytecode::IdentifierTableIndex(0),
                         src: dst,
                         cache: crate::bytecode::EnvironmentCoordinate { hops: 1, index: 2 },
                     },
@@ -2046,7 +2247,7 @@ pub(crate) mod inlining {
             [[B3]] <- [[B2]], [[B7]]:
               [[V15]] = Phi ([[V9]], [[V12]])
               EnsureFrameInitialized
-              [[V16]] = CallSlowPath Add @18 ([[V6]], [[V15]]) [[[FS1]]]
+              [[V16]] = CallSlowPath Add @16 ([[V6]], [[V15]]) [[[FS1]]]
               BranchBindingMutable 2 ([[V5]]) -> [[B4]], [[B8]]
             [[B4]] <- [[B3]]:
               [[V20]] = LoadEnvironmentBinding 2 ([[V5]])
@@ -2058,19 +2259,19 @@ pub(crate) mod inlining {
               [[V29]] = EmptyToUndefined ([[V16]])
               Return ([[V29]])
             [[B7]] <- [[B1]] cold:
-              [[V12]] = CallSlowPath GetGlobal @10 [[[FS0]]]
+              [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
             [[B8]] <- [[B3]] cold:
               Jump [[B10]]
             [[B9]] <- [[B4]] cold:
               Jump [[B10]]
             [[B10]] <- [[B8]], [[B9]] cold:
-              CallSlowPath SetLexicalBinding @24 ([[V16]]) [[[FS2]]]
+              CallSlowPath SetLexicalBinding @22 ([[V16]]) [[[FS2]]]
               Jump [[B6]]
             frame states:
-              [[FS0]]: pc 10 at {r5=[[V6]]}
-              [[FS1]]: pc 18 after -> r7 {} frame [r7]
-              [[FS2]]: pc 24 at {r7=[[V16]]}
+              [[FS0]]: pc 8 at {r5=[[V6]]}
+              [[FS1]]: pc 16 after -> r7 {} frame [r7]
+              [[FS2]]: pc 22 at {r7=[[V16]]}
             ",
         );
         // Inlined callees have constant ones: those of their function.
@@ -2093,7 +2294,7 @@ pub(crate) mod inlining {
             [[B4]] <- [[B3]], [[B9]]:
               [[V20]] = Phi ([[V14]], [[V17]])
               PublishFrame
-              [[V21]] = CallSlowPath Add @e1:18 ([[V11]], [[V20]]) [[[FS3]]]
+              [[V21]] = CallSlowPath Add @e1:16 ([[V11]], [[V20]]) [[[FS3]]]
               BranchBindingMutable 2 ([[V10]]) -> [[B5]], [[B10]]
             [[B5]] <- [[B4]]:
               [[V25]] = LoadEnvironmentBinding 2 ([[V10]])
@@ -2108,21 +2309,21 @@ pub(crate) mod inlining {
               Return ([[V34]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
-              [[V17]] = CallSlowPath GetGlobal @e1:10 [[[FS2]]]
+              [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
               Jump [[B4]]
             [[B10]] <- [[B4]] cold:
               Jump [[B12]]
             [[B11]] <- [[B5]] cold:
               Jump [[B12]]
             [[B12]] <- [[B10]], [[B11]] cold:
-              CallSlowPath SetLexicalBinding @e1:24 ([[V21]]) [[[FS4]]]
+              CallSlowPath SetLexicalBinding @e1:22 ([[V21]]) [[[FS4]]]
               Jump [[B7]]
             frame states:
               [[FS0]]: pc 1 at {} frame [a0]
               [[FS1]]: pc 1 after -> r5 {}
-              [[FS2]]: e1 pc 10 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r5=[[V11]]} in [[FS1]]
-              [[FS3]]: e1 pc 18 after -> r7 {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=#empty} in [[FS1]]
-              [[FS4]]: e1 pc 24 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=[[V21]]} in [[FS1]]
+              [[FS2]]: e1 pc 8 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r5=[[V11]]} in [[FS1]]
+              [[FS3]]: e1 pc 16 after -> r7 {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=#empty} in [[FS1]]
+              [[FS4]]: e1 pc 22 at {r0=#empty, r2=#empty, r3=#empty, r4=#empty, r7=[[V21]]} in [[FS1]]
             ",
         );
     }
@@ -2800,6 +3001,26 @@ fn dump_bitwise_or(feedback: u8) -> String {
 }
 
 #[test]
+fn subtract_boolean_operands_as_integers() {
+    let program = assemble(|_| {
+        vec![
+            Instruction::Sub {
+                dst: r(5),
+                lhs: a(0),
+                rhs: r(6),
+                arith_feedback: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::BOOLEAN]);
+    let text = dump(&optimized_graph(&snapshot), &test_layout());
+    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert!(text.contains("Int32Sub") && !text.contains("CallSlowPath"), "{text}");
+}
+
+#[test]
 fn bitwise_operands_that_were_booleans_are_read_as_int32s() {
     use crate::snapshot::arith_feedback::{BOOLEAN, INT32, OTHER, STRING};
     let text = dump_bitwise_or(INT32 | BOOLEAN);
@@ -2855,7 +3076,6 @@ fn captured_object_bindings_are_guarded_before_becoming_constants() {
             Instruction::GetInitializedBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate,
             },
             Instruction::Return { value: r(5) },
@@ -2899,7 +3119,6 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             Instruction::GetInitializedBinding {
                 value_feedback: 0,
                 dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
                 cache: coordinate,
             },
             Instruction::GetByValue {

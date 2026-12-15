@@ -42,7 +42,7 @@ use std::sync::Arc;
 crate::render_state::held_node_entries!();
 
 mod installed_styles;
-mod main_thread_entries;
+pub(crate) mod main_thread_entries;
 mod planned_rows;
 
 pub(crate) use installed_styles::{ElementInstall, StyledRows};
@@ -729,8 +729,7 @@ pub(crate) enum OwedImageResources {
     /// owns, and the box's style resources.
     GeneratedImage {
         generator: StyleNodeID,
-        pseudo_element: super::tree_builder::FfiPseudoElement,
-        image: super::tree_builder::FfiGeneratedImage,
+        image: super::tree_plan::GeneratedImage,
     },
 }
 
@@ -852,12 +851,10 @@ impl FreedSubtree {
             }
             for &slot in &self.rows {
                 host_tables.rows_with_layer_image_paint_facts.borrow_mut().remove(&slot);
-                let provider = host_tables.owned_image_providers.borrow_mut().remove(&slot);
-                if let Some(provider) = provider {
-                    crate::layout::tree_mutation::destroy_owned_image_provider(main_thread, provider);
-                }
-                let observers = host_tables.replace_image_observers(slot, std::ptr::null_mut());
-                crate::layout::tree_mutation::destroy_image_observers(main_thread, observers);
+                // NB: The image drops its client set as it goes, which never re-enters the arena.
+                let image = host_tables.owned_image_providers.borrow_mut().remove(&slot);
+                drop(image);
+                host_tables.drop_style_images(slot);
             }
         }
         for reset in self.paintable_row_resets {
@@ -1074,7 +1071,7 @@ struct StyleNodeTables {
     /// which republishes the resources its style names. No reader holds a borrow across a host call.
     svg_attribute_facts: CowMap<StyleNodeID, super::svg_formatting_context::FfiSvgAttributeFacts>,
     /// The parsed MathML attributes each MathML element published, keyed by its style node.
-    math_attribute_facts: CowMap<StyleNodeID, super::math_formatting_context::FfiMathAttributeFacts>,
+    math_attribute_facts: CowMap<StyleNodeID, super::math_formatting_context::MathAttributeFacts>,
     /// The `points` list each <polyline> and <polygon> published beside its facts.
     svg_points: CowMap<StyleNodeID, std::sync::Arc<[super::svg_formatting_context::FfiFloatPoint]>>,
     /// One entry per addressable character covered by a text positioning element's attribute lists.
@@ -1281,6 +1278,8 @@ pub(crate) struct LayoutNodeArena {
     /// One bit for each row, by slot index: whether such a change is a change of the row itself or of its child
     /// list.
     pub(crate) rows_with_changes_of_their_own: Vec<u64>,
+    /// What the marks tell of the pending layout tree build, kept between the reads that leave the build pending.
+    pub(crate) pending_build_child_lists: super::tree_builder::PendingBuildChildLists,
     /// Whether a layout tree build changed the tree since a layout round last left layout up to date.
     pub(crate) tree_was_built_ahead_of_layout: bool,
     /// The size of the viewport the last layout round that left layout up to date laid the document out in, in raw CSS
@@ -1384,6 +1383,8 @@ pub(crate) struct LayoutNodeArena {
     /// The natural size layout last negotiated for the box of an `<svg>` document element, and that
     /// box. An `<object>` showing the document is sized from it.
     document_svg_root_natural_size: Option<(NodeSlotId, crate::css::style::NaturalSize)>,
+    /// The max-content inline size of the document's content as the last full layout measured it, if it was asked to.
+    max_content_inline_size: Option<CssPixels>,
     container_bases_read_by_committed_layout:
         CowMap<NodeSlotId, Vec<(StyleNodeID, crate::css::style::ContainerUnitBases)>>,
     /// The document element's natural size as it was last handed to the `<object>` showing the
@@ -1497,6 +1498,7 @@ impl LayoutNodeArena {
             rows_marked_for_layout_themselves: Vec::new(),
             rows_with_rows_marked_for_layout_inside: Vec::new(),
             rows_with_changes_of_their_own: Vec::new(),
+            pending_build_child_lists: Default::default(),
             tree_was_built_ahead_of_layout: false,
             settled_viewport_size: None,
             pre_order_labels: ForkVec::default(),
@@ -1547,6 +1549,7 @@ impl LayoutNodeArena {
             nodes_enrolled_for_replaced_content_facts_sync: Vec::new(),
             owned_image_natural_sizes: Default::default(),
             document_svg_root_natural_size: None,
+            max_content_inline_size: None,
             container_bases_read_by_committed_layout: Default::default(),
             handed_over_document_svg_root_natural_size: (None),
             layout_style_snapshot_commit: Vec::new(),
@@ -1592,14 +1595,6 @@ impl LayoutNodeArena {
 
     pub(crate) fn note_layout_commit(&mut self) {
         self.layout_commit_count += 1;
-    }
-
-    pub(crate) fn reset_cached_intrinsic_sizes(&mut self, node: NodeSlotId) {
-        debug_assert!(
-            !self.layout_pass_is_running(),
-            "a node's intrinsic sizes became stale while a layout pass ran"
-        );
-        self.memo_invalidations.note_intrinsic_sizes_dropped(node.slot_index());
     }
 
     /// What writes did to the boxes the layout stage's run memos hold entries of since the stage last took it.
@@ -1652,11 +1647,13 @@ impl LayoutNodeArena {
         );
         let mut data = self.write_shape(slot);
         data.set_kind(construction_facts.kind);
+        let construction_fact_word = super::node_facts::construction_fact_word(&construction_facts);
         data.set_flags(super::node_facts::construction_flags(
             construction_facts.kind,
             construction_facts.is_anonymous,
-            super::node_facts::construction_fact_word(&construction_facts),
+            construction_fact_word,
         ));
+        data.set_element_facts(super::node_facts::construction_element_facts(construction_fact_word));
         data.set_dom_paint_facts(construction_facts.dom_paint_facts);
         self.set_node_style_node(slot, StyleNodeID::from_raw(construction_facts.style_node));
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
@@ -2442,6 +2439,12 @@ impl LayoutNodeArena {
         self.style_node_tables.implicit_anchor_elements.get(&element).copied()
     }
 
+    pub(super) fn may_have_anchor_candidates(&self) -> bool {
+        !self.style_node_tables.anchor_name_elements.is_empty()
+            || !self.style_node_tables.implicit_anchor_candidates.is_empty()
+            || !self.rows_positioned_against_implicit_anchor.is_empty()
+    }
+
     pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId) -> bool {
         if super::node_facts::has_flag(self.data(node), NodeFlag::HasAnchorNames) {
             return true;
@@ -2624,6 +2627,31 @@ impl LayoutNodeArena {
         }
     }
 
+    /// https://drafts.csswg.org/css-anchor-position-1/#determine-position-fallback-styles
+    /// Marks the boxes laid out with position options for relayout, as whether an option fits depends on where its
+    /// anchors are scrolled to, and which option a name refers to can depend on the cascade layer order. Their boxes stay,
+    /// so each keeps its last successful position option.
+    /// NB: Each option can read other anchors, through anchor() or a position-anchor of its own, so any scroll may change
+    ///     which of them fits.
+    pub(crate) fn mark_boxes_with_position_options_for_layout(&mut self) {
+        if self.position_options_in_use.is_empty() {
+            return;
+        }
+        let scrolled: Vec<NodeSlotId> = self
+            .position_options_in_use
+            .keys()
+            .copied()
+            .filter(|&node| self.slot_is_live(node))
+            .collect();
+        for node in scrolled {
+            let confined = self.node_is_partial_relayout_boundary(node);
+            if confined {
+                self.set_node_flag(node, NodeFlag::NeedsOwnGeometryUpdate, true);
+            }
+            self.set_needs_layout_update(node, !confined);
+        }
+    }
+
     /// The scroll state reads the offsets the rows hold, so it is read again before it is published next whenever one
     /// of them moves.
     fn note_scroll_offsets_moved(&mut self) {
@@ -2683,35 +2711,38 @@ impl LayoutNodeArena {
             pseudo_element_scroll_offsets,
             writing_suggestion,
         } = &mut self.style_node_tables;
-        counters_sets.forget(style_node);
-        generated_content.forget(style_node);
-        let removed_svg_attribute_facts = svg_attribute_facts.remove(&style_node);
-        svg_points.remove(&style_node);
-        svg_text_positions.remove(&style_node);
-        math_attribute_facts.remove(&style_node);
-        implicit_anchor_elements.retain(|element, anchor| *element != style_node && *anchor != style_node);
-        let removed_implicit_anchor = implicit_anchor_candidates.remove(&style_node);
+        // A text node can belong to the focused control and carry a writing suggestion,
+        // but only elements and their pseudo-elements have entries in the other tables.
         identities_in_focused_text_control.remove(&style_node);
-        element_scroll_offsets.remove(&style_node);
-        pseudo_element_scroll_offsets.remove(&style_node);
-        if writing_suggestion
+        if style_node.element_index().is_some() {
+            counters_sets.forget(style_node);
+            generated_content.forget(style_node);
+            let removed_svg_attribute_facts = svg_attribute_facts.remove(&style_node);
+            svg_points.remove(&style_node);
+            svg_text_positions.remove(&style_node);
+            math_attribute_facts.remove(&style_node);
+            implicit_anchor_elements.retain(|element, anchor| *element != style_node && *anchor != style_node);
+            let removed_implicit_anchor = implicit_anchor_candidates.remove(&style_node);
+            element_scroll_offsets.remove(&style_node);
+            pseudo_element_scroll_offsets.remove(&style_node);
+            // A retired shadow host takes its tree scope with it. The registry withdraws no names from a
+            // scope it can no longer name.
+            anchor_name_elements.retain(|name, _| name.scope_host != Some(style_node));
+            if removed_implicit_anchor {
+                self.record_partial_relayout_escape();
+            }
+            // The SVG facts let go of the reference atoms they hold as they leave.
+            if let Some(removed) = removed_svg_attribute_facts {
+                self.retain_published_reference_atoms(
+                    [0; PUBLISHED_REFERENCE_ATOM_COUNT],
+                    Self::published_reference_atoms(&removed),
+                );
+            }
+        } else if writing_suggestion
             .as_ref()
             .is_some_and(|suggestion| suggestion.text == style_node)
         {
             *writing_suggestion = None;
-        }
-        // A retired shadow host takes its tree scope with it. The registry withdraws no names from a
-        // scope it can no longer name.
-        anchor_name_elements.retain(|name, _| name.scope_host != Some(style_node));
-        if removed_implicit_anchor {
-            self.record_partial_relayout_escape();
-        }
-        // The SVG facts let go of the reference atoms they hold as they leave.
-        if let Some(removed) = removed_svg_attribute_facts {
-            self.retain_published_reference_atoms(
-                [0; PUBLISHED_REFERENCE_ATOM_COUNT],
-                Self::published_reference_atoms(&removed),
-            );
         }
         loop {
             let row = self.first_rows_by_style_node.head(style_node);
@@ -2782,8 +2813,8 @@ impl LayoutNodeArena {
         new: Option<LayoutStyleRef>,
     ) {
         if previous == new
-            || self.last_successful_position_options.is_empty()
-            || !self.last_successful_position_options.contains_key(&slot)
+            || (!self.last_successful_position_options.contains_key(&slot)
+                && !self.position_options_in_use.contains_key(&slot))
         {
             return;
         }
@@ -2797,6 +2828,7 @@ impl LayoutNodeArena {
         };
         if made_fallback_sensitive_change {
             self.last_successful_position_options.remove(&slot);
+            self.position_options_in_use.remove(&slot);
         }
     }
 
@@ -3517,6 +3549,14 @@ impl LayoutNodeArena {
         self.document_svg_root_natural_size = Some((root_box, natural_size));
     }
 
+    pub(crate) fn note_max_content_inline_size(&mut self, size: Option<CssPixels>) {
+        self.max_content_inline_size = size;
+    }
+
+    pub(crate) fn max_content_inline_size(&self) -> Option<CssPixels> {
+        self.max_content_inline_size
+    }
+
     pub(crate) fn note_container_bases_read_by_committed_layout(
         &mut self,
         reads: Vec<super::run_state::ContainerLengthRead>,
@@ -3753,7 +3793,7 @@ impl LayoutNodeArena {
 
     /// The parsed MathML attributes of the element a row is built for. A row built for no MathML element answers
     /// with the default facts, in which every attribute is absent.
-    pub(crate) fn math_attribute_facts(&self, id: NodeSlotId) -> super::math_formatting_context::FfiMathAttributeFacts {
+    pub(crate) fn math_attribute_facts(&self, id: NodeSlotId) -> super::math_formatting_context::MathAttributeFacts {
         self.dom_node_style_node(id)
             .and_then(|style_node| self.style_node_tables.math_attribute_facts.get(&style_node).copied())
             .unwrap_or_default()
@@ -3762,7 +3802,7 @@ impl LayoutNodeArena {
     pub(crate) fn set_style_node_math_attribute_facts(
         &mut self,
         style_node: StyleNodeID,
-        facts: super::math_formatting_context::FfiMathAttributeFacts,
+        facts: super::math_formatting_context::MathAttributeFacts,
     ) {
         self.style_node_tables.math_attribute_facts.insert(style_node, facts);
     }
@@ -3794,8 +3834,7 @@ impl LayoutNodeArena {
     }
 
     /// The element an SVG reference resolves to, named by the atom its URL fragment interned to.
-    /// `SVGGraphicsElement::resolve_fragment_identifier_to_element` asks the document first and the
-    /// shadow tree the referring element sits in second, so the lookup is made in that order.
+    /// The document is asked first and the shadow tree the referring element sits in second.
     pub(crate) fn element_by_svg_reference(&self, referrer: StyleNodeID, name: u32) -> Option<StyleNodeID> {
         let name = crate::css::style::index::StyleAtomID(name);
         if name.is_none() {
@@ -4401,7 +4440,12 @@ impl LayoutNodeArena {
         changes_layout_affecting_style
     }
 
-    fn notify_shell_of_style_change(&self, host_calls: HostCalls<'_>, slot: NodeSlotId, attach_resources: bool) {
+    pub(crate) fn notify_shell_of_style_change(
+        &self,
+        host_calls: HostCalls<'_>,
+        slot: NodeSlotId,
+        attach_resources: bool,
+    ) {
         host_calls.shell_style_changed(slot, attach_resources);
     }
 
@@ -4663,6 +4707,7 @@ impl LayoutNodeArena {
         let mut data = self.write_shape(slot);
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, false, construction_facts));
+        data.set_element_facts(super::node_facts::construction_element_facts(construction_facts));
         let math_layout_kind =
             super::math_formatting_context::MathLayoutKind::from_construction_facts(construction_facts);
         if math_layout_kind != super::math_formatting_context::MathLayoutKind::NotMathML {
@@ -5658,6 +5703,14 @@ impl LayoutNodeArena {
         }
     }
 
+    /// The position option the committed layout of the box `node` uses, if it has position options.
+    pub(crate) fn position_option_in_use(
+        &self,
+        node: NodeSlotId,
+    ) -> Option<super::abspos_inputs::PositionOptionChoice> {
+        self.position_options_in_use.get(&node).copied()
+    }
+
     /// https://drafts.csswg.org/css-anchor-position-1/#last-successful-position-option
     pub(crate) fn last_successful_position_option(
         &self,
@@ -5962,6 +6015,34 @@ impl LayoutNodeArena {
         self.with_style_store(|engine| CaseLanguage::from_tag(engine.text_language_tag(node)))
     }
 
+    /// The language of a text or of the content of a box, which selects the OpenType language system its fonts shape
+    /// its text in. An anonymous box has the language of the box it's in.
+    pub(crate) fn shaping_language(&self, id: NodeSlotId) -> libgfx_rust::text_layout::ShapingLanguage {
+        use libgfx_rust::text_layout::ShapingLanguage;
+        if self.data(id).kind.get() == NodeKind::GeneratedTextNode {
+            return self
+                .generated_text_language_tag(id)
+                .as_deref()
+                .map_or_else(ShapingLanguage::default, ShapingLanguage::from_tag);
+        }
+        let mut id = id;
+        loop {
+            if let Some(node) = self.node_style_node(id) {
+                return self.with_style_store(|engine| {
+                    ShapingLanguage::from_tag(if node.text_index().is_some() {
+                        engine.text_line_break_language_tag(node)
+                    } else {
+                        engine.element_language_tag(node)
+                    })
+                });
+            }
+            id = self.data(id).parent.get();
+            if id.is_invalid() {
+                return ShapingLanguage::default();
+            }
+        }
+    }
+
     pub(crate) fn set_text_content(&mut self, id: NodeSlotId, content: TextContent) {
         let mut state = self.text_node_state_mut(id);
         if let Some(previous) = state.content.as_mut()
@@ -6043,10 +6124,13 @@ impl LayoutNodeArena {
         }
     }
 
-    /// The text rows that wait for their text to be rendered again, by slot index.
-    pub(super) fn text_rows_awaiting_sync(&self) -> Box<[NodeSlotId]> {
-        let mut rows: Box<[NodeSlotId]> = self.pending_text_nodes_for_content_sync().into_boxed_slice();
-        rows.sort_unstable_by_key(|row| row.index);
+    /// Share the pending set with the snapshot. A style update can publish the rows many times
+    /// before the next text sync, and readers only need to test membership.
+    pub(super) fn text_rows_awaiting_sync(&self) -> CowSet<NodeSlotId> {
+        let mut rows = self.text_nodes_enrolled_for_content_sync.clone();
+        for row in self.built_text_rows_still_awaiting_sync() {
+            rows.insert(row);
+        }
         rows
     }
 
@@ -6369,16 +6453,15 @@ impl LayoutNodeArena {
         invalidation: AncestorInvalidation,
         intrinsic_sizes: AncestorIntrinsicSizes,
     ) {
-        self.invalidate_one(node, invalidation);
-        let mut ancestor_intrinsic_sizes = intrinsic_sizes;
-        if intrinsic_sizes == AncestorIntrinsicSizes::Reset
-            && super::node_facts::kind_is_box(self.data(node).kind.get())
-        {
-            self.reset_cached_intrinsic_sizes(node);
-            if self.box_contributes_to_no_ancestor_intrinsic_size(node) {
-                ancestor_intrinsic_sizes = AncestorIntrinsicSizes::Kept;
-            }
-        }
+        let reset_intrinsic_sizes = intrinsic_sizes == AncestorIntrinsicSizes::Reset
+            && super::node_facts::kind_is_box(self.data(node).kind.get());
+        self.invalidate_one(node, invalidation, reset_intrinsic_sizes);
+        let ancestor_intrinsic_sizes =
+            if reset_intrinsic_sizes && self.box_contributes_to_no_ancestor_intrinsic_size(node) {
+                AncestorIntrinsicSizes::Kept
+            } else {
+                intrinsic_sizes
+            };
         self.invalidate_ancestors_for_change_below(node, invalidation, ancestor_intrinsic_sizes);
     }
 
@@ -6403,14 +6486,11 @@ impl LayoutNodeArena {
         invalidation: AncestorInvalidation,
         intrinsic_sizes: AncestorIntrinsicSizes,
     ) -> AncestorIntrinsicSizes {
-        self.invalidate_one(ancestor, invalidation);
-        if intrinsic_sizes == AncestorIntrinsicSizes::Reset
-            && super::node_facts::kind_is_box(self.data(ancestor).kind.get())
-        {
-            self.reset_cached_intrinsic_sizes(ancestor);
-            if self.content_does_not_size_box(ancestor) {
-                return AncestorIntrinsicSizes::Kept;
-            }
+        let reset_intrinsic_sizes = intrinsic_sizes == AncestorIntrinsicSizes::Reset
+            && super::node_facts::kind_is_box(self.data(ancestor).kind.get());
+        self.invalidate_one(ancestor, invalidation, reset_intrinsic_sizes);
+        if reset_intrinsic_sizes && self.content_does_not_size_box(ancestor) {
+            return AncestorIntrinsicSizes::Kept;
         }
         intrinsic_sizes
     }
@@ -6428,14 +6508,12 @@ impl LayoutNodeArena {
             .is_some_and(|style| style.is_absolutely_positioned())
     }
 
-    pub(super) fn invalidate_one(&mut self, node: NodeSlotId, invalidation: AncestorInvalidation) {
-        if invalidation == AncestorInvalidation::StructuralChange {
-            self.memo_invalidations.note_structural_inline_change(node);
-        }
-        self.bump_fragment_cache_epoch(node);
-    }
-
-    pub(super) fn bump_fragment_cache_epoch(&mut self, node: NodeSlotId) {
+    pub(super) fn invalidate_one(
+        &mut self,
+        node: NodeSlotId,
+        invalidation: AncestorInvalidation,
+        reset_intrinsic_sizes: bool,
+    ) {
         let epoch = self.unpublished_facts_mut(node).fragment_cache_epoch;
         *epoch = epoch.wrapping_add(1);
         let epoch = *epoch;
@@ -6446,7 +6524,8 @@ impl LayoutNodeArena {
             !self.layout_pass_is_running(),
             "a node's committed fragments became stale while a layout pass ran"
         );
-        self.memo_invalidations.note_fragment_cache_epoch_bumped(node);
+        self.memo_invalidations
+            .note_fragment_cache_epoch_bumped(node, invalidation, reset_intrinsic_sizes);
     }
 
     pub(crate) fn invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(&mut self, node: NodeSlotId) {
@@ -6983,21 +7062,17 @@ pub(crate) fn prepare_row_for_detach(host_calls: HostCalls<'_>, arena: &mut Layo
     host_calls.row_detached(row, arena.data(row).kind.get());
 }
 
-/// The host half of a row leaving the layout tree: the image observers it holds are dropped, and
+/// The host half of a row leaving the layout tree: the style images it holds are dropped, and
 /// the image provider it owns is told.
 pub(crate) fn tell_host_of_row_detach(main_thread: &MainThread, row: NodeSlotId, kind: NodeKind) {
     let Some(host_tables) = main_thread.host_tables() else {
         return;
     };
     if super::tree_builder::node_kind_is_node_with_style(kind) {
-        let observers = host_tables.replace_image_observers(row, std::ptr::null_mut());
-        crate::layout::tree_mutation::destroy_image_observers(main_thread, observers);
+        host_tables.drop_style_images(row);
     }
     if kind == NodeKind::ImageBox {
-        crate::layout::tree_mutation::notify_owned_image_provider_of_detach(
-            main_thread,
-            host_tables.owned_image_provider(row),
-        );
+        host_tables.tell_owned_image_provider_of_detach(row);
     }
 }
 
@@ -7091,11 +7166,6 @@ pub unsafe extern "C" fn document_host_set_style_record_host_callbacks(
     callbacks: FfiStyleRecordHostCallbacks,
 ) {
     host.host_tables().style_record_host.set(Some(callbacks));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_root(host: &DocumentHost, read: &crate::render_state::BegunRead) -> NodeSlotId {
-    read_arena(host, read, (), |arena, ()| arena.layout_root())
 }
 
 /// Whether the layout of `host`'s document is up to date, where the host knows it without asking and no frame brings
@@ -7564,7 +7634,7 @@ mod tests {
         )));
 
         let owed = LayoutChange::StyleNodeChanged {
-            old: Some(element),
+            old: element,
             new: None,
             generated_for: Default::default(),
         }
@@ -7674,6 +7744,34 @@ mod tests {
         arena
             .free_subtree(content)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
+    fn retiring_a_text_node_clears_its_editing_state() {
+        use crate::css::style::tree::StyleNodeID;
+        let mut arena = LayoutNodeArena::new();
+        let text = StyleNodeID::text(2);
+        let element = StyleNodeID::element(2);
+        arena.set_identity_in_focused_text_control(text, true);
+        arena.set_writing_suggestion(Some(super::PublishedWritingSuggestion {
+            text,
+            offset: 1,
+            remainder: vec![u16::from(b'a')],
+        }));
+
+        let in_control = |arena: &LayoutNodeArena| {
+            arena
+                .style_node_tables
+                .identities_in_focused_text_control
+                .contains(&text)
+        };
+        arena.forget_style_node(element);
+        assert!(arena.writing_suggestion().is_some());
+        assert!(in_control(&arena));
+
+        arena.forget_style_node(text);
+        assert!(arena.writing_suggestion().is_none());
+        assert!(!in_control(&arena));
     }
 
     #[test]
@@ -7840,7 +7938,9 @@ mod tests {
 
         engine.set_element_table_spans(element, TableSpans::default());
         arena.reset_layout_update_flags_in_subtree(cell);
-        crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }.apply(&mut arena);
+        crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }
+            .apply_owing(&mut arena)
+            .pay(&crate::stage::MainThread::for_test());
         assert_eq!(arena.data(cell).table_column_span, 1);
         assert_eq!(arena.data(cell).table_row_span, 1);
         assert!(arena.node_needs_layout_update(cell));
@@ -8396,7 +8496,8 @@ mod tests {
                     mode: AbsposAxisMode::InsetFromRect,
                     alignment: Some(AbsposAxisAlignment::Stretch),
                 },
-                is_position_area: false,
+                position_area_original_rect: None,
+                grid_area_original_rect: None,
             },
             resolved_anchor_insets: None,
             resolved_anchor_sizes: Default::default(),
@@ -8508,7 +8609,7 @@ mod tests {
             Some(inline_measurement)
         );
 
-        arena.reset_cached_intrinsic_sizes(first.slot);
+        arena.invalidate_one(first.slot, super::AncestorInvalidation::ContentChange, true);
         assert_eq!(
             scratch
                 .intrinsic_size_caches

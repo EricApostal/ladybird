@@ -7,12 +7,11 @@
 use core::ffi::c_void;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 
 use ak::ScopeGuard;
 
 use super::vm::Vm;
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::root::Root;
 use crate::jit::code::EntryStatus;
@@ -21,10 +20,11 @@ use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::completion::{Throw, ThrowCompletionOr};
+use crate::runtime::completion::{Completion, CompletionType, Throw, ThrowCompletionOr};
 use crate::runtime::environment::Environment;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::generator_object::PendingCompletion;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::promise::Promise;
 use crate::runtime::source_text_module::SourceTextModule;
@@ -34,37 +34,6 @@ use libjs_abi::register;
 unsafe extern "C" {
     /// Defined in the assembly flapc generates from interpreter.flap.
     fn js_interpreter(bytecode: *const u8, entry_point: u32, values: *mut Value, vm: *const c_void);
-}
-
-/// Bytecode::g_dump_bytecode, which js --dump-bytecode sets.
-static DUMP_BYTECODE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_dump_bytecode(dump_bytecode: bool) {
-    DUMP_BYTECODE.store(dump_bytecode, Ordering::Relaxed);
-}
-
-pub fn should_dump_interpreter_assembly() -> bool {
-    static SHOULD_DUMP: OnceLock<bool> = OnceLock::new();
-    *SHOULD_DUMP.get_or_init(|| {
-        let Some(value) = std::env::var_os("LADYBIRD_JS_INTERPRETER_DUMP") else {
-            return false;
-        };
-        if value == "0" {
-            return false;
-        }
-        if value == "1" {
-            return true;
-        }
-        ak::warnln!(
-            "Ignoring LADYBIRD_JS_INTERPRETER_DUMP value '{}': expected 0 or 1",
-            value.to_string_lossy()
-        );
-        false
-    })
-}
-
-pub fn should_dump_bytecode() -> bool {
-    DUMP_BYTECODE.load(Ordering::Relaxed) || should_dump_interpreter_assembly()
 }
 
 impl Vm {
@@ -246,19 +215,35 @@ impl Vm {
         }
     }
 
-    /// Runs `executable` like run_executable(), with `initial_accumulator_value` in the accumulator, which is how a
-    /// resumed generator receives itself.
-    pub fn run_executable_with_initial_accumulator_value(
+    /// Resumes the code of `generator`, whose context is running, with `completion`, which the code reads from
+    /// `pending_completion`. Returns what the code yields or returns, or what it throws.
+    pub fn resume_generator(
         &self,
-        context: NonNull<ExecutionContext>,
-        executable: Gc<Executable>,
-        entry_point: u32,
-        initial_accumulator_value: Value,
+        generator: Value,
+        pending_completion: &PendingCompletion,
+        completion: Completion,
     ) -> Result<Value, Value> {
-        // SAFETY: The caller passes a live context.
-        unsafe { context.as_ref() }
-            .register(register::ACCUMULATOR)
-            .set(initial_accumulator_value);
+        pending_completion.value.set(completion.value());
+        pending_completion.completion_type.set(completion.completion_type());
+        let result = self.resume_generator_bytecode(generator);
+        pending_completion.value.set(Value::UNDEFINED);
+        pending_completion.completion_type.set(CompletionType::Normal);
+        result.map(|value| if value.is_empty() { Value::UNDEFINED } else { value })
+    }
+
+    fn resume_generator_bytecode(&self, generator: Value) -> Result<Value, Value> {
+        let context = self
+            .running_execution_context()
+            .expect("the generator's context is running");
+        // SAFETY: The suspended generator frame has been pushed onto the execution context stack.
+        let frame = unsafe { context.as_ref() };
+        let executable = Executable::from_head(frame.executable.get().expect("a suspended generator ran bytecode"));
+        // Clear the continuation so that a return without another yield completes the generator.
+        let entry_point = frame
+            .yield_continuation
+            .replace(ExecutionContext::NO_YIELD_CONTINUATION);
+        assert!(entry_point != ExecutionContext::NO_YIELD_CONTINUATION);
+        frame.register(register::ACCUMULATOR).set(generator);
         // NB: A resumed frame continues after its Enter, so the resume counts as entering the executable.
         executable.head.idle_collection_count.set(0);
         self.run_executable(context, executable, entry_point)

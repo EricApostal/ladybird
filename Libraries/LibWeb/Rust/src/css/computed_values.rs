@@ -840,16 +840,12 @@ fn layer_values_hold_image(handle: &ComputedStyleValueHandle) -> bool {
 }
 
 /// The `<image>` values a style group's payload holds in the properties whose images a layout node
-/// loads and observes. Only the groups holding such properties override the defaults.
-trait StyleGroupImageValues {
-    fn holds_image_values(&self) -> bool {
-        false
-    }
+/// loads and observes.
+trait StyleGroupImageValues: StyleGroupPayload {
+    fn holds_image_values(&self) -> bool;
 
     /// Whether `self` and `new` hold different images, by value.
-    fn image_values_differ(&self, _new: &Self) -> bool {
-        false
-    }
+    fn image_values_differ(&self, new: &Self) -> bool;
 }
 
 fn image_handles_differ(
@@ -918,81 +914,31 @@ impl StyleGroupImageValues for InheritedUIValues {
     }
 }
 
-macro_rules! impl_style_group_without_image_values {
-    ($($type:ty),+ $(,)?) => {
-        $(impl StyleGroupImageValues for $type {})+
-    };
-}
+impl StyleGroups {
+    /// Whether a layout node loads and observes images from these groups.
+    pub(crate) fn holds_image_values(&self) -> bool {
+        self.image_values_differ_from(None)
+    }
 
-impl_style_group_without_image_values!(
-    SizingValues,
-    AlignmentValues,
-    SVGResetValues,
-    SurroundValues,
-    BoxValues,
-    GridValues,
-    TextResetValues,
-    TransformValues,
-    EffectsValues,
-    AnchorValues,
-    InheritedSVGValues,
-    InheritedTextValues,
-    AnimationValues,
-    ContentValues,
-    MiscLayoutValues,
-    MiscInteractionValues,
-    FontValues,
-);
+    /// Check just the groups whose images layout observes. A box moving between records with
+    /// equal images keeps the resources it loaded. With no previous record, any image is new.
+    pub(crate) fn image_values_differ_from(&self, old: Option<&Self>) -> bool {
+        fn differs<T: StyleGroupImageValues>(new: &StyleGroups, old: Option<&StyleGroups>) -> bool {
+            let index = StyleGroupIndex::new(T::GROUP_INDEX);
+            let new = new.group(index);
+            let Some(old) = old else {
+                return new.values::<T>().holds_image_values();
+            };
+            let old = old.group(index);
+            old.as_ptr() != new.as_ptr() && old.values::<T>().image_values_differ(new.values::<T>())
+        }
 
-/// The payload must be a live payload of the group's type.
-unsafe fn payload_holds_image_values(group: usize, payload: *const c_void) -> bool {
-    with_style_group_type!(group, Payload => unsafe { payload_ref::<Payload>(payload) }.holds_image_values())
-}
-
-/// Whether any of a record's group payloads holds an `<image>` in a property whose images a layout
-/// node loads and observes: the background and mask layers, the cursor, the border-image source and
-/// the list-style image. Nearly every style holds none, and a record answers that with one flag
-/// instead of materializing its layers to find out.
-///
-/// # Safety
-/// Every non-null payload must be a live payload of the group at its index.
-pub(crate) unsafe fn style_group_payloads_hold_image_values(payloads: &[*const c_void]) -> bool {
-    payloads.iter().enumerate().any(|(group_index, &payload)| {
-        // SAFETY: The caller guarantees live payloads of each group.
-        !payload.is_null() && unsafe { payload_holds_image_values(group_index, payload) }
-    })
-}
-
-/// Whether the group payloads `old` and `new`, of two records, hold different `<image>` values in the properties whose
-/// images a layout node loads and observes, by value. Where they hold the same ones, a box that moves from one
-/// record to the other keeps the images it loads and the facts it paints them with.
-///
-/// # Safety
-/// Every non-null payload must be a live payload of the group at its index.
-pub(crate) unsafe fn style_group_payloads_move_image_values(old: &[*const c_void], new: &[*const c_void]) -> bool {
-    old.iter()
-        .zip(new)
-        .enumerate()
-        .any(|(group_index, (&old_payload, &new_payload))| {
-            if old_payload == new_payload {
-                return false;
-            }
-            if old_payload.is_null() || new_payload.is_null() {
-                // SAFETY: As in `style_group_payloads_hold_image_values`.
-                return [old_payload, new_payload]
-                    .into_iter()
-                    .any(|payload| !payload.is_null() && unsafe { payload_holds_image_values(group_index, payload) });
-            }
-            // SAFETY: As in `style_group_payloads_hold_image_values`.
-            unsafe { payload_image_values_differ(group_index, old_payload, new_payload) }
-        })
-}
-
-/// Whether `old` and `new`, two live payloads of `group`, hold different images, by identity.
-unsafe fn payload_image_values_differ(group: usize, old: *const c_void, new: *const c_void) -> bool {
-    with_style_group_type!(group, Payload => unsafe {
-        payload_ref::<Payload>(old).image_values_differ(payload_ref::<Payload>(new))
-    })
+        differs::<InheritedListTableValues>(self, old)
+            || differs::<InheritedUIValues>(self, old)
+            || differs::<MaskValues>(self, old)
+            || differs::<BackgroundValues>(self, old)
+            || differs::<BorderValues>(self, old)
+    }
 }
 
 /// Whether `payload`, a live payload of the group at `group_index`, holds the group's default
@@ -2514,14 +2460,13 @@ unsafe fn group_with_values(
 
 /// Clamps a border box size by the min and max sizes of a sizing group that resolve against the given basis, as
 /// resizing an element by its resizer does.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_sizing_values_clamp_size(
+pub(crate) fn clamp_size(
     values: &SizingValues,
     basis_width: f64,
     basis_height: f64,
-    width: &mut f64,
-    height: &mut f64,
-) {
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
     use crate::css::css_pixels::CssPixels;
     let clamp = |size: f64, basis: f64, minimum: &ComputedSize, maximum: &ComputedSize| {
         let basis = CssPixels::nearest_value_for(basis);
@@ -2534,8 +2479,10 @@ pub extern "C" fn rust_sizing_values_clamp_size(
         }
         size
     };
-    *width = clamp(*width, basis_width, &values.min_width, &values.max_width);
-    *height = clamp(*height, basis_height, &values.min_height, &values.max_height);
+    (
+        clamp(width, basis_width, &values.min_width, &values.max_width),
+        clamp(height, basis_height, &values.min_height, &values.max_height),
+    )
 }
 
 /// The computed font size of a font group, unrounded, as [`FontValues::font_size_for_lengths`] reads it.
@@ -2863,6 +2810,8 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             LIST_STYLE_TYPE => RequireInitialValue,
             LIST_STYLE_IMAGE => RequireKeyword(k::NONE),
             QUOTES => RequireKeyword(k::AUTO),
+            RUBY_ALIGN @ ruby_align => EnumKeyword(enums::keyword_to_ruby_align),
+            RUBY_POSITION @ ruby_position => EnumKeyword(enums::keyword_to_ruby_position),
             BORDER_SPACING => RequireInitialValue,
         },
         group_index::CONTENT => fields! { ContentValues:
@@ -3887,20 +3836,60 @@ pub(crate) struct GroupValueLayout {
 
 const GROUP_VALUE_LAYOUT: GroupValueLayout = GroupValueLayout::compute();
 
-/// Per group, the longhands whose values it holds, one bit per longhand from the first: all but those
-/// in the inherited bits and the logical aliases, which map elsewhere.
-const GROUP_LONGHANDS: [[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT] = {
-    let mut groups = [[0; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT];
+pub(crate) type LonghandMask = [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT];
+
+/// The longhands named by `properties`, ignoring entries for custom properties.
+pub(crate) fn longhand_mask(properties: impl Iterator<Item = u16>) -> LonghandMask {
+    use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, NUMBER_OF_LONGHAND_PROPERTIES};
+
+    let mut mask = LonghandMask::default();
+    for property in properties {
+        if let Some(index) = property.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
+            && usize::from(index) < NUMBER_OF_LONGHAND_PROPERTIES
+        {
+            mask[usize::from(index) / 64] |= 1 << (index % 64);
+        }
+    }
+    mask
+}
+
+/// The longhands whose values may change with each group. A logical alias depends on
+/// every group it can read from, whatever the writing mode and direction.
+struct GroupLonghands {
+    groups: [LonghandMask; group_index::COUNT],
+    bits: LonghandMask,
+    aliases: LonghandMask,
+}
+
+const GROUP_LONGHANDS: GroupLonghands = {
+    use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LONGHAND_WORD_COUNT};
+    use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
+    let mut masks = GroupLonghands {
+        groups: [[0; LONGHAND_WORD_COUNT]; group_index::COUNT],
+        bits: [0; LONGHAND_WORD_COUNT],
+        aliases: [0; LONGHAND_WORD_COUNT],
+    };
     let mut longhand = 0;
     while longhand < LONGHAND_COUNT {
-        let property = crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-        let group = GROUP_VALUE_LAYOUT.places[longhand].group;
-        if !is_logical_alias(property) && group != LonghandPlace::NONE.group && group != LonghandPlace::BITS_GROUP {
-            groups[group as usize][longhand / 64] |= 1 << (longhand % 64);
+        let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
+        let bit = 1 << (longhand % 64);
+        if is_logical_alias(property) {
+            masks.aliases[longhand / 64] |= bit;
+        }
+        let mut flow = 0;
+        while flow < WRITING_MODE_COUNT * DIRECTION_COUNT {
+            let physical = physical_longhand(property, flow / DIRECTION_COUNT, flow % DIRECTION_COUNT);
+            let group = GROUP_VALUE_LAYOUT.places[longhand_index_of(physical)].group;
+            if group == LonghandPlace::BITS_GROUP {
+                masks.bits[longhand / 64] |= bit;
+            } else {
+                masks.groups[group as usize][longhand / 64] |= bit;
+            }
+            flow += 1;
         }
         longhand += 1;
     }
-    groups
+    masks
 };
 
 impl GroupValueLayout {
@@ -3908,10 +3897,28 @@ impl GroupValueLayout {
         &GROUP_VALUE_LAYOUT
     }
 
-    /// The longhands whose values each group holds, one bit per longhand from the first.
-    pub(crate) fn group_longhands()
-    -> &'static [[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT] {
-        &GROUP_LONGHANDS
+    /// The longhands that may read a value the records don't share. An animation can
+    /// override a physical value even when its group is shared, so keep its aliases.
+    pub(crate) fn longhands_to_compare(shared_groups: u32, shared_bits: bool, animated: LonghandMask) -> LonghandMask {
+        let masks = &GROUP_LONGHANDS;
+        let mut longhands = animated;
+        let mut include = |mask: &LonghandMask| {
+            for (word, bits) in longhands.iter_mut().zip(mask) {
+                *word |= bits;
+            }
+        };
+        if !shared_bits {
+            include(&masks.bits);
+        }
+        if animated.iter().any(|&word| word != 0) {
+            include(&masks.aliases);
+        }
+        let mut groups = ((1_u32 << group_index::COUNT) - 1) & !shared_groups;
+        while groups != 0 {
+            include(&masks.groups[groups.trailing_zeros() as usize]);
+            groups &= groups - 1;
+        }
+        longhands
     }
 
     const fn compute() -> Self {
@@ -4609,6 +4616,42 @@ impl GroupValues<'_> {
         &self.writes[start..end]
     }
 
+    /// Reuse the initial SVG paint and baseline fields when the only changes are geometry
+    /// handles. These fields hold the computed values themselves, without further conversion.
+    pub(crate) fn svg_reset_with_geometry(&self, initial: GroupSeed<'_>) -> Option<SVGResetValues> {
+        use crate::css::property_metadata::property_id as prop;
+        const GROUP: usize = group_index::SVG_RESET;
+        let seed = initial.group(GROUP);
+        if self.seeds.pointers[GROUP] != seed.as_ptr()
+            || GROUP_VALUE_LAYOUT.read_groups_of(GROUP) != 1 << GROUP
+            || self
+                .facts
+                .values_read_in_place(GROUP_VALUE_LAYOUT.reads_of(GROUP), 1 << GROUP)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        let writes = self.writes_of(GROUP);
+        if writes.is_empty() || writes.iter().any(|write| write.place.handle_offset().is_none()) {
+            return None;
+        }
+        let mut built = seed.values::<SVGResetValues>().clone();
+        for write in writes {
+            let field = match write.place {
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::CX) => &mut built.cx,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::CY) => &mut built.cy,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::D) => &mut built.d,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::R) => &mut built.r,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::X) => &mut built.x,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::Y) => &mut built.y,
+                _ => return None,
+            };
+            *field = ComputedStyleValueHandle::from_retained(&write.value);
+        }
+        Some(built)
+    }
+
     /// Whether the groups these hold colors resolved against `currentcolor` in are those of `seed`:
     /// they hold its inherited groups and its recorded specified values.
     fn holds_what_the_current_color_groups_of(&self, seed: &GroupSeed<'_>) -> bool {
@@ -5244,6 +5287,10 @@ impl<'a> GroupValuesWriter<'a> {
 
     pub(crate) fn set_effective_color_scheme(&mut self, scheme: i16) {
         self.effective_color_scheme = scheme;
+    }
+
+    pub(crate) fn effective_zoom(&self) -> f32 {
+        self.effective_zoom
     }
 
     pub(crate) fn set_effective_zoom(&mut self, zoom: f32) {
@@ -6576,6 +6623,8 @@ impl InheritedListTableValues {
             list_style_type: initial(property_id::LIST_STYLE_TYPE),
             list_style_image: initial(property_id::LIST_STYLE_IMAGE),
             quotes: initial(property_id::QUOTES),
+            ruby_align: crate::css::css_enums::ruby_align::SPACE_AROUND,
+            ruby_position: crate::css::css_enums::ruby_position::ALTERNATE,
             border_spacing_horizontal: 0,
             border_spacing_vertical: 0,
         }

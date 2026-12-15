@@ -11,16 +11,19 @@
 //! create_wheel_event_from_platform_event() of UIEvents/MouseEvent.h, which calls into this module.
 
 use core::ffi::c_void;
+use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::direct_getters::{Field, FieldKind};
 
 use super::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// https://w3c.github.io/uievents/#dom-wheelevent-dom_delta_pixel
 const DOM_DELTA_PIXEL: u32 = 0;
@@ -90,6 +93,13 @@ fn legacy_wheel_delta_from_wheel_tick_120ths(wheel_tick_120ths: f64) -> i32 {
 }
 
 impl WheelEvent {
+    pub(crate) const DELTA_X_GETTER: Field = Field::new(offset_of!(Self, delta_x), FieldKind::Float64);
+    pub(crate) const DELTA_Y_GETTER: Field = Field::new(offset_of!(Self, delta_y), FieldKind::Float64);
+    pub(crate) const DELTA_Z_GETTER: Field = Field::new(offset_of!(Self, delta_z), FieldKind::Float64);
+    pub(crate) const DELTA_MODE_GETTER: Field = Field::new(offset_of!(Self, delta_mode), FieldKind::Uint32);
+    pub(crate) const WHEEL_DELTA_X_GETTER: Field = Field::new(offset_of!(Self, wheel_delta_x), FieldKind::Int32);
+    pub(crate) const WHEEL_DELTA_Y_GETTER: Field = Field::new(offset_of!(Self, wheel_delta_y), FieldKind::Int32);
+
     #[allow(clippy::too_many_arguments, reason = "the state of a WheelEvent")]
     fn create(
         vm: &Vm,
@@ -124,7 +134,7 @@ impl WheelEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: WheelEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -147,31 +157,31 @@ impl WheelEvent {
         self.mouse_event.event()
     }
 
-    pub(crate) fn delta_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn delta_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.delta_x)
     }
 
-    pub(crate) fn delta_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn delta_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.delta_y)
     }
 
-    pub(crate) fn delta_z(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn delta_z(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.delta_z)
     }
 
-    pub(crate) fn delta_mode(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn delta_mode(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.delta_mode)
     }
 
-    pub(crate) fn wheel_delta_x(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn wheel_delta_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.wheel_delta_x)
     }
 
-    pub(crate) fn wheel_delta_y(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn wheel_delta_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.wheel_delta_y)
     }
 
-    pub(crate) fn wheel_delta(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn wheel_delta(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(if self.wheel_delta_y != 0 {
             self.wheel_delta_y
         } else {

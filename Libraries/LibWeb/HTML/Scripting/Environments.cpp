@@ -13,7 +13,6 @@
 #include <LibGC/WeakInlines.h>
 #include <LibURL/InternalURLs.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
@@ -53,7 +52,10 @@ void web_html_clean_up_after_running_a_callback(EnvironmentSettingsObject&);
 void* web_html_incumbent_settings_object();
 void* web_html_entry_settings_object();
 void* web_html_current_settings_object();
-void* web_html_realm_of_realm_execution_context(GC::Cell*);
+Bindings::HostDefined* web_html_host_defined_of_realm_execution_context(GC::Cell*);
+
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
+bool web_html_is_scripting_disabled(EnvironmentSettingsObject&);
 
 // NB: What the Rust bindings read of an environment settings object.
 extern size_t const web_html_environment_settings_object_realm_execution_context_offset;
@@ -90,8 +92,6 @@ EnvironmentSettingsObject::EnvironmentSettingsObject(GC::Ref<GC::Cell> realm_exe
     , m_address(allocate_an_address())
     , m_keepalive_quota_accountant(Fetch::Infrastructure::KeepaliveQuotaAccountant::create())
 {
-    m_module_map = GC::Heap::the().allocate<ModuleMap>();
-
     // Register with the responsible event loop so we can perform step 4 of "perform a microtask checkpoint".
     responsible_event_loop().register_environment_settings_object({}, *this);
 }
@@ -106,7 +106,6 @@ void EnvironmentSettingsObject::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_responsible_event_loop);
-    visitor.visit(m_module_map);
     visitor.visit(m_realm_execution_context);
     visitor.visit(m_storage_manager);
     visitor.visit(m_lock_manager);
@@ -153,16 +152,17 @@ void EnvironmentSettingsObject::release_owned_worker_agents()
         worker_agent->terminate();
 }
 
-ModuleMap& EnvironmentSettingsObject::module_map()
+Bindings::PrincipalHostDefined& EnvironmentSettingsObject::principal_host_defined()
 {
-    return *m_module_map;
+    auto* host_defined = web_html_host_defined_of_realm_execution_context(m_realm_execution_context.ptr());
+    VERIFY(host_defined);
+    return host_defined->principal_host_defined();
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object%27s-realm
-JS::Realm& EnvironmentSettingsObject::realm()
+// NB: The page of the principal realm, which every realm of a wrapper world for the global shares.
+Page& EnvironmentSettingsObject::page()
 {
-    // An environment settings object's realm execution context's Realm component is the environment settings object's Realm.
-    return *static_cast<JS::Realm*>(web_html_realm_of_realm_execution_context(m_realm_execution_context.ptr()));
+    return *principal_host_defined().page;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-global
@@ -191,7 +191,10 @@ EventLoop& EnvironmentSettingsObject::responsible_event_loop()
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#check-if-we-can-run-script
-RunScriptDecision can_run_script(EnvironmentSettingsObject const& settings)
+// NB: The script bypasses disabled scripting if it is of a wrapper world other than the main one.
+// INTEROP: The sandboxing of a page without "allow-scripts" and its settings that disable scripting do not stop script
+//          of another world, such as the content script of an extension, as they do not stop it being injected.
+RunScriptDecision can_run_script(EnvironmentSettingsObject const& settings, BypassDisabledScripting bypass_disabled_scripting)
 {
     // 1. If the global object specified by settings is a Window object whose Document object is not fully active,
     //     then return "do not run".
@@ -201,7 +204,7 @@ RunScriptDecision can_run_script(EnvironmentSettingsObject const& settings)
     }
 
     // 2. If scripting is disabled for settings, then return "do not run".
-    if (is_scripting_disabled(settings))
+    if (is_scripting_disabled(settings) && bypass_disabled_scripting == BypassDisabledScripting::No)
         return RunScriptDecision::DoNotRun;
 
     // 3. Return "run".
@@ -291,44 +294,9 @@ bool is_scripting_disabled(EnvironmentSettingsObject const& settings)
     return !is_scripting_enabled(settings);
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
-bool module_type_allowed(EnvironmentSettingsObject& settings, Utf16View module_type)
+bool web_html_is_scripting_disabled(EnvironmentSettingsObject& settings)
 {
-    // 1. If moduleType is not "javascript-or-wasm", "css", "json", or "text", then return false.
-    if (module_type != "javascript-or-wasm"sv && module_type != "css"sv && module_type != "json"sv && module_type != "text"sv)
-        return false;
-
-    // 2. If moduleType is "css" and the CSSStyleSheet interface is not exposed in settings's realm, then return false.
-    if (module_type == "css"sv && !Bindings::is_exposed(Bindings::InterfaceName::CSSStyleSheet, settings.realm()))
-        return false;
-
-    // 3. Return true.
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#add-module-to-resolved-module-set
-void add_module_to_resolved_module_set(EnvironmentSettingsObject& settings_object, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url)
-{
-    // 1. Let global be settingsObject's global object.
-    auto& global = settings_object.global_object_impl();
-
-    // 2. If global does not implement Window, then return.
-    auto* window = as_if<Window>(global);
-    if (!window)
-        return;
-
-    // 3. Let record be a new specifier resolution record, with serialized base URL set to serializedBaseURL,
-    //    specifier set to normalizedSpecifier, and specifier as a URL set to asURL.
-    //
-    // NOTE: We set 'specifier as a URL set to asURL' as a bool to simplify logic when merging import maps.
-    SpecifierResolution resolution {
-        .serialized_base_url = Utf16String::from_utf16(serialized_base_url),
-        .specifier = Utf16String::from_utf16(normalized_specifier),
-        .specifier_is_null_or_url_like_that_is_special = !as_url.has_value() || as_url->is_special(),
-    };
-
-    // 4. Append record to global's resolved module set.
-    window->append_resolved_module(move(resolution));
+    return is_scripting_disabled(settings);
 }
 
 GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress address)
@@ -355,14 +323,6 @@ Window& incumbent_window()
     return *window;
 }
 
-// https://whatpr.org/html/9893/webappapis.html#concept-realm-settings-object
-EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm& realm)
-{
-    // A principal realm has a [[HostDefined]] field, which contains the principal realm's settings object.
-    // NB: The [[HostDefined]] field of any other realm names that of its principal realm.
-    return Bindings::principal_host_defined_environment_settings_object(realm);
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#current-settings-object
 EnvironmentSettingsObject& current_settings_object()
 {
@@ -377,18 +337,6 @@ Window& current_window()
     return *window;
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm
-JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const& global_scope)
-{
-    auto& event_target = global_scope.this_impl();
-    if (auto* window = as_if<Window>(&event_target))
-        return window->principal_realm();
-
-    auto* worker_global_scope = as_if<WorkerGlobalScope>(&event_target);
-    VERIFY(worker_global_scope);
-    return *Bindings::web_bindings_main_world_wrapper_realm(worker_global_scope);
-}
-
 EnvironmentSettingsObject& relevant_settings_object(Window const& window)
 {
     return const_cast<Window&>(window).relevant_settings_object();
@@ -401,7 +349,8 @@ EnvironmentSettingsObject& relevant_settings_object(WorkerGlobalScope const& wor
 
 EnvironmentSettingsObject& relevant_settings_object(WindowOrWorkerGlobalScopeMixin const& global_scope)
 {
-    return Bindings::principal_host_defined_environment_settings_object(relevant_realm(global_scope));
+    // NB: The relevant realm of a global is the realm of its wrapper in the main world.
+    return *static_cast<EnvironmentSettingsObject*>(Bindings::web_bindings_main_world_wrapper_settings_object(&global_scope.this_impl()));
 }
 
 EnvironmentSettingsObject& relevant_settings_object(DOM::Node const& node)

@@ -808,6 +808,11 @@ impl Value {
 
     // 7.1.5 ToIntegerOrInfinity ( argument ), https://tc39.es/ecma262/#sec-tointegerorinfinity
     pub fn to_integer_or_infinity(self, vm: &Vm) -> ThrowCompletionOr<f64> {
+        // OPTIMIZATION: An int32 is already an integer and cannot be negative zero.
+        if self.is_int32() {
+            return Ok(f64::from(self.as_i32()));
+        }
+
         // 1. Let number be ? ToNumber(argument).
         let number = self.to_number(vm)?;
 
@@ -1021,7 +1026,7 @@ impl Value {
         Self::finish_get_method(vm, function)
     }
 
-    fn finish_get_method(vm: &Vm, function: Value) -> ThrowCompletionOr<Option<Gc<FunctionObject>>> {
+    pub(super) fn finish_get_method(vm: &Vm, function: Value) -> ThrowCompletionOr<Option<Gc<FunctionObject>>> {
         // 2. If func is either undefined or null, return undefined.
         if function.is_nullish() {
             return Ok(None);
@@ -1776,8 +1781,14 @@ pub fn r#in(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletionOr<Value> {
     if !rhs.is_object() {
         return vm.throw_completion(ErrorKind::TypeError, ErrorType::InOperatorWithObject, &[]);
     }
+    let object = rhs.as_object();
+    // OPTIMIZATION: Only ordinary arrays can take this shortcut. Host objects can override [[HasProperty]]
+    //               even when their indexed storage looks ordinary. Holes still need a prototype lookup.
+    if lhs.is_non_negative_int32() && object.class().id == ClassId::Array && object.indexed_has(lhs.as_i32() as u32) {
+        return Ok(Value::from_bool(true));
+    }
     let lhs_property_key = lhs.to_property_key(vm)?;
-    Ok(Value::from_bool(rhs.as_object().has_property(vm, &lhs_property_key)?))
+    Ok(Value::from_bool(object.has_property(vm, &lhs_property_key)?))
 }
 
 /// Whether a function is the native function the realm installs as %Function.prototype%[@@hasInstance]. Only
@@ -2454,15 +2465,31 @@ pub(crate) struct DecimalDigits {
 
 impl DecimalDigits {
     pub(crate) fn new(mut value: u64) -> Self {
+        /// The two digits of each number below 100.
+        const DIGIT_PAIRS: [[u8; 2]; 100] = {
+            let mut pairs = [[0; 2]; 100];
+            let mut number = 0;
+            while number < 100 {
+                pairs[number] = [b'0' + (number / 10) as u8, b'0' + (number % 10) as u8];
+                number += 1;
+            }
+            pairs
+        };
+
+        // OPTIMIZATION: Two digits are made from each division.
         let mut digits = [0; 21];
         let mut start = digits.len();
-        loop {
+        while value >= 100 {
+            start -= 2;
+            digits[start..start + 2].copy_from_slice(&DIGIT_PAIRS[(value % 100) as usize]);
+            value /= 100;
+        }
+        if value >= 10 {
+            start -= 2;
+            digits[start..start + 2].copy_from_slice(&DIGIT_PAIRS[value as usize]);
+        } else {
             start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
+            digits[start] = b'0' + value as u8;
         }
         Self { digits, start }
     }

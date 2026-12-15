@@ -43,6 +43,7 @@ use super::super::index::DispatchKey;
 use super::super::index::LocalFeatureKey;
 use super::super::index::StateSet;
 use super::super::index::StyleAtomID;
+use super::super::index::attribute_value_bloom;
 use super::super::index::dispatch_bloom_bit;
 use super::super::index::subtree_key_bits;
 use super::super::input_types::StateFact;
@@ -123,9 +124,19 @@ impl WrittenRows {
     /// Take the elements out, leaving the set empty.
     fn take(&mut self) -> Vec<StyleNodeID> {
         let nodes = std::mem::take(&mut self.nodes);
-        for node in &nodes {
-            let slot = node.element_slot();
-            self.bits[slot / 64] &= !(1_u64 << (slot % 64));
+        // OPTIMIZATION: All bits in a touched word can be cleared at once. For dense writes,
+        //               walk the words directly, leaving shared chunks of zeros alone. For a
+        //               few writes to a large document, visit only the words they touched.
+        if self.bits.len() < nodes.len() {
+            for word in 0..self.bits.len() {
+                if self.bits[word] != 0 {
+                    self.bits[word] = 0;
+                }
+            }
+        } else {
+            for node in &nodes {
+                self.bits[node.element_slot() / 64] = 0;
+            }
         }
         nodes
     }
@@ -810,8 +821,10 @@ pub(in crate::css::style) struct Projection {
     /// Each write since the last barrier, which whether a written row changes the committed
     /// generation is asked of at most once, as long as it is not written again.
     pending_change_scan: PendingChangeScan,
-    /// The elements whose rows were written since the last barrier or geometry read seal, whichever
-    /// came last: those whose changes the pending transaction has not yet been asked about.
+    /// Until the first geometry read of a transaction, `written` already lists every element
+    /// to check. A read starts a separate list of later writes, even if it found no changes
+    /// to keep in `sealed`.
+    tracking_writes_since_seal: bool,
     written_since_seal: WrittenRows,
     /// The rows as the latest geometry read sealed them, where it sealed a change the next
     /// transaction has yet to take: the style change event a geometry read established without
@@ -970,7 +983,9 @@ impl Projection {
     /// Note that the row of `node`, at `slot`, is written in the transaction to come.
     fn note_written(&mut self, node: StyleNodeID, slot: usize) {
         self.written.insert(node, slot);
-        self.written_since_seal.insert(node, slot);
+        if self.tracking_writes_since_seal {
+            self.written_since_seal.insert(node, slot);
+        }
     }
 
     /// The links of `node` as the last transaction committed them.
@@ -1052,8 +1067,9 @@ impl Projection {
                 self.written.insert(node, node.element_slot());
                 self.pending_change_scan.writes.push(node);
             }
-        } else {
+        } else if self.tracking_writes_since_seal {
             self.forget_written_since_seal();
+            self.tracking_writes_since_seal = false;
         }
     }
 
@@ -1134,6 +1150,7 @@ impl Projection {
     pub(in crate::css::style) fn seal_for_geometry_read(&mut self) {
         debug_assert!(!self.flushing_seal);
         self.forget_written_since_seal();
+        self.tracking_writes_since_seal = true;
         self.sealed = self.has_pending_changes().then(|| self.rows.clone());
         self.hover.sealed = self.sealed.is_some().then(|| self.hover.placed.clone());
     }
@@ -1235,7 +1252,12 @@ impl Projection {
         mut test: impl FnMut(StyleNodeID, ElementChange) -> bool,
     ) -> bool {
         let mut changes = Vec::new();
-        self.written_since_seal.nodes.iter().any(|&node| {
+        let written = if self.tracking_writes_since_seal {
+            &self.written_since_seal
+        } else {
+            &self.written
+        };
+        written.nodes.iter().any(|&node| {
             let slot = node.element_slot();
             let (committed, now) = (self.committed.get(slot), self.rows.get(slot));
             let hovered = (self.hover.committed.contains(node), self.hover.placed.contains(&node));
@@ -2088,36 +2110,48 @@ impl ChangePass {
     const ALL: [Self; 3] = [Self::Relations, Self::Facts, Self::States];
 }
 
-/// Visit what is in one of `a` and `b`, sorted lists, and not in the other.
-fn for_each_difference<T: Ord + Copy>(a: &[T], b: &[T], mut visit: impl FnMut(T)) {
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        match (a.peek(), b.peek()) {
-            (None, None) => return,
-            (Some(&&x), None) => {
-                visit(x);
-                a.next();
+/// Merge two lists sorted by key, visiting each added, removed or changed key once.
+fn for_each_difference<T: Copy + Eq>(
+    mut before: &[T],
+    mut after: &[T],
+    key: impl Fn(T) -> StyleAtomID,
+    mut visit: impl FnMut(StyleAtomID),
+) {
+    while let ([old, old_rest @ ..], [new, new_rest @ ..]) = (before, after) {
+        let old_key = key(*old);
+        let new_key = key(*new);
+        match old_key.cmp(&new_key) {
+            std::cmp::Ordering::Less => {
+                visit(old_key);
+                before = old_rest;
             }
-            (None, Some(&&y)) => {
-                visit(y);
-                b.next();
+            std::cmp::Ordering::Greater => {
+                visit(new_key);
+                after = new_rest;
             }
-            (Some(&&x), Some(&&y)) => match x.cmp(&y) {
-                std::cmp::Ordering::Less => {
-                    visit(x);
-                    a.next();
+            std::cmp::Ordering::Equal => {
+                if old != new {
+                    visit(old_key);
                 }
-                std::cmp::Ordering::Greater => {
-                    visit(y);
-                    b.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    a.next();
-                    b.next();
-                }
-            },
+                before = old_rest;
+                after = new_rest;
+            }
         }
     }
+    for &entry in before.iter().chain(after) {
+        visit(key(entry));
+    }
+}
+
+fn for_each_unsorted_difference(before: &[StyleAtomID], after: &[StyleAtomID], visit: impl FnMut(StyleAtomID)) {
+    if before == after {
+        return;
+    }
+    let mut before = SmallVec::<[StyleAtomID; 4]>::from_slice(before);
+    let mut after = SmallVec::<[StyleAtomID; 4]>::from_slice(after);
+    before.sort_unstable();
+    after.sort_unstable();
+    for_each_difference(&before, &after, std::convert::identity, visit);
 }
 
 /// Note what one pass over the elements of a transaction finds changed of `node` between its row
@@ -2160,43 +2194,26 @@ fn note_changes(
             if was.id() != is.id() {
                 note(ElementChange::Id(was.id(), is.id()));
             }
-            for_each_difference(was.classes(), is.classes(), |class| {
+            for_each_difference(was.classes(), is.classes(), std::convert::identity, |class| {
                 note(ElementChange::Feature(LocalFeatureKey::Class(class)));
             });
-            let mut parts: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(was.parts());
-            parts.sort_unstable();
-            let mut now: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(is.parts());
-            now.sort_unstable();
-            for_each_difference(&parts, &now, |part| {
+            for_each_unsorted_difference(was.parts(), is.parts(), |part| {
                 note(ElementChange::Feature(LocalFeatureKey::Part(part)));
             });
-            parts.clear();
-            parts.extend_from_slice(was.custom_states());
-            parts.sort_unstable();
-            now.clear();
-            now.extend_from_slice(is.custom_states());
-            now.sort_unstable();
-            for_each_difference(&parts, &now, |state| {
+            for_each_unsorted_difference(was.custom_states(), is.custom_states(), |state| {
                 note(ElementChange::Feature(LocalFeatureKey::CustomState(state)));
             });
             if was.has_text_content() != is.has_text_content() {
                 note(ElementChange::Feature(LocalFeatureKey::Emptiness));
             }
-            // An attribute whose value moved is one change, as one that came or went is.
-            let names = |attributes: &[AttributeFact]| -> SmallVec<[StyleAtomID; 8]> {
-                attributes.iter().map(|attribute| attribute.name).collect()
-            };
-            let (old_names, new_names) = (names(was.attributes()), names(is.attributes()));
-            for_each_difference(&old_names, &new_names, |name| {
-                note(ElementChange::Feature(LocalFeatureKey::Attribute(name)));
-            });
-            for attribute in was.attributes() {
-                if let Ok(index) = new_names.binary_search(&attribute.name)
-                    && is.attributes()[index].value != attribute.value
-                {
-                    note(ElementChange::Feature(LocalFeatureKey::Attribute(attribute.name)));
-                }
-            }
+            for_each_difference(
+                was.attributes(),
+                is.attributes(),
+                |attribute| attribute.name,
+                |name| {
+                    note(ElementChange::Feature(LocalFeatureKey::Attribute(name)));
+                },
+            );
             if was.language() != is.language() {
                 note(ElementChange::Feature(LocalFeatureKey::Language));
             }
@@ -2246,9 +2263,8 @@ fn attribute_name_keys(name_forms: &Catalog<AttributeNameForms>, name: StyleAtom
     [name, forms.local, folded_name, folded_local]
 }
 
-/// The Bloom summary of the dispatch keys `facts` carry, document-root status aside.
-/// The Bloom summary of the dispatch keys the lists `lists` would carry.
-fn list_bloom_of(lists: &FactListsEdit, name_forms: &Catalog<AttributeNameForms>) -> u64 {
+/// The Bloom summary of the dispatch keys and exact attribute values the lists `lists` would carry.
+fn list_bloom_of(lists: &FactListsEdit, catalogs: &Catalogs) -> u64 {
     let mut bloom = 0;
     if !lists.folded_tag.is_none() {
         bloom |= dispatch_bloom_bit(DispatchKey::TagName(lists.folded_tag));
@@ -2269,7 +2285,9 @@ fn list_bloom_of(lists: &FactListsEdit, name_forms: &Catalog<AttributeNameForms>
         bloom |= dispatch_bloom_bit(DispatchKey::Part(part));
     }
     for attribute in lists.attributes.iter() {
-        for name in attribute_name_keys(name_forms, attribute.name) {
+        let value = catalogs.value_texts.get(&attribute.value).map(TokenizerInput::from);
+        bloom |= attribute_value_bloom(attribute.name, value);
+        for name in attribute_name_keys(&catalogs.name_forms, attribute.name) {
             if !name.is_none() {
                 bloom |= dispatch_bloom_bit(DispatchKey::AttributeName(name));
             }
@@ -2947,6 +2965,74 @@ mod tests {
     }
 
     #[test]
+    fn only_writes_after_the_last_geometry_read_survive_flushing_its_seal() {
+        let mut projection = document();
+        let changed = |projection: &Projection, element| projection.any_change_since_seal(|node, _| node == element);
+
+        projection.set_class(element(2), ITEM, false);
+        assert!(changed(&projection, element(2)));
+        projection.seal_for_geometry_read();
+        assert!(!changed(&projection, element(2)));
+
+        projection.set_class(element(3), ITEM, false);
+        assert!(changed(&projection, element(3)));
+        projection.seal_for_geometry_read();
+        assert!(!changed(&projection, element(3)));
+
+        // A write can restore a class the seal removed. It still belongs
+        // to the next transaction, even though it cancels an earlier write.
+        projection.set_class(element(2), ITEM, true);
+        projection.set_class(element(4), ITEM, true);
+        projection.begin_flushing_seal();
+        projection.commit();
+        // One style update can commit more than once while flushing the same seal.
+        projection.commit();
+        projection.end_flushing_seal();
+
+        assert!(changed(&projection, element(2)));
+        assert!(!changed(&projection, element(3)));
+        assert!(changed(&projection, element(4)));
+        assert_eq!(
+            projection.pending_change_nodes().collect::<Vec<_>>(),
+            [element(2), element(4)]
+        );
+        projection.commit();
+        assert!(!projection.has_pending_changes());
+
+        projection.set_class(element(4), ITEM, false);
+        assert!(changed(&projection, element(4)));
+        projection.set_class(element(4), ITEM, true);
+        projection.seal_for_geometry_read();
+        assert!(!projection.has_sealed_changes());
+        projection.set_class(element(2), ITEM, false);
+        assert!(changed(&projection, element(2)));
+    }
+
+    #[test]
+    fn taking_dense_and_sparse_writes_leaves_a_fork_intact() {
+        let mut rows = WrittenRows::default();
+        for index in 1..=192 {
+            let node = element(index);
+            assert!(rows.insert(node, node.element_slot()));
+        }
+        let fork = rows.clone();
+        assert_eq!(rows.take().len(), 192);
+        for index in 1..=192 {
+            assert!(fork.contains(index));
+            assert!(!rows.contains(index));
+        }
+
+        for index in [1, 2, 8192] {
+            let node = element(index);
+            assert!(rows.insert(node, node.element_slot()));
+        }
+        assert_eq!(rows.take(), [element(1), element(2), element(8192)]);
+        for index in [1, 2, 8192] {
+            assert!(!rows.contains(index));
+        }
+    }
+
+    #[test]
     fn the_tree_reads_links() {
         let projection = document();
         assert_eq!(
@@ -3011,6 +3097,27 @@ mod tests {
             fork.test_writer.rows_version(),
             version,
             "an edit that changes nothing copies no chunk"
+        );
+    }
+
+    #[test]
+    fn attribute_changes_visit_each_changed_name_once() {
+        let mut projection = document();
+        let node = element(3);
+        let removed = StyleAtomID(12);
+        let unchanged = StyleAtomID(16);
+        let added = StyleAtomID(25);
+        projection.set_attribute(node, removed, HREF_VALUE, true);
+        projection.set_attribute(node, unchanged, HREF_VALUE, true);
+        projection.commit();
+
+        projection.set_attribute(node, removed, StyleAtomID::NONE, false);
+        projection.set_attribute(node, HREF, StyleAtomID(22), true);
+        projection.set_attribute(node, added, HREF_VALUE, true);
+        projection.commit();
+        assert_eq!(
+            projection.changes(),
+            [removed, HREF, added].map(|name| (node, ElementChange::Feature(LocalFeatureKey::Attribute(name))))
         );
     }
 

@@ -10,35 +10,9 @@
 use core::ffi::c_void;
 
 unsafe extern "C" {
-    /// The interface prototype object of the interface in the realm, which the realm's intrinsics create on first use.
-    /// The realm and the object are the runtime's cells, and the interface name is a Web::Bindings::InterfaceName of an
-    /// interface implemented in Rust.
-    pub(crate) fn web_bindings_ensure_web_prototype(realm: *mut c_void, interface_name: u16) -> *mut c_void;
-
-    /// The interface object of the interface in the realm, likewise.
-    pub(crate) fn web_bindings_ensure_web_constructor(realm: *mut c_void, interface_name: u16) -> *mut c_void;
-
-    /// The iterator prototype object of the interface in the realm, likewise, for an interface with a pair iterator.
-    pub(crate) fn web_bindings_ensure_web_iterator_prototype(realm: *mut c_void, interface_name: u16) -> *mut c_void;
-
     /// The wrapper world of the host defined data of a realm, a cell that the realm keeps alive, and whether it is the
     /// main world of its agent.
     pub(crate) fn web_bindings_wrapper_world(host_defined: *mut c_void, is_main_world: *mut bool) -> *mut c_void;
-
-    /// Defines the unforgeable attributes of the interface implemented in C++ on the wrapper.
-    pub(crate) fn web_bindings_define_unforgeable_attributes(
-        realm: *mut c_void,
-        wrapper: *mut c_void,
-        interface_name: u16,
-    );
-
-    /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread, and answers
-    /// that stack, an HTML::CustomElementReactionsStack, which lives as long as the agent.
-    pub(crate) fn web_bindings_push_element_queue() -> *mut c_void;
-
-    /// Pops the element queue from the stack that web_bindings_push_element_queue() answered, and invokes the custom
-    /// element reactions in it.
-    pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack: *mut c_void);
 
     /// Whether the settings object exposes the [Experimental] member with the name, which is ASCII.
     pub(crate) fn web_bindings_settings_object_exposes_experimental_member(
@@ -67,6 +41,9 @@ unsafe extern "C" {
 
     /// The relevant settings object of the node document of the node, an HTML::EnvironmentSettingsObject.
     pub(crate) fn web_bindings_relevant_settings_object_of_node_document(node: *mut c_void) -> *mut c_void;
+
+    /// The node document of the node, a DOM::Document.
+    pub(crate) fn web_bindings_node_document(node: *mut c_void) -> *mut c_void;
 
     /// The raw word of the AK::Utf16String that encoding-parsing-and-serializing the URL `url`, the raw word of an
     /// AK::Utf16String, relative to the node document of the node results in, whose reference passes to the caller, or

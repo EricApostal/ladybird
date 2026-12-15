@@ -41,7 +41,7 @@ namespace Gfx {
 
 static Atomic<u64> s_next_id { 1 };
 
-Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis)
+Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis, FontMetricsOverrides metrics_overrides, FontPalette palette)
     : m_id(s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed))
     , m_typeface(move(typeface))
     , m_point_width(point_width)
@@ -49,6 +49,8 @@ Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float poin
     , m_font_variation_settings(move(variations))
     , m_shape_features(features)
     , m_synthesis(synthesis)
+    , m_metrics_overrides(metrics_overrides)
+    , m_palette(move(palette))
 {
     m_pixel_size = m_point_height * (DEFAULT_DPI / POINTS_PER_INCH);
     m_style = m_typeface->style_for_variations(m_font_variation_settings.to_sorted_list());
@@ -80,8 +82,12 @@ FontPixelMetrics Font::compute_pixel_metrics() const
         auto requested_typo_metrics = os2.contains(62, 2) && (os2.u16_at(62) & USE_TYPO_METRICS);
         auto hhea_has_metrics = hhea.contains(4, 4) && (hhea.i16_at(4) != 0 || hhea.i16_at(6) != 0);
         if (!requested_typo_metrics && hhea_has_metrics) {
+            // NB: FreeType rounds the line height to the nearest pixel as a whole, so the line gap is what's left of it
+            //     once the ascent and descent take their enclosing pixel sizes.
+            auto line_height = AK::round(metrics.ascent + metrics.descent + metrics.line_gap);
             metrics.ascent = AK::ceil(AK::round(metrics.ascent * text_shaping_resolution) / text_shaping_resolution);
             metrics.descent = AK::ceil(AK::round(metrics.descent * text_shaping_resolution) / text_shaping_resolution);
+            metrics.line_gap = max(0.0f, line_height - metrics.ascent - metrics.descent);
         }
     }
 #endif
@@ -132,6 +138,13 @@ FontPixelMetrics Font::compute_pixel_metrics() const
     if (FontTable hhea { face, FourCC { "hhea" } }; hhea.contains(10, 2))
         metrics.maximum_character_advance = hhea.u16_at(10) * design_units_to_pixels;
 
+    if (m_metrics_overrides.ascent.has_value())
+        metrics.ascent = *m_metrics_overrides.ascent * m_pixel_size;
+    if (m_metrics_overrides.descent.has_value())
+        metrics.descent = *m_metrics_overrides.descent * m_pixel_size;
+    if (m_metrics_overrides.line_gap.has_value())
+        metrics.line_gap = *m_metrics_overrides.line_gap * m_pixel_size;
+
     return metrics;
 }
 
@@ -179,7 +192,7 @@ float Font::width(Utf16View const& view) const
 
 NonnullRefPtr<Font> Font::invisible_variant() const
 {
-    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis);
+    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis, m_metrics_overrides, m_palette);
 }
 
 static bool aat_feature_has_selector(hb_face_t* face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t selector)
@@ -352,8 +365,8 @@ NonnullRefPtr<Font> Font::derived_variant(float point_size, ShapeFeatures const&
 {
     // NB: A variant of the invisible fallback of a face in its block period must draw nothing either.
     if (m_is_invisible)
-        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis);
-    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis);
+        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides, m_palette);
+    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides, m_palette);
 }
 
 float Font::pixel_size() const

@@ -55,7 +55,10 @@ FontPlugin::~FontPlugin() = default;
 RefPtr<Gfx::Font> FontPlugin::default_font(float point_size, Optional<Gfx::FontVariationSettings> const& font_variation_settings, Optional<Gfx::ShapeFeatures> const& shape_features)
 {
     auto font_name = generic_font_name(GenericFont::UiSansSerif);
-    return Gfx::FontDatabase::the().get(font_name, point_size, 400, Gfx::FontWidth::Normal, 0, font_variation_settings, shape_features);
+    if (auto font = Gfx::FontDatabase::the().get(font_name, point_size, 400, Gfx::FontWidth::Normal, 0, font_variation_settings, shape_features))
+        return font;
+    // NB: On a system with no fonts installed, text is drawn in the font that comes with Ladybird.
+    return Gfx::FontDatabase::the().get("SerenitySans"_utf16_fly_string, point_size, 400, Gfx::FontWidth::Normal, 0, font_variation_settings, shape_features);
 }
 
 Vector<Utf16FlyString> FontPlugin::symbol_font_names()
@@ -166,7 +169,7 @@ Utf16FlyString FontPlugin::compute_generic_font_name(GenericFont generic_font)
             return m_system_font_family.value();
     }
 
-    auto name = Gfx::FontDatabase::the().resolve_generic_family(generic_family_name, 400, 0);
+    auto name = Gfx::FontDatabase::the().resolve_family(generic_family_name, 400, 0);
     if (name.has_value()) {
         if (Gfx::FontDatabase::the().get(name.value(), 16, 400, Gfx::FontWidth::Normal, 0))
             return name.release_value();

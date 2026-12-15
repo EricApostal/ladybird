@@ -19,23 +19,16 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
-use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
-use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
-use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
-use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
-use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
-use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
-use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
-use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
-use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_steps;
 use crate::dom::hooks;
+use crate::dom::hooks::DIRECTIONALITY_LTR;
 use crate::dom::hooks::FaceSubmissionValueKind;
 use crate::dom::hooks::FormNavigation;
 use crate::dom::hooks::FormPostResource;
@@ -50,11 +43,12 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::StringField;
 use crate::html::button::is_button;
+use crate::html::directionality::directionality;
+use crate::html::directionality::is_auto_directionality_form_associated_element;
 use crate::html::form::FORM_ENCTYPE_FORM_DATA;
 use crate::html::form::FORM_ENCTYPE_TEXT_PLAIN;
 use crate::html::form::FORM_ENCTYPE_URLENCODED;
 use crate::html::form::FORM_METHOD_GET;
-use crate::html::form::as_element;
 use crate::html::form::collect_submittable_elements;
 use crate::html::form::has_flag;
 use crate::html::form::name_attribute;
@@ -67,12 +61,12 @@ use crate::html::option;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::equals_ignoring_case;
+use crate::html::radio_button_group;
 use crate::html::select::for_each_option;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 /// How the Rust bindings serialize an entry list, see EntryListOps::serialize.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryListSerialization {
     /// The result of running the application/x-www-form-urlencoded serializer with the list of name-value pairs that
@@ -238,38 +232,12 @@ fn non_empty_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: &st
         .map(StringField::to_utf16_string)
 }
 
-/// Whether `element` is an auto-directionality form-associated element.
-/// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality-form-associated-elements
-fn is_auto_directionality_form_associated_element(element: NodeRef) -> bool {
-    // The auto-directionality form-associated elements are:
-    // - input elements whose type attribute is in the Hidden, Text, Search, Telephone, URL, Email, Password, Submit
-    //   Button, Reset Button, or Button state, and
-    // - textarea elements.
-    element.class_id() == NodeClassId::HTMLTextAreaElement
-        || matches!(
-            input_type_state(element),
-            Some(
-                INPUT_TYPE_STATE_HIDDEN
-                    | INPUT_TYPE_STATE_TEXT
-                    | INPUT_TYPE_STATE_SEARCH
-                    | INPUT_TYPE_STATE_TELEPHONE
-                    | INPUT_TYPE_STATE_URL
-                    | INPUT_TYPE_STATE_EMAIL
-                    | INPUT_TYPE_STATE_PASSWORD
-                    | INPUT_TYPE_STATE_SUBMIT_BUTTON
-                    | INPUT_TYPE_STATE_RESET_BUTTON
-                    | INPUT_TYPE_STATE_BUTTON
-            )
-        )
-}
-
 /// The value of `element`, a form control.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 fn value_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> Utf16String {
-    if let Some(form_value) = element_steps::form_value(element.class_id()) {
-        return form_value(main_thread, element).unwrap_or_default();
-    }
-    hooks::form_string(main_thread, element, FormString::Value).unwrap_or_default()
+    element_steps::form_value(element.class_id())
+        .and_then(|form_value| form_value(main_thread, element))
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set
@@ -343,7 +311,7 @@ fn append_entries_of_field(
         || (matches!(
             input_type,
             Some(INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON)
-        ) && !hooks::form_step(main_thread, field, FormStep::Checkedness, None, false))
+        ) && !radio_button_group::is_checked(field))
     {
         return;
     }
@@ -367,14 +335,9 @@ fn append_entries_of_field(
         let name_y = concatenate(&name, "y");
 
         // 5. Let (x, y) be the selected coordinate.
-        let coordinate = hooks::form_string(main_thread, field, FormString::SelectedCoordinate).unwrap_or_default();
-        let coordinate = coordinate.to_utf16();
-        let comma = coordinate
-            .iter()
-            .position(|&unit| unit == u16::from(b','))
-            .unwrap_or(coordinate.len());
-        let x = Utf16String::from_utf16(&coordinate[..comma]);
-        let y = Utf16String::from_utf16(coordinate.get(comma + 1..).unwrap_or_default());
+        let (x, y) = crate::html::input_extras::selected_coordinate(field);
+        let x = Utf16String::from_ascii(x.to_string().as_bytes());
+        let y = Utf16String::from_ascii(y.to_string().as_bytes());
 
         // 6. Create an entry with namex and x, and append it to entry list.
         entry_list.append_string(&name_x, &x);
@@ -469,7 +432,7 @@ fn append_entries_of_field(
 
         // 2. Let dir be the string "ltr" if the directionality of the element is 'ltr', and "rtl" otherwise (i.e., when
         //    the directionality of the element is 'rtl').
-        let dir = if hooks::form_step(main_thread, field, FormStep::HasLtrDirectionality, None, false) {
+        let dir = if directionality(main_thread, field) == DIRECTIONALITY_LTR {
             Utf16String::from_ascii(b"ltr")
         } else {
             Utf16String::from_ascii(b"rtl")
@@ -641,7 +604,7 @@ pub(crate) fn submit_entry_list(
     // 25. If form document equals targetNavigable's active document, and form document has not yet completely loaded,
     //     then set historyHandling to "replace".
     let replace = active_document_is_form_document
-        && !hooks::form_step(main_thread, form_document, FormStep::IsCompletelyLoaded, None, false);
+        && !hooks::form_step(main_thread, form_document, FormStep::IsCompletelyLoaded, None);
 
     let submission = Submission {
         form,

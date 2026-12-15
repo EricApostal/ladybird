@@ -32,6 +32,7 @@ mod openssl_sys;
 mod pipe;
 mod request;
 mod resource_substitution;
+mod response_body_filter;
 mod server;
 mod socket;
 mod stats_log;
@@ -42,6 +43,7 @@ mod system_trust_windows;
 mod tls;
 
 mod websocket;
+mod websocket_web_request;
 mod wire_log;
 
 #[cfg(all(test, unix))]
@@ -338,6 +340,7 @@ mod entry {
             wait_for_cache_timeout: crate::request::WAIT_FOR_CACHE_TIMEOUT,
             maximum_wait_for_cache: crate::request::MAXIMUM_WAIT_FOR_CACHE,
             revalidation_stall_timeout: crate::request::REVALIDATION_STALL_TIMEOUT,
+            response_body_filter_budget: Default::default(),
             guess_mime_type: Box::new(move |path| {
                 let Some(guess_mime_type) = guess_mime_type else {
                     return "application/octet-stream".to_owned();

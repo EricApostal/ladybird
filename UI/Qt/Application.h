@@ -8,7 +8,9 @@
 
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/Optional.h>
 #include <AK/Platform.h>
+#include <AK/String.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <LibCore/Forward.h>
@@ -28,6 +30,7 @@
 
 #include <QApplication>
 #include <QPointer>
+#include <QString>
 
 class QAction;
 class QActionGroup;
@@ -80,7 +83,7 @@ public:
     using BookmarkPromise = Core::Promise<BookmarkDialogResult>;
     using ClipboardType = WebView::Application::ClipboardType;
 
-    static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
+    static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&, Optional<ByteString> ladybird_binary_path = {});
     static Application& the() { return *s_the; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
@@ -129,7 +132,7 @@ public:
     Function<void(URL::URL)> on_open_file;
 
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
-    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
+    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
     WindowConfiguration configuration_for_new_window() const;
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
@@ -166,6 +169,8 @@ public:
         ErrorOr<void> run();
     };
     void offer_restart_after_update();
+    Optional<QString> update_button_label() const;
+    void show_update_popover(BrowserWindow&);
     void restart();
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
@@ -213,6 +218,7 @@ public:
 
     QAction* navigate_back_action() const { return m_navigate_back_action; }
     QAction* navigate_forward_action() const { return m_navigate_forward_action; }
+    QAction* navigate_home_action() const { return m_navigate_home_action; }
     QAction* reload_action() const { return m_reload_action; }
     QAction* reload_bypassing_cache_action() const { return m_reload_bypassing_cache_action; }
 
@@ -273,6 +279,7 @@ private:
     virtual void will_create_event_loop(Main::Arguments&) override;
     virtual void did_create_event_loop(Core::EventLoop&) override;
     virtual void create_platform_actions() override;
+    virtual OwnPtr<WebView::DefaultBrowser> create_default_browser() override;
 
     virtual Optional<String> ui_font_family() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
@@ -284,6 +291,9 @@ private:
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
     WebView::MediaSessionPlatformBackend* media_session_platform_backend();
     void focus_view_from_notification(u64 view_id);
+    // Does a request of extensions for the tabs and windows, and answers it once it did, after the windows that changed
+    // reported to the Hub.
+    void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done);
     void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate);
 
     virtual bool supports_picture_in_picture() const override { return true; }
@@ -316,7 +326,7 @@ private:
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
     void show_openssl_mismatch_card(BrowserWindow&);
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, WebView::InstallMethod, WebView::UpdateCheckTrigger);
+    void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger);
 #endif
     void open_file(String const& path) const;
 
@@ -435,6 +445,7 @@ private:
     QAction* m_new_private_window_action { nullptr };
     QAction* m_reopen_recently_closed_tab_action { nullptr };
     QAction* m_close_current_tab_action { nullptr };
+    QAction* m_close_current_window_action { nullptr };
 
     QAction* m_open_next_tab_action { nullptr };
     QAction* m_open_previous_tab_action { nullptr };
@@ -446,6 +457,7 @@ private:
 
     QAction* m_navigate_back_action { nullptr };
     QAction* m_navigate_forward_action { nullptr };
+    QAction* m_navigate_home_action { nullptr };
     QAction* m_reload_action { nullptr };
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
@@ -514,6 +526,20 @@ private:
     };
     Restart m_restart { Restart::None };
     bool m_installation_replaced { false };
+
+    struct UpdateOffer {
+        enum class Kind : u8 {
+            UpdateAvailable,
+            RestartAfterUpdate,
+        };
+        Kind kind { Kind::UpdateAvailable };
+        String version;
+        Optional<URL::URL> release_notes;
+        WebView::InstallMethod install_method { WebView::InstallMethod::Source };
+        bool is_debug { false };
+    };
+    void set_update_offer(Optional<UpdateOffer>);
+    Optional<UpdateOffer> m_update_offer;
     bool m_profile_is_temporary { false };
     RestartCommand m_restart_command;
 

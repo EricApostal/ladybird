@@ -12,6 +12,7 @@
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/HTML/PolicyContainerFromFetchResponse.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
@@ -26,6 +27,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/NavigationRequest.h>
+#include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -426,7 +428,7 @@ void NavigationParamsCreation::handle_fetch(NonnullRefPtr<Web::Fetch::Infrastruc
     // NB: The session's service worker registry runs the steps that follow.
     m_service_worker_response_body = nullptr;
     auto weak_this = make_weak_ptr();
-    m_navigation_fetch_event = m_session->service_worker_registry->handle_fetch_of_navigation(*reserved_client, *request, [weak_this, on_complete = move(on_complete)](Web::ServiceWorker::FetchEventResult result) {
+    m_navigation_fetch_event = m_session->service_worker_registry->handle_fetch_of_navigation(*reserved_client, *request, m_navigable.navigation_frame(), [weak_this, on_complete = move(on_complete)](Web::ServiceWorker::FetchEventResult result) {
         auto self = weak_this.strong_ref();
         if (!self || self->m_cancelled)
             return;
@@ -660,7 +662,9 @@ void NavigationParamsCreation::continue_after_response()
     };
 
     // 20. If locationURL's scheme is not an HTTP(S) scheme, then:
-    if (!Web::Fetch::Infrastructure::is_http_or_https_scheme(location_url.scheme())) {
+    // INTEROP: A redirect to a file of an extension is followed as one to an HTTP(S) URL is. The Hub serves the file
+    //          only if web_accessible_resources gives it to the origin of the URL that redirected.
+    if (!Web::Fetch::Infrastructure::is_http_or_https_scheme(location_url.scheme()) && !URL::is_extension_scheme(location_url.scheme())) {
         // 1. Set entry's document state's resource to null.
         entry.document_state.resource = {};
         m_result.history_entry_updates.replacement_document_state = entry.document_state;

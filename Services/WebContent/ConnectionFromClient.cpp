@@ -34,13 +34,9 @@
 #include <LibGfx/FourCC.h>
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/ConsoleObject.h>
-#include <LibJS/Runtime/Date.h>
-#include <LibJS/Runtime/HostObject.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/ScriptCompilation.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/Parser/ErrorReporter.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -70,7 +66,6 @@
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -89,10 +84,10 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -110,10 +105,13 @@
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/WebDriver/Error.h>
+#include <LibWebCommon/WebExtensions/MatchPatternSet.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/Attribute.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
@@ -136,6 +134,10 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     , m_page_host(PageHost::create(*this))
     , m_enable_test_mode(enable_test_mode)
 {
+    // The UI process started this process, and die() ends it. So, once the UI process has closed the connection, shut
+    // down right away, rather than handle startup messages and make sync requests on a closed connection.
+    set_peer_owns_this_process(true);
+
     Web::StorageAPI::set_storage_area_mirror_client(this);
     Web::IndexedDB::set_indexed_db_client(this);
 }
@@ -151,6 +153,24 @@ Web::Compositor::CompositorConnection* ConnectionFromClient::compositor_process_
     if (!m_compositor_connection || !m_compositor_connection->is_open())
         return nullptr;
     return m_compositor_connection.ptr();
+}
+
+// How long a canvas waits for the first Compositor process, which the Browser can hold back until the system probe
+// reports — or gives up, after 4 seconds.
+static constexpr auto first_compositor_connection_timeout = AK::Duration::from_seconds(5);
+
+Web::Compositor::CompositorConnection* ConnectionFromClient::wait_for_first_compositor_process_connection()
+{
+    if (m_compositor_connection || m_gave_up_waiting_for_first_compositor_connection)
+        return compositor_process_connection();
+
+    auto message = wait_for_specific_endpoint_message_until<Messages::WebContentServer::ConnectToCompositorProcess>(MonotonicTime::now() + first_compositor_connection_timeout);
+    if (!message) {
+        m_gave_up_waiting_for_first_compositor_connection = true;
+        return nullptr;
+    }
+    connect_to_compositor_process(message->take_handle(), message->take_render_clock_handle());
+    return compositor_process_connection();
 }
 
 void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContextId context_id)
@@ -184,7 +204,7 @@ void ConnectionFromClient::release_memory()
     Web::CSS::StyleScope::release_kept_data();
     Web::CSS::StyleScope::release_shaped_texts();
     // NB: The JIT hints are shared by every thread of the process, so they go here, once, with the HTTP memory caches.
-    JS::clear_jit_hints();
+    Web::Bindings::clear_javascript_jit_hints();
 
     WebWorker::post_to_worker_threads(release_memory_of_this_thread);
     // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
@@ -424,8 +444,35 @@ void ConnectionFromClient::run_focusing_steps_for_navigable(Web::PageId page_id,
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
-    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()))
-        Web::HTML::run_focusing_steps(navigable->active_document(), nullptr, focus_trigger);
+    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr())) {
+        if (auto document = navigable->active_document())
+            document->run_focusing_steps(*document, focus_trigger);
+    }
+}
+
+void ConnectionFromClient::navigate_focus_sequentially_into_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool forward)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    if (auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr())) {
+        if (auto document = navigable->active_document(); document && document->is_fully_active())
+            document->navigate_focus_sequentially_into(forward);
+    }
+}
+
+void ConnectionFromClient::navigate_focus_sequentially_from_container_of(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool forward)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    auto navigable = page->page().navigable_with_id(navigable_id);
+    if (!navigable)
+        return;
+    auto container = navigable->container();
+    if (!container || !container->document().is_fully_active())
+        return;
+    container->document().navigate_focus_sequentially_from_container(*container, forward);
 }
 
 void ConnectionFromClient::focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
@@ -508,7 +555,7 @@ static void take_viewport_sizes_held_for_webdriver_command(PageHost& page_host)
     });
 }
 
-void ConnectionFromClient::run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments)
+void ConnectionFromClient::run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -518,10 +565,10 @@ void ConnectionFromClient::run_webdriver_command(Web::PageId page_id, u64 comman
     }
 
     take_viewport_sizes_held_for_webdriver_command(*m_page_host);
-    page->run_webdriver_command(command_id, navigable_id, name, move(payload), move(arguments));
+    page->run_webdriver_command(command_id, navigable_id, name, move(payload), move(arguments), screenshot_request_id);
 }
 
-void ConnectionFromClient::run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params)
+void ConnectionFromClient::run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -531,7 +578,7 @@ void ConnectionFromClient::run_webdriver_bidi_command(Web::PageId page_id, u64 c
     }
 
     take_viewport_sizes_held_for_webdriver_command(*m_page_host);
-    WebContent::run_webdriver_bidi_command(*page, command_id, navigable_id, method, move(params));
+    WebContent::run_webdriver_bidi_command(*page, command_id, navigable_id, method, move(params), screenshot_request_id);
 }
 
 void ConnectionFromClient::set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state)
@@ -585,6 +632,7 @@ void ConnectionFromClient::disconnect_from_image_decoder()
 void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle)
 {
     auto transport = MUST(handle.create_transport());
+    m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
     m_compositor_connection = adopt_ref(*new Web::Compositor::CompositorConnection(move(transport)));
     m_compositor_connection->on_mouse_event = [this](Web::PageId page_id, Web::MouseEvent event) {
         mouse_event(page_id, move(event));
@@ -608,7 +656,7 @@ void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle ha
 
 void ConnectionFromClient::compositor_process_reconnected()
 {
-    m_page_host->compositor_process_reconnected();
+    m_page_host->compositor_process_reconnected(m_compositor_connection_replaced_another);
 }
 
 void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site)
@@ -617,13 +665,13 @@ void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle
         on_request_server_connection(handle, client_id, top_level_site);
 }
 
-ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_media_server_transport_handle()
 {
     async_request_media_server_connection();
     auto answer = wait_for_specific_endpoint_message<Messages::WebContentServer::MediaServerConnectionReady>(MayCancel::Yes);
     if (!answer || !answer->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a media server");
-    return answer->take_handle()->create_transport();
+    return answer->take_handle().release_value();
 }
 
 void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
@@ -633,10 +681,15 @@ void ConnectionFromClient::media_server_connection_ready(Optional<IPC::Transport
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
 {
+    return TRY(request_audio_server_transport_handle()).create_transport();
+}
+
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_audio_server_transport_handle()
+{
     auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestAudioServerConnection>();
     if (!response || !response->handle().has_value())
         return Error::from_string_literal("The Browser did not connect an audio server");
-    return response->take_handle()->create_transport();
+    return response->take_handle().release_value();
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_camera_server_transport()
@@ -826,7 +879,7 @@ void ConnectionFromClient::clear_ongoing_history_traversal(Web::PageId page_id, 
         page->page().history_executor().clear_ui_changing_navigable_ongoing_traversal(operation_id, navigable_id);
 }
 
-void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates)
+void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -834,14 +887,14 @@ void ConnectionFromClient::apply_changing_navigable_continuation(Web::PageId pag
         return;
     }
 
-    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+    page->page().history_executor().apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
         if (!connection)
             return;
         connection->async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, move(activated_navigable_state), move(previous_entry_persisted_state));
     }));
 }
 
-void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates)
+void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -849,11 +902,25 @@ void ConnectionFromClient::unload_displayed_document_and_apply_changing_navigabl
         return;
     }
 
-    page->page().history_executor().unload_displayed_document_and_apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
+    page->page().history_executor().unload_displayed_document_and_apply_ui_changing_navigable_continuation(operation_id, navigable_id, target_entry, { script_history_length, script_history_index }, move(entries_for_navigation_api), move(updates), hold_parser_start, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Optional<Web::HTML::HostedNavigableState> activated_navigable_state, Optional<Web::HTML::SessionHistoryEntryPersistedState> previous_entry_persisted_state) {
         if (!connection)
             return;
         connection->async_changing_navigable_continuation_applied(page_id, operation_id, navigable_id, move(activated_navigable_state), move(previous_entry_persisted_state));
     }));
+}
+
+// NB: A document that went away, or that is not the one the navigable shows any more, has no parser to start.
+void ConnectionFromClient::release_held_parser_start(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
+{
+    auto page = this->page(page_id);
+    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (document && document->id() == document_id) {
+        document->release_held_parser_start();
+        return;
+    }
+    // NB: A release that comes before the document became active cancels the hold.
+    Web::HTML::HistoryExecutor::cancel_held_parser_start(navigable_id, document_id);
 }
 
 void ConnectionFromClient::run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload)
@@ -1042,6 +1109,17 @@ void ConnectionFromClient::mouse_event(Web::PageId page_id, Web::MouseEvent even
     enqueue_mouse_event(page_id, {}, move(event));
 }
 
+void ConnectionFromClient::update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    auto* navigable = as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr());
+    if (!navigable || !navigable->is_local_root() || navigable->is_top_level_traversable())
+        return;
+    navigable->event_handler().update_hover_from_embedder(position, screen_position, buttons, modifiers);
+}
+
 void ConnectionFromClient::mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event)
 {
     enqueue_mouse_event(page_id, navigable_id, move(event));
@@ -1086,8 +1164,12 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
                 return nullptr;
             if (pointer && (previous_pointer->pointer_id != pointer->pointer_id || previous_pointer->pointer_type != pointer->pointer_type))
                 return nullptr;
+            // Each step that zooms the browser needs the page's own answer, since the view zooms for every step the page
+            // doesn't cancel.
             if (event.type == Web::MouseEvent::Type::MouseWheel
-                && (mouse_event->async_scroll_performed_default_action != event.async_scroll_performed_default_action
+                && (Web::wheel_step_zooms_the_browser(event.modifiers, event.wheel_delta_precision)
+                    || mouse_event->modifiers != event.modifiers
+                    || mouse_event->async_scroll_performed_default_action != event.async_scroll_performed_default_action
                     || mouse_event->wheel_delta_precision != event.wheel_delta_precision
                     || mouse_event->scroll_gesture_phase != event.scroll_gesture_phase
                     || !wheel_steps_are_of_one_gesture(mouse_event->wheel_gesture_mark, event.wheel_gesture_mark)))
@@ -1206,23 +1288,13 @@ static bool is_held_by_script(GC::Heap::RetainingPath const& path)
     auto window = document.window();
     if (window && &window->associated_document() != &document)
         window = nullptr;
-    JS::Realm const* realm = window ? &window->principal_realm() : nullptr;
-
-    auto as_object = [](GC::Cell const& cell) -> JS::Object const* {
-        if (cell.cell_kind() != GC::CellKind::Object)
-            return nullptr;
-        return GC::static_cell_cast<JS::Object const>(&cell);
-    };
 
     auto is_of_document_realm = [&](GC::Cell const& cell) {
         if (&cell == &document)
             return true;
         if (!window)
             return false;
-        if (&cell == window.ptr() || &cell == GC::as_cell(realm))
-            return true;
-        auto const* object = as_object(cell);
-        return object && &object->shape().realm() == realm;
+        return &cell == window.ptr() || Web::Bindings::is_of_principal_realm_of_window(cell, *window);
     };
 
     auto entry = path.steps.find_first_index_if([&](auto const& step) { return is_of_document_realm(*step.cell); });
@@ -1230,17 +1302,14 @@ static bool is_held_by_script(GC::Heap::RetainingPath const& path)
     for (size_t i = *entry; i > 0; --i) {
         auto const& holder = *path.steps[i - 1].cell;
         // NB: As for documents, the class the heap block records tells a callback apart without a cast.
-        if (as_object(holder) || GC::class_name_of(holder) == "CallbackType"sv)
+        if (holder.cell_kind() == GC::CellKind::Object || GC::class_name_of(holder) == "CallbackType"sv)
             return true;
         // NB: The heap block of a cell that is not a C++ object records the type its foreign implementation gave it.
         if (!GC::HeapBlockBase::from_cell(&holder)->foreign_type())
             return false;
         // NB: The wrapper of a platform object that is implemented in Rust holds the object as its host data.
-        if (i >= 2) {
-            auto const* wrapper = as_object(*path.steps[i - 2].cell);
-            if (wrapper && JS::host_data_of(*wrapper).ptr() == &holder)
-                return false;
-        }
+        if (i >= 2 && Web::Bindings::is_wrapper_with_host_data(*path.steps[i - 2].cell, holder))
+            return false;
     }
     return false;
 }
@@ -1293,7 +1362,7 @@ struct LeakedDocumentPaths {
 static void report_leaked_documents()
 {
     static constexpr size_t max_documents = 1000;
-    auto paths = Web::Bindings::main_thread_vm().heap().find_retaining_paths([](GC::Cell& cell) {
+    auto paths = GC::Heap::the().find_retaining_paths([](GC::Cell& cell) {
         // NB: Most cells are not C++ objects, so check the class their heap block records before casting.
         if (!GC::class_name_of(cell).is_one_of("Document"sv, "HTMLDocument"sv, "XMLDocument"sv))
             return false;
@@ -1380,13 +1449,13 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "dump-style-sheets") {
         if (auto doc = page->page().local_traversable()->active_document()) {
             dbgln("=== In document: ===");
-            for (auto& sheet : doc->style_scope().style_sheets()) {
+            doc->style_scope().for_each_css_style_sheet([&](auto& sheet) {
                 Web::dump_sheet(sheet);
-            }
+            });
 
             doc->for_each_shadow_root([&](auto& shadow_root) {
                 dbgln("=== In shadow root {}: ===", shadow_root.host()->debug_description());
-                shadow_root.for_each_css_style_sheet([&](auto& sheet) {
+                shadow_root.style_scope().for_each_css_and_adopted_style_sheet([&](auto& sheet) {
                     Web::dump_sheet(sheet);
                 });
             });
@@ -1450,7 +1519,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "collect-garbage") {
         // NOTE: We use deferred_invoke here to ensure that GC runs with as little on the stack as possible.
         Core::deferred_invoke([] {
-            Web::Bindings::main_thread_vm().heap().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
+            GC::Heap::the().collect_garbage(GC::Heap::CollectionType::CollectGarbage, true);
         });
         return;
     }
@@ -1492,7 +1561,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     if (request == "clear-cache") {
         Web::Fetch::Fetching::clear_http_memory_cache();
         WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache);
-        JS::clear_jit_hints();
+        Web::Bindings::clear_javascript_jit_hints();
         Web::CSS::StyleScope::release_kept_data();
         return;
     }
@@ -2278,7 +2347,7 @@ void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64
                 // A focusable element takes real DOM focus (FocusTrigger::Key so :focus-visible matches and the ring
                 // is drawn, same as tabbing). Drop any browse-mode accessibility focus ring so it does not linger.
                 element.document().set_accessibility_focus_target(nullptr);
-                Web::HTML::run_focusing_steps(&element, nullptr, Web::HTML::FocusTrigger::Key);
+                element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
             } else {
                 // A non-focusable element (heading, paragraph, etc.) cannot take DOM focus. Show the accessibility
                 // focus ring instead of forcing focusability by writing a tabindex attribute, which was a permanent,
@@ -2579,7 +2648,7 @@ void ConnectionFromClient::get_dom_node_inner_html(Web::PageId page_id, Web::Uni
 
     if (dom_node->is_element()) {
         auto const& element = static_cast<Web::DOM::Element const&>(*dom_node);
-        html = element.inner_html().release_value_but_fixme_should_propagate_errors();
+        html = element.inner_html().release_value();
     } else if (dom_node->is_text() || dom_node->is_comment()) {
         auto const& character_data = static_cast<Web::DOM::CharacterData const&>(*dom_node);
         html = character_data.data();
@@ -2600,7 +2669,7 @@ void ConnectionFromClient::get_dom_node_outer_html(Web::PageId page_id, Web::Uni
 
     if (dom_node->is_element()) {
         auto const& element = static_cast<Web::DOM::Element const&>(*dom_node);
-        html = element.outer_html().release_value_but_fixme_should_propagate_errors();
+        html = element.outer_html().release_value();
     } else if (dom_node->is_text() || dom_node->is_comment()) {
         auto const& character_data = static_cast<Web::DOM::CharacterData const&>(*dom_node);
         html = character_data.data();
@@ -2621,7 +2690,8 @@ void ConnectionFromClient::set_dom_node_outer_html(Web::PageId page_id, Web::Uni
 
     if (dom_node->is_element()) {
         auto& element = static_cast<Web::DOM::Element&>(*dom_node);
-        element.set_outer_html(html).release_value_but_fixme_should_propagate_errors();
+        auto completed_normally = element.set_outer_html(Utf16String::from_utf8(html));
+        VERIFY(completed_normally);
     } else if (dom_node->is_text() || dom_node->is_comment()) {
         auto& character_data = static_cast<Web::DOM::CharacterData&>(*dom_node);
         character_data.set_data(Utf16String::from_utf8(html));
@@ -2793,22 +2863,28 @@ void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeI
     async_did_finish_editing_dom_node(page_id, previous_dom_node->unique_id());
 }
 
-void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, bool from_the_viewport)
+void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, bool from_the_viewport)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    page->queue_screenshot_task({}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
+    page->queue_screenshot_task(request_id, {}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
 }
 
-void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id)
+void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
         return;
 
-    page->queue_screenshot_task(node_id);
+    page->queue_screenshot_task(request_id, node_id);
+}
+
+void ConnectionFromClient::screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId request_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().screenshot_finished(request_id);
 }
 
 static void append_page_text(Web::Page& page, StringBuilder& builder)
@@ -2885,7 +2961,7 @@ static void append_display_list(Web::Page& page, StringBuilder& builder)
 
 static void append_gc_graph(StringBuilder& builder)
 {
-    auto gc_graph = Web::Bindings::main_thread_vm().heap().dump_graph();
+    auto gc_graph = GC::Heap::the().dump_graph();
     gc_graph.serialize(builder);
 }
 
@@ -3237,14 +3313,22 @@ void ConnectionFromClient::select_word_for_dictionary_lookup(Web::PageId page_id
     async_did_select_word_for_dictionary_lookup(page_id, request_id, selected);
 }
 
-void ConnectionFromClient::cut_selected_text(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::copy_selection(Web::PageId page_id)
 {
-    ByteString selection;
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto navigable = page->page().hosted_focused_navigable())
-            selection = navigable->cut_selected_text().to_utf8().to_byte_string();
+            navigable->copy_selection();
     }
-    async_did_cut_selected_text(page_id, request_id, selection);
+    async_did_run_clipboard_command(page_id);
+}
+
+void ConnectionFromClient::cut_selection(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto navigable = page->page().hosted_focused_navigable())
+            navigable->cut_selection();
+    }
+    async_did_run_clipboard_command(page_id);
 }
 
 void ConnectionFromClient::select_all(Web::PageId page_id)
@@ -3396,7 +3480,8 @@ static JsonObject describe_form_field(Web::HTML::HTMLInputElement& input, Web::P
     add_attribute("label"sv, "aria-label"_utf16_fly_string);
     field.set("value"sv, input.value().to_utf8());
 
-    auto rect = page.enclosing_device_rect(input.get_bounding_client_rect());
+    input.document().update_layout(Web::DOM::UpdateLayoutReason::ElementGetClientRects);
+    auto rect = page.enclosing_device_rect(input.bounding_client_rect_assuming_layout_clean());
     JsonArray bounds;
     bounds.must_append(rect.x().value());
     bounds.must_append(rect.y().value());
@@ -3418,7 +3503,8 @@ static JsonArray describe_form(Web::HTML::HTMLInputElement& focused, Web::Page& 
         if (input.form() != form.ptr() || !takes_typed_text(input))
             return Web::TraversalDecision::Continue;
         if (&input != &focused) {
-            auto rect = input.get_bounding_client_rect();
+            input.document().update_layout(Web::DOM::UpdateLayoutReason::ElementGetClientRects);
+            auto rect = input.bounding_client_rect_assuming_layout_clean();
             if (rect.width() <= 0 || rect.height() <= 0)
                 return Web::TraversalDecision::Continue;
         }
@@ -3505,6 +3591,53 @@ void ConnectionFromClient::autofill_fields(Web::PageId page_id, Vector<u64> elem
     update_input_method_state(page_id);
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
+static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
+{
+    auto const* element = as_if<Web::HTML::HTMLElement>(node);
+    if (!element)
+        return Web::HTML::InputMode::Text;
+
+    if (auto input_mode = element->get_attribute(Web::HTML::AttributeNames::inputmode); input_mode.has_value()) {
+        if (input_mode->equals_ignoring_ascii_case("none"sv))
+            return Web::HTML::InputMode::None;
+        if (input_mode->equals_ignoring_ascii_case("text"sv))
+            return Web::HTML::InputMode::Text;
+        if (input_mode->equals_ignoring_ascii_case("tel"sv))
+            return Web::HTML::InputMode::Telephone;
+        if (input_mode->equals_ignoring_ascii_case("url"sv))
+            return Web::HTML::InputMode::URL;
+        if (input_mode->equals_ignoring_ascii_case("email"sv))
+            return Web::HTML::InputMode::Email;
+        if (input_mode->equals_ignoring_ascii_case("numeric"sv))
+            return Web::HTML::InputMode::Numeric;
+        if (input_mode->equals_ignoring_ascii_case("decimal"sv))
+            return Web::HTML::InputMode::Decimal;
+        if (input_mode->equals_ignoring_ascii_case("search"sv))
+            return Web::HTML::InputMode::Search;
+    }
+
+    // NB: An element without a valid inputmode gets the virtual keyboard its type suggests.
+    if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(*element)) {
+        using enum Web::HTML::HTMLInputElement::TypeAttributeState;
+        switch (input_element->type_state()) {
+        case Telephone:
+            return Web::HTML::InputMode::Telephone;
+        case URL:
+            return Web::HTML::InputMode::URL;
+        case Email:
+            return Web::HTML::InputMode::Email;
+        case Number:
+            return Web::HTML::InputMode::Decimal;
+        case Search:
+            return Web::HTML::InputMode::Search;
+        default:
+            break;
+        }
+    }
+    return Web::HTML::InputMode::Text;
+}
+
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
 {
     auto page = this->page(page_id);
@@ -3516,6 +3649,8 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     // Blocking there re-enters the run loop and can deadlock input-method server <-> UI <-> WebContent message flow.
     Optional<Web::DevicePixelRect> caret_rect;
     bool is_enabled = false;
+    bool is_sensitive = false;
+    auto input_mode = Web::HTML::InputMode::Text;
     i32 cursor_position = 0;
     i32 anchor_position = 0;
     Utf16String text_before_cursor;
@@ -3527,7 +3662,21 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             caret_rect = page->page().enclosing_device_rect(*rect);
 
         if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            if (text_control->selection_applies()) {
+            auto const& html_element = text_control->text_control_to_html_element();
+            auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
+            // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
+            //     and number fields, which have no selection API: They take text input with no surrounding text.
+            if (input_element)
+                is_enabled = input_element->has_selectable_text() && input_element->is_mutable();
+            else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
+                is_enabled = text_area_element->is_mutable();
+            input_mode = input_mode_of(html_element);
+
+            if (input_element && input_element->type_state() == Web::HTML::HTMLInputElement::TypeAttributeState::Password) {
+                // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
+                //     works without surrounding text.
+                is_sensitive = true;
+            } else if (text_control->selection_applies()) {
                 auto value = text_control->relevant_value();
                 auto selection_start = text_control->selection_start();
                 auto selection_end = text_control->selection_end();
@@ -3536,12 +3685,6 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                 auto value_length = value.length_in_code_units();
                 auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
                 auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
-
-                auto const& html_element = text_control->text_control_to_html_element();
-                if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element))
-                    is_enabled = input_element->is_mutable();
-                else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
-                    is_enabled = text_area_element->is_mutable();
 
                 cursor_position = AK::clamp_to<i32>(cursor);
                 anchor_position = AK::clamp_to<i32>(anchor);
@@ -3552,6 +3695,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
             // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
             is_enabled = true;
+            input_mode = input_mode_of(*focused_area);
 
             // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
             // reports exactly the text a replacement request can reach. With the caret between elements, an empty
@@ -3581,7 +3725,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     if (auto document = navigable ? navigable->active_document() : nullptr)
         focused_field = describe_focused_field(*document, page->page());
     async_did_update_focused_field(page_id, move(focused_field));
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), input_mode);
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
@@ -3627,6 +3771,31 @@ void ConnectionFromClient::extension_resource_loaded(u64 request_id, bool succes
     if (success && data.validate_backing_size().is_error())
         success = false;
     ExtensionRuntime::the().resource_loaded(request_id, success, success ? data.bytes() : ReadonlyBytes {}, modified_time);
+}
+
+// NB: Extensions see a request only once it reaches RequestServer. The memory cache serves and stores no response for a
+//     URL whose requests a webRequest listener of an extension may see, so that the listener sees each of them, and
+//     the cache keeps nothing that a listener changed.
+class URLsThatExtensionsObserve final : public Web::Fetch::Fetching::URLSet {
+public:
+    // NB: Patterns that are not valid name every URL, so that no request that a listener may see comes from the cache.
+    explicit URLsThatExtensionsObserve(RefPtr<Web::WebExtensions::MatchPatternSet> patterns)
+        : m_patterns(move(patterns))
+    {
+    }
+
+    virtual bool contains(URL::URL const& url) const override { return !m_patterns || m_patterns->matches(url); }
+
+private:
+    RefPtr<Web::WebExtensions::MatchPatternSet> m_patterns;
+};
+
+void ConnectionFromClient::set_urls_that_extensions_observe(Vector<String> patterns)
+{
+    RefPtr<Web::Fetch::Fetching::URLSet const> urls;
+    if (!patterns.is_empty())
+        urls = adopt_ref(*new URLsThatExtensionsObserve(Web::WebExtensions::MatchPatternSet::create(patterns)));
+    Web::Fetch::Fetching::set_urls_that_bypass_http_memory_cache(move(urls));
 }
 
 void ConnectionFromClient::set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host)
@@ -3698,6 +3867,11 @@ void ConnectionFromClient::set_enable_global_privacy_control(Web::PageId, bool e
     Web::update_loader_config([&](auto& config) { config.enable_global_privacy_control = enable; });
 }
 
+void ConnectionFromClient::set_network_prediction_enabled(Web::PageId, bool enabled)
+{
+    Web::update_loader_config([&](auto& config) { config.network_prediction_enabled = enabled; });
+}
+
 void ConnectionFromClient::set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -3714,6 +3888,12 @@ void ConnectionFromClient::permission_request_completed(Web::PageId page_id, u64
 {
     if (auto page = this->page(page_id); page.has_value())
         page->permission_request_completed(request_id, state);
+}
+
+void ConnectionFromClient::did_answer_extension_popup_request_for_testing(Web::PageId page_id, u64 request_id, String answer)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->did_answer_extension_popup_request_for_testing(request_id, answer);
 }
 
 void ConnectionFromClient::notification_shown(Web::PageId page_id, u64 notification_id)
@@ -3764,10 +3944,22 @@ void ConnectionFromClient::set_focused_navigable(Web::PageId page_id, Web::HTML:
         page->page().focused_navigable_changed_in_another_page(navigable_id);
 }
 
-void ConnectionFromClient::set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled)
+void ConnectionFromClient::set_top_level_traversable_is_closable_by_script(Web::PageId page_id, bool closable)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->set_is_scripting_enabled(is_scripting_enabled);
+        page->page().set_top_level_traversable_is_closable_by_script(closable);
+}
+
+void ConnectionFromClient::set_page_is_never_rendered(Web::PageId page_id, bool is_never_rendered)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().set_is_never_rendered(is_never_rendered);
+}
+
+void ConnectionFromClient::set_extension_view(Web::PageId page_id, Web::WebExtensions::ExtensionViewType type, Optional<u64> tab_id, Optional<u64> window_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().set_extension_view(type, tab_id, window_id);
 }
 
 void ConnectionFromClient::set_zoom_level(Web::PageId page_id, double zoom_level)
@@ -3820,6 +4012,101 @@ void ConnectionFromClient::handle_file_return(Web::PageId, i32 error, Optional<I
     VERIFY(file_request.value().on_file_request_finish);
 
     file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
+}
+
+void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
+{
+    i32 const id = last_id++;
+    m_requested_extension_resources.set(id, { page_id, move(on_complete) });
+    async_did_request_extension_resource(page_id, url, method, client_document_id, document_url, url_that_redirected, web_request_type, id);
+}
+
+// The reads that a page started end with it, so that what their callbacks hold does not outlive the page.
+void ConnectionFromClient::drop_requested_extension_resources(Web::PageId page_id)
+{
+    m_requested_extension_resources.remove_all_matching([&](auto, auto const& request) {
+        return request.page_id == page_id;
+    });
+}
+
+void ConnectionFromClient::handle_extension_resource_return(Web::PageId, i32 request_id, Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
+{
+    // NB: The read is no longer pending once its page has closed.
+    auto request = m_requested_extension_resources.take(request_id);
+    if (!request.has_value())
+        return;
+    request->on_complete(move(data), move(response_headers));
+}
+
+void ConnectionFromClient::set_hosted_extension(String uuid, String bootstrap_json)
+{
+    Web::WebExtensions::set_hosted_extension(move(uuid), move(bootstrap_json));
+}
+
+void ConnectionFromClient::hosted_extension_did_unload()
+{
+    Web::WebExtensions::hosted_extension_did_unload();
+}
+
+void ConnectionFromClient::deliver_extension_api_response(Web::PageId, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json)
+{
+    Web::WebExtensions::deliver_response(document_id, content_script_extension_uuid, request_id, move(error), move(result_json));
+}
+
+void ConnectionFromClient::deliver_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, String event_name, String arguments_json)
+{
+    if (!Web::WebExtensions::deliver_event(document_id, content_script_extension_uuid, token, move(event_name), move(arguments_json)) && token != 0)
+        async_did_reply_to_extension_event(page_id, document_id, move(content_script_extension_uuid), token, false, false, {}, {});
+}
+
+void ConnectionFromClient::deliver_extension_web_request_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 token, String event_name, String arguments_json, bool is_request_of_this_process)
+{
+    auto request_of_this_process = is_request_of_this_process ? Web::WebExtensions::RequestOfThisProcess::Yes : Web::WebExtensions::RequestOfThisProcess::No;
+    if (!Web::WebExtensions::deliver_event(document_id, {}, token, move(event_name), move(arguments_json), request_of_this_process) && token != 0)
+        async_did_reply_to_extension_event(page_id, document_id, {}, token, false, false, {}, {});
+}
+
+void ConnectionFromClient::deliver_extension_response_filter_data(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, ByteBuffer data)
+{
+    Web::WebExtensions::deliver_response_filter_data(document_id, filter_id, data);
+}
+
+void ConnectionFromClient::end_extension_response_filter(Web::PageId, Web::HTML::CrossProcessId document_id, u64 filter_id, Optional<String> error)
+{
+    Web::WebExtensions::end_response_filter(document_id, filter_id, error);
+}
+
+// NB: The answer goes out once the process handles the message, which it cannot while a script runs for ever.
+void ConnectionFromClient::check_responsiveness(Web::PageId page_id, u64 token)
+{
+    async_did_check_responsiveness(page_id, token);
+}
+
+void ConnectionFromClient::retire_extension_event(Web::PageId, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token)
+{
+    Web::WebExtensions::retire_event(document_id, content_script_extension_uuid, token);
+}
+
+void ConnectionFromClient::inject_extension_content(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjection injection)
+{
+    auto reply = [weak_this = make_weak_ptr<ConnectionFromClient>(), page_id, document_id, token](Web::WebExtensions::ContentInjectionOutcome outcome, Optional<String> result) {
+        if (weak_this)
+            weak_this->async_did_inject_extension_content(page_id, document_id, token, outcome, move(result));
+    };
+
+    auto page = this->page(page_id);
+    auto* navigable = page.has_value() ? as_if<Web::HTML::LocalNavigable>(page->page().navigable_with_id(navigable_id).ptr()) : nullptr;
+    auto document = navigable ? navigable->active_document() : nullptr;
+    if (!document || document->id() != document_id) {
+        reply(Web::WebExtensions::ContentInjectionOutcome::DocumentWentAway, {});
+        return;
+    }
+    Web::WebExtensions::inject_content(*document, move(injection), move(reply));
+}
+
+void ConnectionFromClient::cancel_extension_content_injections(Web::PageId, String extension_uuid, u64 extension_load_serial)
+{
+    Web::WebExtensions::cancel_injections(extension_uuid, extension_load_serial);
 }
 
 void ConnectionFromClient::request_file(Web::PageId page_id, Web::FileRequest file_request)
@@ -3963,10 +4250,10 @@ void ConnectionFromClient::file_picker_closed(Web::PageId page_id, Vector<Web::H
         page->page().file_picker_closed(selected_files);
 }
 
-void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id)
+void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, u64 request_id, Optional<u32> selected_item_id)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().select_dropdown_closed(selected_item_id);
+        page->page().select_dropdown_closed(request_id, selected_item_id);
 }
 
 void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
@@ -4130,7 +4417,7 @@ void ConnectionFromClient::toggle_media_controls_state(Web::PageId page_id)
 
 void ConnectionFromClient::system_time_zone_changed()
 {
-    JS::clear_system_time_zone_cache();
+    Web::Bindings::clear_javascript_system_time_zone_cache();
     Unicode::clear_system_time_zone_cache();
 }
 
@@ -4354,7 +4641,7 @@ void ConnectionFromClient::request_close_preflight(Web::PageId page_id, u64 requ
         return;
     }
 
-    traversable->request_close_preflight(GC::create_function(Web::Bindings::main_thread_vm().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
+    traversable->request_close_preflight(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
         if (!connection)
             return;
         connection->async_did_complete_close_preflight(page_id, request_id, approved);

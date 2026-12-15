@@ -10,6 +10,7 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Debug.h>
+#include <AK/NeverDestroyed.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Header.h>
@@ -35,7 +36,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/XHR/XMLHttpRequest.h>
-#include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWeb/XML/XMLParser.h>
 
 namespace Web::XHR {
 
@@ -108,7 +109,7 @@ bool web_xhr_document_is_html_document(DOM::Document const& document)
 Fetch::Infrastructure::Body* web_xhr_document_as_body(Streams::ReadableStream& stream, DOM::Document& document)
 {
     // If body is a Document, then set this’s request body to body, serialized, converted, and UTF-8 encoded.
-    auto string_serialized_document = MUST(document.serialize_fragment(HTML::RequireWellFormed::No));
+    auto string_serialized_document = document.serialize_fragment(HTML::RequireWellFormed::No).release_value();
     auto string_serialized_document_utf8 = string_serialized_document.to_well_formed_utf8();
     return Fetch::Infrastructure::byte_sequence_as_body(stream, string_serialized_document_utf8.bytes()).ptr();
 }
@@ -174,6 +175,22 @@ Fetch::Infrastructure::Request* web_xhr_create_request(HTML::EnvironmentSettings
     return &request.leak_ref();
 }
 
+// The requests that the synchronous send() calls of the thread wait for, by the state of each call.
+static HashMap<GC::Cell const*, NonnullRefPtr<Fetch::Infrastructure::Request>>& synchronous_requests()
+{
+    static thread_local NeverDestroyed<HashMap<GC::Cell const*, NonnullRefPtr<Fetch::Infrastructure::Request>>> requests;
+    return *requests;
+}
+
+bool is_synchronous_request_in_progress(URL::URL const& url, StringView method)
+{
+    for (auto const& [sync_send, request] : synchronous_requests()) {
+        if (request->current_url() == url && request->method() == method)
+            return true;
+    }
+    return false;
+}
+
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
 {
@@ -222,6 +239,7 @@ Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsO
 
     // 12. Otherwise, if this’s synchronous flag is set:
     GC::Ref<GC::Cell> sync_send_cell = *static_cast<GC::Cell*>(sync_send);
+    synchronous_requests().set(sync_send_cell.ptr(), *request);
 
     // 2. Let processResponseConsumeBody, given a response and nullOrFailureOrBytes, be these steps:
     auto process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(xhr_cell, sync_send_cell), [](auto& xhr, auto& sync_send, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes null_or_failure_or_bytes) {
@@ -284,6 +302,7 @@ void web_xhr_pause_until_sync_send_is_over(void* sync_send)
     Platform::EventLoopPlugin::the().spin_until(GC::create_function(GC::Heap::the(), GC::captures(sync_send_cell), [](auto& sync_send) {
         return web_rust_xhr_sync_send_is_over(sync_send.ptr());
     }));
+    synchronous_requests().remove(sync_send_cell.ptr());
 }
 
 // https://xhr.spec.whatwg.org/#document-response
@@ -326,7 +345,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
         auto scripting_mode = document->is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
         auto charset_for_parser = charset->to_utf8();
         auto parser = HTML::HTMLParser::create_from_byte_string(*document, received_bytes, scripting_mode, charset_for_parser);
-        parser->run(document->url());
+        parser->run_and_record_source();
 
         // 5.5. Flag document as an HTML document.
         document->set_document_type(DOM::Document::Type::HTML);
@@ -335,7 +354,7 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
     // 6. Otherwise, let document be a document that represents the result of running the XML parser with XML scripting support disabled on xhr’s received bytes. If that fails (unsupported character encoding, namespace well-formedness error, etc.), then return null.
     else {
         document = DOM::XMLDocument::create(page, global_scope.this_impl(), response->url().value_or({}));
-        if (!Web::build_xml_document(*document, MUST(ByteBuffer::copy(received_bytes)), final_encoding_name, XMLScriptingSupport::Disabled))
+        if (!Web::build_xml_document(*document, received_bytes, final_encoding_name, XMLScriptingSupport::Disabled))
             return nullptr;
     }
 

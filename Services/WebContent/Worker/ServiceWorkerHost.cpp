@@ -10,15 +10,11 @@
 #include <LibFetch/ServiceWorker/ResponseBodyReader.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/HeaderList.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Promise.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/ServiceWorkerGlobalScope.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortController.h>
-#include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
@@ -93,7 +89,7 @@ void ServiceWorkerHost::terminate()
         m_global_scope->terminate_a_worker();
         return;
     }
-    JS::VM::the().request_interrupt();
+    Web::Bindings::request_interrupt_of_surrounding_agent();
     Web::HTML::current_event_loop().destroy_once_script_has_finished();
 }
 
@@ -296,8 +292,7 @@ void ServiceWorkerHost::run_module_service_worker(GC::Ref<Web::Page> page, GC::R
         host->run_service_worker(page, *script, response);
     });
     Web::HTML::FetchClient fetch_client { GC::Ref<Web::HTML::EnvironmentSettingsObject> { *m_settings_object } };
-    if (Web::HTML::fetch_module_worker_script_graph(m_request.worker.script_url, fetch_client, Web::Fetch::Infrastructure::Request::Destination::ServiceWorker, *m_settings_object, perform_the_fetch_hook, on_complete).is_error())
-        as<PageHost>(page->client()).did_run_service_worker(Web::ServiceWorker::RunServiceWorkerResult::Failure, {});
+    Web::HTML::fetch_module_worker_script_graph(m_request.worker.script_url, fetch_client, Web::Fetch::Infrastructure::Request::Destination::ServiceWorker, *m_settings_object, perform_the_fetch_hook, on_complete);
 }
 
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
@@ -352,11 +347,11 @@ void ServiceWorkerHost::run_service_worker(GC::Ref<Web::Page> page, GC::Ref<Web:
         auto evaluation_promise = as<Web::HTML::ModuleScript>(*script).run(Web::HTML::ModuleScript::PreventErrorReporting::Yes);
 
         // 2. Assert: evaluationPromise.[[PromiseState]] is not "pending".
-        auto const& promise = as<JS::Promise>(*evaluation_promise->promise());
-        VERIFY(promise.state() != JS::Promise::State::Pending);
+        auto evaluation_promise_state = Web::WebIDL::promise_state(*evaluation_promise);
+        VERIFY(evaluation_promise_state != Web::WebIDL::PromiseState::Pending);
 
         // 3. If evaluationPromise.[[PromiseState]] is "rejected":
-        if (promise.state() == JS::Promise::State::Rejected) {
+        if (evaluation_promise_state == Web::WebIDL::PromiseState::Rejected) {
             // 1. Set evaluationStatus to ThrowCompletion(evaluationPromise.[[PromiseResult]]).
             evaluation_status_is_normal = false;
         }
@@ -734,11 +729,9 @@ void ServiceWorkerHost::run_fetch_event_task(FetchEventInFlight& fetch_event)
         auto* fetch_event = protected_this->fetch_event_with_dispatch_id(dispatch_id);
         if (!fetch_event)
             return;
-        auto& realm = protected_this->m_settings_object->realm();
-
         // 2. Let abortController be a new AbortController object with workerRealm.
         GC::Ref<Web::DOM::AbortController> abort_controller = [&] {
-            Web::HTML::TemporaryExecutionContext const execution_context { realm };
+            Web::HTML::TemporaryExecutionContext const execution_context { *protected_this->m_settings_object };
             return Web::DOM::AbortController::create();
         }();
         fetch_event->abort_controller = GC::make_root(abort_controller);
@@ -749,11 +742,16 @@ void ServiceWorkerHost::run_fetch_event_task(FetchEventInFlight& fetch_event)
         GC::Ptr<Web::Fetch::Infrastructure::Body> body;
         if (auto const* fetch_body = request->body().template get_pointer<Web::Fetch::Infrastructure::FetchBody>(); fetch_body && fetch_body->source().has_value()) {
             auto bytes = fetch_body->source()->bytes();
-            auto stream = Web::Fetch::create_stream_of_body_to_extract(*protected_this->m_settings_object, bytes);
+            auto& settings_object = *protected_this->m_settings_object;
+            auto stream = Web::Streams::ReadableStream::create(settings_object);
+            {
+                Web::HTML::TemporaryExecutionContext const execution_context { settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                stream->set_up_with_byte_reading_support();
+            }
             body = Web::Fetch::Infrastructure::byte_sequence_as_body(stream, bytes);
         }
         auto request_object = [&] {
-            Web::HTML::TemporaryExecutionContext const execution_context { realm };
+            Web::HTML::TemporaryExecutionContext const execution_context { *protected_this->m_settings_object };
             return Web::Fetch::Request::create(request, Web::Fetch::Headers::Guard::Immutable, abort_controller->signal(), body);
         }();
 
@@ -763,7 +761,7 @@ void ServiceWorkerHost::run_fetch_event_task(FetchEventInFlight& fetch_event)
         GC::Ptr<Web::WebIDL::Promise> preload_response;
         if (auto* preload = protected_this->navigation_preload_with_dispatch_id(dispatch_id)) {
             {
-                Web::HTML::TemporaryExecutionContext const execution_context { realm };
+                Web::HTML::TemporaryExecutionContext const execution_context { *protected_this->m_settings_object };
                 preload_response = Web::WebIDL::create_promise_for(*protected_this->m_settings_object);
             }
 
@@ -849,8 +847,7 @@ void ServiceWorkerHost::settle_navigation_preload(NavigationPreload& preload, Na
     // 15.1.7.1. Set preloadFetchController to the result of fetching preloadRequest.
     //           To processResponse for navigationPreloadResponse, run these substeps:
     // NB: The Hub fetches preloadRequest, and these are the substeps for the response it got.
-    auto& realm = m_settings_object->realm();
-    Web::HTML::TemporaryExecutionContext const execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    Web::HTML::TemporaryExecutionContext const execution_context { *m_settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     auto preload_response = GC::Ref { *preload.preload_response };
 
     // 1. If navigationPreloadResponse's type is "error", reject preloadResponse with a TypeError and terminate these
@@ -898,8 +895,7 @@ void ServiceWorkerHost::fetch_event_did_end(u64 dispatch_id)
     if (!preload->preload_response)
         return;
 
-    auto& realm = m_settings_object->realm();
-    Web::HTML::TemporaryExecutionContext const execution_context { realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    Web::HTML::TemporaryExecutionContext const execution_context { *m_settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     if (!preload->preload_response_object) {
         auto error = Web::WebIDL::AbortError::create("The navigation preload was cancelled because its fetch event ended. Extend the event's lifetime until preloadResponse settles to use it."_utf16);
         Web::WebIDL::reject_promise(*preload->preload_response, error);

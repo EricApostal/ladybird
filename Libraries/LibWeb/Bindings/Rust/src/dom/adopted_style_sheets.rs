@@ -14,7 +14,7 @@
 //! every array shows the one list of the document or the shadow root. The main world creates none of this.
 
 use core::ffi::c_void;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::NonNull;
 
 use libjs_rust::api::{
     Array, Attribute, ErrorKind, ErrorType, Gc, HostArray, IteratorHint, JS_HOST_CLASS_ARRAY,
@@ -22,34 +22,23 @@ use libjs_rust::api::{
     PropertyAttributes, ThrowCompletionOr, Value, Vm, get_iterator, iterator_step_value,
 };
 
+use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, implementation_if_wrapper, wrap};
-use crate::bindings::realm_data::realm_data;
-use crate::bindings::world_value::{is_of_another_world, weak_map_in};
-use crate::bindings::{CallContext, Exception};
+use crate::bindings::realm_data::{is_of_another_world, realm_data, weak_map_in};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::webidl::observable_array::{
     ObservableArrayType, append, clear, element_value, length, observable_array_hooks,
 };
+use libweb_rust::NativeStyleSheetFlag;
+use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::scope_sheets;
 
 unsafe extern "C" {
-    /// Whether the constructed flag of the CSS::CSSStyleSheet is set.
-    fn web_dom_adopted_style_sheet_is_constructed(sheet: *mut c_void) -> bool;
-
-    /// Whether the constructor document of the CSS::CSSStyleSheet is the node document of the DOM::Node.
-    fn web_dom_adopted_style_sheet_was_constructed_for(sheet: *mut c_void, node: *mut c_void) -> bool;
-
-    /// Announces to the style engine that the DOM::Node adopts the CSS::CSSStyleSheet, before the sheet that the
-    /// engine places after it, which is null if it places none.
-    fn web_dom_adopted_style_sheet_attached(node: *mut c_void, sheet: *mut c_void, before: *mut c_void);
-
-    /// Announces to the style engine that the DOM::Node no longer adopts the CSS::CSSStyleSheet.
-    fn web_dom_adopted_style_sheet_detached(node: *mut c_void, sheet: *mut c_void);
-
-    /// Runs after the adopted style sheets of the DOM::Node changed.
-    fn web_dom_adopted_style_sheets_changed(node: *mut c_void);
-
     /// The adopted style sheets of the DOM::Node, a document or a shadow root, which it creates the first time.
     fn web_dom_node_adopted_style_sheets(node: *mut c_void) -> *mut c_void;
 }
@@ -71,6 +60,16 @@ static ADOPTED_STYLE_SHEETS_CLASS: JSHostClass = JSHostClass::new(
 /// The document or the shadow root that the array belongs to.
 fn document_or_shadow_root(array: Gc<HostArray>) -> *mut c_void {
     array.host_data.as_ptr()
+}
+
+/// [`document_or_shadow_root`] as the cell of the node.
+///
+/// # Safety
+///
+/// The array must be live for as long as the cell is used.
+unsafe fn document_or_shadow_root_cell<'a>(array: Gc<HostArray>) -> &'a NodeCell {
+    // SAFETY: The host data of the array is its document or shadow root, which the caller vouches is live.
+    unsafe { &*array.host_data.as_ptr().cast::<NodeCell>() }
 }
 
 /// The style sheet that the value is the wrapper of, if it is one.
@@ -103,11 +102,15 @@ fn first_sheet_after(vm: &Vm, array: Gc<HostArray>, index: u32, skipped_index: u
 
 /// Announces the sheet to the engine, before the sheet that it places after the index.
 fn attach(vm: &Vm, array: Gc<HostArray>, style_sheet: Ref<CSSStyleSheet>, index: u32, skipped_index: u32) {
-    let before = first_sheet_after(vm, array, index, skipped_index).map_or(null_mut(), |sheet| sheet.as_ptr().cast());
-    // SAFETY: The array keeps its document or shadow root alive, and the array the sheets.
-    unsafe {
-        web_dom_adopted_style_sheet_attached(document_or_shadow_root(array), style_sheet.as_ptr().cast(), before);
-    }
+    let before = first_sheet_after(vm, array, index, skipped_index);
+    // SAFETY: The array keeps its document or shadow root alive, and the check runs on the main thread.
+    let (node, cx) = unsafe { (document_or_shadow_root_cell(array), OnMainThreadByContract::new()) };
+    scope_sheets::adopted_sheet_attached(
+        cx,
+        node,
+        style_sheet.native(),
+        before.as_ref().map(|sheet| sheet.native()),
+    );
 }
 
 impl ObservableArrayType for AdoptedStyleSheets {
@@ -123,16 +126,16 @@ impl ObservableArrayType for AdoptedStyleSheets {
         // 1. If value’s constructed flag is not set, or its constructor document is not equal to this
         //    DocumentOrShadowRoot's node document, throw a "NotAllowedError" DOMException.
         let not_allowed_error = |message: &str| {
-            let cx = CallContext::new(vm, array.realm());
-            Err(Exception::Dom("NotAllowedError", ak::Utf16String::from_utf8(message)).throw(&cx))
+            with_call_context(vm, array.realm(), |cx| {
+                Err(Exception::Dom("NotAllowedError", ak::Utf16String::from_utf8(message)).throw(cx))
+            })
         };
-        let sheet = style_sheet.as_ptr().cast();
-        // SAFETY: The value keeps the sheet alive, and the array its document or shadow root.
-        if !unsafe { web_dom_adopted_style_sheet_is_constructed(sheet) } {
+        if !style_sheet.native().flag(NativeStyleSheetFlag::Constructed) {
             return not_allowed_error("StyleSheet's constructed flag is not set.");
         }
-        // SAFETY: As above.
-        if !unsafe { web_dom_adopted_style_sheet_was_constructed_for(sheet, document_or_shadow_root(array)) } {
+        // SAFETY: The array keeps its document or shadow root alive, and the check runs on the main thread.
+        let (node, cx) = unsafe { (document_or_shadow_root_cell(array), OnMainThreadByContract::new()) };
+        if !style_sheet.native().was_constructed_for(cx, node) {
             return not_allowed_error("Sharing a StyleSheet between documents is not allowed.");
         }
         Ok(())
@@ -154,23 +157,22 @@ impl ObservableArrayType for AdoptedStyleSheets {
     fn delete_an_indexed_value(vm: &Vm, array: Gc<HostArray>, value: Value, index: u32) -> ThrowCompletionOr<()> {
         // NB: Object.defineProperty() bypasses the set algorithm, so script can put any value in the array, including
         //     a sheet that the list could not have adopted, such as the sheet of a style element. Its attachment is not
-        //     the list's to change.
+        //     the list's to change. A constructed sheet only gains an owner through a list that adopted it, which may
+        //     have done so in a document the shadow root has since left for that document's template contents.
         let Some(style_sheet) = css_style_sheet_from_value(value) else {
             return Ok(());
         };
-        let sheet = style_sheet.as_ptr().cast();
-        let node = document_or_shadow_root(array);
-        // SAFETY: The value keeps the sheet alive, and the array its document or shadow root.
-        if !unsafe { web_dom_adopted_style_sheet_is_constructed(sheet) }
-            || !unsafe { web_dom_adopted_style_sheet_was_constructed_for(sheet, node) }
+        // SAFETY: The array keeps its document or shadow root alive, and the check runs on the main thread.
+        let (node_cell, cx) = unsafe { (document_or_shadow_root_cell(array), OnMainThreadByContract::new()) };
+        if !style_sheet.native().flag(NativeStyleSheetFlag::Constructed)
+            || !style_sheet.native().is_owned_by(cx, node_cell)
         {
             return Ok(());
         }
 
         // NB: The deleted value is still at index.
         match last_index_of(vm, array, style_sheet, index) {
-            // SAFETY: As above.
-            None => unsafe { web_dom_adopted_style_sheet_detached(node, sheet) },
+            None => scope_sheets::adopted_sheet_detached(cx, node_cell, style_sheet.native()),
             Some(last_index) if last_index > index => {}
             Some(last_index) => attach(vm, array, style_sheet, last_index, index),
         }
@@ -178,10 +180,19 @@ impl ObservableArrayType for AdoptedStyleSheets {
     }
 
     fn backing_list_changed(array: Gc<HostArray>) {
+        let vm = Vm::of_this_thread();
         let node = document_or_shadow_root(array);
-        update_other_arrays(Vm::of_this_thread(), array, node);
-        // SAFETY: The array keeps its document or shadow root alive.
-        unsafe { web_dom_adopted_style_sheets_changed(node) };
+        update_other_arrays(vm, array, node);
+        let main_array = adopted_style_sheets_of(node);
+        // SAFETY: The array keeps its document or shadow root alive, and the change runs on the main thread.
+        let (node, cx) = unsafe { (document_or_shadow_root_cell(array), OnMainThreadByContract::new()) };
+        scope_sheets::adopted_sheets_changed(cx, node, |callback| {
+            for index in 0..length(vm, main_array) {
+                if let Some(style_sheet) = element_value(vm, main_array, index).and_then(css_style_sheet_from_value) {
+                    callback(style_sheet.native());
+                }
+            }
+        });
     }
 }
 
@@ -207,23 +218,13 @@ pub extern "C" fn web_dom_create_adopted_style_sheets(
     array.as_ptr().cast()
 }
 
-/// Calls the callback with the context and each CSS::CSSStyleSheet that the adopted style sheets hold, in order, for
-/// C++. Holes and other values are skipped.
+/// Removes every sheet from the adopted style sheets, running the algorithms of the observable array, for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_dom_for_each_adopted_style_sheet(
-    adopted_style_sheets: NonNull<c_void>,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
-) {
+pub extern "C" fn web_dom_clear_adopted_style_sheets(adopted_style_sheets: NonNull<c_void>) {
     let array = adopted_style_sheets_from_abi(adopted_style_sheets);
     // SAFETY: The array is live.
     let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(adopted_style_sheets.as_ptr()) };
-    for index in 0..length(vm, array) {
-        if let Some(style_sheet) = element_value(vm, array, index).and_then(css_style_sheet_from_value) {
-            // SAFETY: The array keeps the sheet alive.
-            unsafe { callback(context, style_sheet.as_ptr().cast()) };
-        }
-    }
+    clear::<AdoptedStyleSheets>(vm, array);
 }
 
 fn adopted_style_sheets_from_abi(adopted_style_sheets: NonNull<c_void>) -> Gc<HostArray> {
@@ -255,17 +256,18 @@ fn take_sheets_of(vm: &Vm, target: Gc<HostArray>, source: Gc<HostArray>) {
     while length(vm, target) != 0 {
         target.indexed_take_last();
     }
-    let cx = CallContext::new(vm, target.realm());
-    for index in 0..length(vm, source) {
-        // NB: The array only ever holds sheets, as the algorithms accept nothing else.
-        let style_sheet = element_value(vm, source, index)
-            .and_then(css_style_sheet_from_value)
-            .expect("adopted style sheets hold sheets");
-        target.indexed_append(
-            Value::from_object(wrap(&cx, style_sheet)),
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-        );
-    }
+    with_call_context(vm, target.realm(), |cx| {
+        for index in 0..length(vm, source) {
+            // NB: The array only ever holds sheets, as the algorithms accept nothing else.
+            let style_sheet = element_value(vm, source, index)
+                .and_then(css_style_sheet_from_value)
+                .expect("adopted style sheets hold sheets");
+            target.indexed_append(
+                Value::from_object(wrap(cx, style_sheet)),
+                PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
+            );
+        }
+    });
 }
 
 /// Has the arrays of the document or the shadow root other than the array whose backing list changed take its sheets.
@@ -293,7 +295,7 @@ fn update_other_arrays(vm: &Vm, changed_array: Gc<HostArray>, node: *mut c_void)
 
 /// The array of adoptedStyleSheets of the document or the shadow root that script of the realm of the call sees: the
 /// array of the main world, or the array of the realm of the call that views it.
-fn adopted_style_sheets_for_world_of_call(cx: &CallContext, node: *mut c_void) -> Gc<HostArray> {
+fn adopted_style_sheets_for_world_of_call(cx: &BrandedCallContext<'_>, node: *mut c_void) -> Gc<HostArray> {
     let main_array = adopted_style_sheets_of(node);
     let vm = cx.vm();
     let realm = cx.realm();
@@ -341,12 +343,16 @@ fn adopted_style_sheets_for_world_of_call(cx: &CallContext, node: *mut c_void) -
 }
 
 /// The getter steps of adoptedStyleSheets, given the document or the shadow root.
-pub(crate) fn adopted_style_sheets(cx: &CallContext, node: *mut c_void) -> Value {
+pub(crate) fn adopted_style_sheets(cx: &BrandedCallContext<'_>, node: *mut c_void) -> Value {
     Value::from_object(adopted_style_sheets_for_world_of_call(cx, node).upcast::<Object>())
 }
 
 /// The setter steps of adoptedStyleSheets, given the document or the shadow root and the new value.
-pub(crate) fn set_adopted_style_sheets(cx: &CallContext, node: *mut c_void, new_value: Value) -> ThrowCompletionOr<()> {
+pub(crate) fn set_adopted_style_sheets(
+    cx: &BrandedCallContext<'_>,
+    node: *mut c_void,
+    new_value: Value,
+) -> ThrowCompletionOr<()> {
     let vm = cx.vm();
     let array = adopted_style_sheets_for_world_of_call(cx, node);
     clear::<AdoptedStyleSheets>(vm, array);

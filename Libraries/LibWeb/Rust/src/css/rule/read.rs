@@ -38,11 +38,6 @@ pub struct NativeRuleView<'a> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_change_needs_style_environment_bump(rule: &NativeRule) -> bool {
-    RuleRef::Materialized(rule).change_needs_style_environment_bump()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_view_identity(view: &NativeRuleView<'_>) -> u64 {
     view.rule.identity()
 }
@@ -52,8 +47,7 @@ pub extern "C" fn rust_rule_view_type(view: &NativeRuleView<'_>) -> NativeRuleTy
     view.rule.rule_type()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         if rule.scope().is_some_and(|scope| scope.start.is_none()) {
             ControlFlow::Break(())
@@ -76,8 +70,7 @@ pub extern "C" fn rust_rule_list_has_counter_style_rules(list: &NativeRuleList) 
     .is_break()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         let anonymous = match rule {
             RuleRef::Materialized(rule) => match &rule.payload {
@@ -95,20 +88,6 @@ pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> b
         }
     })
     .is_break()
-}
-
-// The caller must retain the source list or a snapshot for as long as it uses this identity.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_shared_contents_identity(list: &NativeRuleList) -> usize {
-    list.shared_contents()
-        .map_or(0, |contents| std::sync::Arc::as_ptr(&contents) as usize)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_clone_shared_contents(list: &NativeRuleList) -> *const NativeRuleList {
-    list.shared_contents().map_or(std::ptr::null(), |contents| {
-        std::rc::Rc::into_raw(NativeRuleList::from_parsed(contents))
-    })
 }
 
 #[unsafe(no_mangle)]
@@ -233,7 +212,8 @@ impl<'a> RuleRef<'a> {
             | NativeRuleType::FontFace
             | NativeRuleType::Function
             | NativeRuleType::CounterStyle
-            | NativeRuleType::FontFeatureValues => false,
+            | NativeRuleType::FontFeatureValues
+            | NativeRuleType::FontPaletteValues => false,
             _ => true,
         }
     }
@@ -255,6 +235,7 @@ impl<'a> RuleRef<'a> {
                 | RulePayload::FunctionDeclarations(block)
                 | RulePayload::Page { descriptors: block, .. } => Some(block.data()),
                 RulePayload::CounterStyle(rule) => Some(rule.descriptors()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.descriptors()),
                 _ => None,
             },
             Self::Shared(rule, _) => rule.descriptors(),
@@ -325,6 +306,7 @@ impl<'a> RuleRef<'a> {
                 RulePayload::Property(property) => Some(property.name.clone()),
                 RulePayload::Keyframes(name) => Some(name.borrow().clone()),
                 RulePayload::CounterStyle(rule) => Some(rule.name()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.name()),
                 RulePayload::PositionTry { name, .. } => Some(name.clone()),
                 _ => None,
             },
@@ -569,7 +551,7 @@ pub unsafe extern "C" fn rust_rule_list_visit_font_rules(
     let _ = list.visit_descendant_rules(&mut |rule| {
         if matches!(
             rule.rule_type(),
-            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues
+            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues | NativeRuleType::FontPaletteValues
         ) {
             unsafe {
                 visit(context, &NativeRuleView { rule, containers: &[] });

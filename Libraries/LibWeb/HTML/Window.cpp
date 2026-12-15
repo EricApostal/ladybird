@@ -12,19 +12,13 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibIPC/File.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/GlobalEnvironment.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/RustIntegration.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Window.h>
-#include <LibWeb/Bindings/WindowExposedInterfaces.h>
-#include <LibWeb/Bindings/WindowGlobalMixin.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -46,10 +40,8 @@
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/External.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -76,7 +68,7 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Internals/Internals.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -85,53 +77,51 @@
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/Speech/SpeechSynthesis.h>
 #include <LibWeb/ViewTransition/ViewTransition.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 
 namespace Web::Bindings {
 
-// Defined on the Rust side, see Bindings/Rust/src/internals/internals.rs.
-extern "C" void web_rust_define_internals_property(void* realm, Wrappable* internals);
 // Defined on the Rust side, see Bindings/Rust/src/html/environments.rs.
-extern "C" void* web_html_realm_of_realm_execution_context(GC::Cell*);
+extern "C" void web_html_initialize_window_web_interfaces(GC::Cell* realm_execution_context, Wrappable* internals, bool process_hosts_extension_pages);
 
-static WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window, JS::Realm& realm)
+// Sets up the web interfaces of the window in the realm of a realm execution context from
+// create_a_new_javascript_realm(), whose global object is a wrapper of the window.
+WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window, GC::Cell& realm_execution_context)
 {
-    auto& global_object = realm.global_object();
-
-    if (!global_object.shape().prototype())
-        global_object.set_prototype(JS::HostABI::object_from_abi(Bindings::web_bindings_ensure_intrinsic(&realm, Bindings::IntrinsicKind::Prototype, "Window"_utf16_fly_string.raw_identity(), Bindings::create_web_prototype_and_constructor<Bindings::WindowPrototype>)));
-
-    // OPTIMIZATION: The Window wrapper becomes the internal prototype of its WindowProxy. Mark it
-    // as a prototype before adding its many own properties so that attaching it does not copy them.
-    global_object.convert_to_prototype_if_needed();
-
-    Bindings::add_window_exposed_interfaces(global_object);
-
-    Bindings::WindowGlobalMixin window_global_mixin;
-    window_global_mixin.initialize(realm, global_object);
-    window_global_mixin.define_unforgeable_attributes(realm, global_object);
-
+    GC::Ptr<Internals::Internals> internals;
     if (window.is_internals_object_exposed())
-        web_rust_define_internals_property(&realm, GC::Heap::the().allocate<Internals::Internals>(window).ptr());
-
+        internals = GC::Heap::the().allocate<Internals::Internals>(window);
+    web_html_initialize_window_web_interfaces(&realm_execution_context, internals.ptr(), WebExtensions::process_hosts_extension_pages());
     return {};
 }
 
-WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window)
-{
-    auto& realm = window.principal_realm();
-    return initialize_window_web_interfaces(window, realm);
+extern "C" {
+// For the Rust bindings, see Bindings/Rust/src/bindings/world_realms.rs.
+GC::Cell* web_bindings_create_a_realm_of_wrapper_world_for_window(Wrappable* window, WrapperWorld* wrapper_world);
+// Defined on the Rust side, see Bindings/Rust/src/bindings/world_realms.rs.
+GC::Cell* web_bindings_realm_execution_context_of_wrapper_world_for_window(Wrappable* window, WrapperWorld* wrapper_world);
 }
 
-GC::Ref<GC::Cell> create_a_realm_of_wrapper_world_for_window(HTML::Window& window, WrapperWorld& wrapper_world)
+// Creates a new realm of the wrapper world for the window, whose principal realm is the principal realm of the window,
+// and sets up the web interfaces of the window in it. Setting the host defined data of the realm up registers the realm
+// with the window, which keeps it alive. Returns the realm execution context of the new realm.
+GC::Cell* web_bindings_create_a_realm_of_wrapper_world_for_window(Wrappable* wrappable, WrapperWorld* wrapper_world)
 {
-    auto& principal_host_defined = host_defined_of(window.principal_realm()).principal_host_defined();
-    auto execution_context = create_a_new_javascript_realm(principal_host_defined.environment_settings_object->agent_cluster_cross_origin_isolation_mode(), window, window.browsing_context(), wrapper_world);
-    set_host_defined_of_new_realm(execution_context, GC::Heap::the().allocate<HostDefined>(wrapper_world, principal_host_defined));
-    MUST(initialize_window_web_interfaces(window, *static_cast<JS::Realm*>(web_html_realm_of_realm_execution_context(execution_context.ptr()))));
-    return execution_context;
+    auto& window = as<HTML::Window>(*wrappable);
+    auto& principal_host_defined = window.relevant_settings_object().principal_host_defined();
+    auto execution_context = create_a_new_javascript_realm(principal_host_defined.environment_settings_object->agent_cluster_cross_origin_isolation_mode(), window, window.browsing_context(), *wrapper_world);
+    set_host_defined_of_new_realm(execution_context, GC::Heap::the().allocate<HostDefined>(*wrapper_world, principal_host_defined));
+    MUST(initialize_window_web_interfaces(window, execution_context));
+    return execution_context.ptr();
+}
+
+GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Window& window, WrapperWorld& wrapper_world)
+{
+    VERIFY(!wrapper_world.is_main_world());
+    return *web_bindings_realm_execution_context_of_wrapper_world_for_window(&window, &wrapper_world);
 }
 
 }
@@ -246,20 +236,12 @@ Window::Window()
     all_windows().set(*this);
 }
 
-JS::Realm& Window::principal_realm() const
-{
-    if (m_environment_settings_object)
-        return m_environment_settings_object->realm();
-
-    return *Bindings::web_bindings_main_world_wrapper_realm(this);
-}
-
+// NB: The window environment settings object of a window is set up right after the principal realm of the window, and
+//     before anything can ask for it.
 EnvironmentSettingsObject& Window::relevant_settings_object() const
 {
-    if (m_environment_settings_object)
-        return *m_environment_settings_object;
-
-    return Bindings::principal_host_defined_environment_settings_object(principal_realm());
+    VERIFY(m_environment_settings_object);
+    return *m_environment_settings_object;
 }
 
 void Window::visit_edges(GC::Cell::Visitor& visitor)
@@ -270,6 +252,10 @@ void Window::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_associated_document);
     visitor.visit(m_environment_settings_object);
     visitor.visit(m_current_event);
+    for (auto& [world, event] : m_current_event_of_other_worlds) {
+        visitor.visit(world);
+        visitor.visit(event);
+    }
     visitor.visit(m_screen);
     visitor.visit(m_location);
     visitor.visit(m_navigator);
@@ -447,7 +433,7 @@ WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf
             auto document = GC::Ref(*local_target_navigable.active_document());
             HTML::HTMLParser::the_end(document, HTML::HTMLParser::parserless_completion_token(document));
 
-            perform_url_and_history_update_steps(*local_target_navigable.active_document(), url_record.release_value());
+            perform_url_and_history_update_steps(*local_target_navigable.active_document(), url_record.release_value(), {}, HistoryHandlingBehavior::Replace, SameDocumentNavigationKind::URLAndHistoryUpdateOfCreation);
         }
 
         // 5. Otherwise, navigate targetNavigable to urlRecord using sourceDocument, with referrerPolicy set to referrerPolicy and exceptionsEnabled set to true.
@@ -873,9 +859,23 @@ void Window::set_environment_settings_object(Badge<WindowEnvironmentSettingsObje
     m_environment_settings_object = &settings_object;
 }
 
-void Window::set_current_event(DOM::Event* event)
+DOM::Event* Window::current_event(Bindings::WrapperWorld const& world) const
 {
-    m_current_event = event;
+    if (world.is_main_world())
+        return m_current_event.ptr();
+    if (auto event = m_current_event_of_other_worlds.get(const_cast<Bindings::WrapperWorld&>(world)); event.has_value())
+        return event->ptr();
+    return nullptr;
+}
+
+void Window::set_current_event(Bindings::WrapperWorld& world, DOM::Event* event)
+{
+    if (world.is_main_world())
+        m_current_event = event;
+    else if (event)
+        m_current_event_of_other_worlds.set(world, *event);
+    else
+        m_current_event_of_other_worlds.remove(world);
 }
 
 GC::Ptr<BrowsingContext const> Window::browsing_context() const
@@ -1101,7 +1101,7 @@ void Window::focus()
     // 4. Run the focusing steps with current.
     // FIXME: We should pass in the browsing context itself instead of the active document, however the focusing steps don't currently accept browsing contexts.
     //        Passing in a browsing context always makes it resolve to its active document for focus, so this is fine for now.
-    run_focusing_steps(current->active_document());
+    DOM::RustFFI::rust_html_run_focusing_steps(current->active_document().ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 
     // FIXME: 5. If current is a top-level traversable, user agents are encouraged to trigger some sort of notification to
     //           indicate to the user that the page is attempting to gain focus.
@@ -1432,11 +1432,11 @@ void Window::queue_posted_message(SerializedTransferRecord record, Variant<Utf16
 }
 
 // https://dom.spec.whatwg.org/#dom-window-event
-Variant<GC::Ref<DOM::Event>, Empty> Window::event() const
+Variant<GC::Ref<DOM::Event>, Empty> Window::event(Bindings::WrapperWorld const& world) const
 {
     // The event getter steps are to return this’s current event.
-    if (auto* current_event = this->current_event())
-        return GC::Ref<DOM::Event> { const_cast<DOM::Event&>(*current_event) };
+    if (auto* current_event = this->current_event(world))
+        return GC::Ref<DOM::Event> { *current_event };
     return Empty {};
 }
 
@@ -1529,6 +1529,25 @@ GC::Ptr<CSS::VisualViewport> Window::visual_viewport()
 
     // Otherwise, it must return null.
     return nullptr;
+}
+
+// The viewport of a nested navigable has the size of the box of its container, which the layout of the container
+// document decides. This brings that layout up to date, outermost document first, for a read of the viewport's size.
+void Window::update_layout_that_sizes_viewport()
+{
+    GC::RootVector<GC::Ref<NavigableContainer>> containers;
+    for (auto navigable = associated_document().navigable(); navigable;) {
+        auto container = navigable->container();
+        if (!container)
+            break;
+        containers.append(*container);
+        navigable = container->document().navigable();
+    }
+    for (auto const& container : containers.in_reverse()) {
+        // NB: A layout update that is running sizes the viewport itself before it is over.
+        if (!container->document().is_running_update_layout())
+            container->document().update_layout_if_needed_for_node(container, DOM::UpdateLayoutReason::WindowInnerSize);
+    }
 }
 
 // https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-innerwidth

@@ -37,6 +37,19 @@ pub(super) struct ElementMatch {
 }
 
 impl ElementMatch {
+    /// What of the match decides a cascade, whichever tree the element is in: an entry reaches an element from one
+    /// of its encapsulation contexts, which stand at different depths.
+    pub(super) fn in_any_tree(&self) -> (u32, RuleID, Specificity, u32, u8, u32) {
+        (
+            self.entry,
+            self.rule,
+            self.specificity,
+            self.scope_proximity,
+            self.pseudo_kind,
+            self.context_depth,
+        )
+    }
+
     pub(super) fn styles(&self, index: &RuleIndex, target: super::PseudoElementTarget) -> bool {
         self.pseudo_kind == target.kind
             && (target.kind != super::super::publication::pseudo_kind::HIGHLIGHT
@@ -101,7 +114,7 @@ struct ElementKeys {
 fn element_bloom_of(facts: &ElementFacts, is_document_root: bool, folds_ids_and_classes: bool) -> u64 {
     match folds_ids_and_classes {
         true => u64::MAX,
-        false => facts.dispatch_bloom(is_document_root),
+        false => facts.dispatch_bloom(is_document_root) | super::bloom::namespace_bit(facts.namespace()),
     }
 }
 
@@ -565,8 +578,8 @@ impl<'a> Matcher<'a> {
         let mut bloom_rejections: u64 = 0;
         for bucket_entry in bucket {
             candidates += 1;
-            // The subject compound's ids and classes, which the element's bits tell it lacks, first, as
-            // they reject most candidates a bucket of one of its keys holds.
+            // Check the subject first. Its keys and namespace reject most of the candidates
+            // in a bucket the element reached by just one of its keys.
             if bucket_entry.subject_bloom() & missing_bloom != 0 {
                 bloom_rejections += 1;
                 continue;

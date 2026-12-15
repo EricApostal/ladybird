@@ -93,7 +93,7 @@ fn split_on_commas(mut values: Values<'_>) -> Vec<Values<'_>> {
 }
 
 fn is_css_wide_keyword(value: &[u16]) -> bool {
-    ["initial", "inherit", "unset", "revert", "revert-layer"]
+    ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"]
         .iter()
         .any(|keyword| ascii_eq(value, keyword))
 }
@@ -503,10 +503,18 @@ impl<'a> SelectorParser<'a> {
                 pseudo_element_count += 1;
             }
         }
+        // https://drafts.csswg.org/css-shadow-1/#slotted-pseudo
+        // The ::slotted() pseudo-element can be followed by a tree-abiding pseudo-element, like ::slotted()::marker.
         if pseudo_element_count > 1
             && !(pseudo_element_count == 2
                 && pseudo_elements[0] == PseudoElementType::Part
                 && pseudo_elements[1] != PseudoElementType::Part)
+            && !(pseudo_element_count == 2
+                && pseudo_elements[0] == PseudoElementType::Slotted
+                && matches!(
+                    pseudo_elements[1],
+                    PseudoElementType::Before | PseudoElementType::After | PseudoElementType::Marker
+                ))
         {
             return Err(());
         }

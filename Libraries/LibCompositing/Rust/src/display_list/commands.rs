@@ -67,10 +67,11 @@ pub enum DisplayListCommandType {
     Canvas2DReset,
     Canvas2DClearCanvas,
     Canvas2DPutImageFrame,
+    Canvas2DPutPixels,
 }
 ffi_enum_bytes!(DisplayListCommandType as u8);
 
-pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutImageFrame as usize + 1;
+pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutPixels as usize + 1;
 
 impl DisplayListCommandType {
     pub fn from_u8(value: u8) -> Option<Self> {
@@ -173,6 +174,20 @@ pub struct ReplayClip {
     pub rect: FloatRect,
     pub corner_radii: CornerRadii,
     pub mode: ClipMode,
+    /// Whether a pixel that the edge crosses is covered in part. Otherwise the edge follows whole pixels.
+    pub anti_aliased: bool,
+}
+
+/// What a layer does to the colors of all that was drawn into it, before it is composited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LayerColorFilter {
+    #[default]
+    None,
+    /// Inverts the lightness as force dark does for an image, which the layer holds the whole of.
+    ForceDarkImage,
+    /// Leaves of each pixel only its lightness, as its alpha.
+    LuminanceToAlpha,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,17 +207,15 @@ pub struct ReplayLayer {
     /// Where a blur() in the backdrop filter mirrors: the region as the clips around the box leave it, in the
     /// effect's space. None when the filter holds no such blur.
     pub backdrop_blur_edge: OptionalFloatRect,
-    /// The same for as long as the effect's filters are, which lets a painter keep what it builds from them.
+    /// The same for as long as the effect's filters are, which lets a painter keep what it builds from them. Zero
+    /// where nothing tells that, and a painter keeps nothing.
     pub filter_cache_key: u64,
     /// Bounds of everything replay draws into the layer, in the effect's space, when known.
     pub content_bounds: OptionalFloatRect,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct ReplayMask {
-    pub rect: IntRect,
-    pub kind: MaskKind,
+    pub color_filter: LayerColorFilter,
+    /// Whether a layer that masks this one is composited into it before it is popped, which takes away from all that
+    /// it holds, its backdrop included.
+    pub is_masked: bool,
 }
 
 impl ContextRef {
@@ -551,6 +564,7 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::Canvas2DReset => visitor.visit::<Canvas2DReset>(),
         T::Canvas2DClearCanvas => visitor.visit::<Canvas2DClearCanvas>(),
         T::Canvas2DPutImageFrame => visitor.visit::<Canvas2DPutImageFrame>(),
+        T::Canvas2DPutPixels => visitor.visit::<Canvas2DPutPixels>(),
     }
 }
 
@@ -665,6 +679,8 @@ pub struct DrawScaledDecodedImageFrame {
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
     pub isolated_backdrop_color: OptionalColor,
     pub apply_force_dark: bool,
+    /// The image is drawn as a background fill, which force-dark inverts only when it's light.
+    pub force_dark_as_fill: bool,
 }
 display_list_record_fields!(DrawScaledDecodedImageFrame {
     dst_rect,
@@ -673,7 +689,8 @@ display_list_record_fields!(DrawScaledDecodedImageFrame {
     scaling_mode,
     compositing_and_blending_operator,
     isolated_backdrop_color,
-    apply_force_dark
+    apply_force_dark,
+    force_dark_as_fill
 });
 
 impl DisplayListCommand for DrawScaledDecodedImageFrame {
@@ -694,6 +711,8 @@ pub struct DrawRepeatedDecodedImageFrame {
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
     pub isolated_backdrop_color: OptionalColor,
     pub apply_force_dark: bool,
+    /// The image is drawn as a background fill, which force-dark inverts only when it's light.
+    pub force_dark_as_fill: bool,
 }
 display_list_record_fields!(DrawRepeatedDecodedImageFrame {
     dst_rect,
@@ -703,7 +722,8 @@ display_list_record_fields!(DrawRepeatedDecodedImageFrame {
     repeat,
     compositing_and_blending_operator,
     isolated_backdrop_color,
-    apply_force_dark
+    apply_force_dark,
+    force_dark_as_fill
 });
 
 impl DisplayListCommand for DrawRepeatedDecodedImageFrame {
@@ -1574,13 +1594,15 @@ ffi_enum_bytes!(Canvas2DPatternRepetition as u8);
 
 /// The fill or stroke style of a 2D canvas draw. Only the fields of its kind are read: the color, the points and the
 /// radii of a gradient, which are in the coordinates the draw is transformed from, or the image of a pattern. A
-/// pattern without an image is one whose image was not available when script created it.
+/// pattern without an image is one whose image was not available when script created it. A pattern samples its image
+/// with the nearest neighbor where the context has image smoothing disabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Canvas2DPaint {
     pub kind: Canvas2DPaintKind,
     pub pattern_repetition: Canvas2DPatternRepetition,
     pub pattern_has_image: bool,
+    pub pattern_smoothing_disabled: bool,
     pub color: Color,
     pub start_point: FloatPoint,
     pub end_point: FloatPoint,
@@ -1595,6 +1617,7 @@ display_list_record_fields!(Canvas2DPaint {
     kind,
     pattern_repetition,
     pattern_has_image,
+    pattern_smoothing_disabled,
     color,
     start_point,
     end_point,
@@ -1854,6 +1877,36 @@ pub struct Canvas2DPutImageFrame {
 }
 display_list_record_fields!(Canvas2DPutImageFrame { frame_id, position });
 display_list_command_drawing_no_known_rect!(Canvas2DPutImageFrame);
+
+/// The color space that the pixels of a context, and the colors of its commands, are in: the values of
+/// Web::Bindings::PredefinedColorSpace, https://html.spec.whatwg.org/multipage/canvas.html#predefinedcolorspace
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Canvas2DColorSpace {
+    #[default]
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    DisplayP3Linear,
+}
+ffi_enum_bytes!(Canvas2DColorSpace as u8);
+
+// Canvas2DPutImageFrame, for the unpremultiplied RGBA8888 pixels the record carries rather than those of a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DPutPixels {
+    pub pixels: DisplayListDataSpan,
+    pub position: IntPoint,
+    pub size: IntSize,
+    pub color_space: Canvas2DColorSpace,
+}
+display_list_record_fields!(Canvas2DPutPixels {
+    pixels,
+    position,
+    size,
+    color_space
+});
+display_list_command_drawing_no_known_rect!(Canvas2DPutPixels);
 
 /// How far from the origin the bounds of a record reach at most, so that the bounds of any two records unite into a rect
 /// whose edges fit.

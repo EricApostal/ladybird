@@ -393,7 +393,7 @@ fn paint_background_layers<O: Observer>(
                 isolated_backdrop_color,
             }
         };
-        if layer.attachment != css_enums::background_attachment::SCROLL
+        if (layer.attachment != css_enums::background_attachment::SCROLL || is_root_element)
             && layer.image.is_some()
             && text_mask.is_none()
             && !recorder.recorder.is_recording_inside_group()
@@ -404,7 +404,16 @@ fn paint_background_layers<O: Observer>(
                     handles.background_context(inputs.part, layer.attachment, layer.clip)
                 })
         {
-            paint_attached_image_layer(recorder, paintable, inputs, layer, context, clip_rect, blend);
+            paint_attached_image_layer(
+                recorder,
+                paintable,
+                inputs,
+                layer,
+                context,
+                css_clip_rect,
+                clip_rect,
+                blend,
+            );
             continue;
         }
 
@@ -579,14 +588,16 @@ pub(crate) fn paint_decoded_image_frame<O: Observer>(
         .draw_scaled_decoded_image_frame(dest_rect, None, frame_id, scaling_mode, blend, force_dark_role);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_image_content<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     source: crate::painting::record::vector_images::VectorImageSource,
     content: &crate::painting::image_content::ImageContent,
     dest_rect: FloatRect,
+    object_size: Option<crate::css::css_pixels::CssPixelSize>,
     image_rendering: u8,
-    accumulated_scale: libgfx_rust::FloatSize,
     blend: ImageBlend,
+    force_dark_role: ForceDarkRole,
 ) {
     use crate::painting::image_content::ImageContent;
     match content {
@@ -598,14 +609,7 @@ pub(crate) fn paint_image_content<O: Observer>(
                 (dest_rect.width, dest_rect.height),
                 image_rendering,
             );
-            paint_decoded_image_frame(
-                recorder,
-                frame,
-                dest_rect,
-                image_rendering,
-                blend,
-                ForceDarkRole::Background,
-            );
+            paint_decoded_image_frame(recorder, frame, dest_rect, image_rendering, blend, force_dark_role);
         }
         ImageContent::Vector {
             content_identity,
@@ -615,7 +619,7 @@ pub(crate) fn paint_image_content<O: Observer>(
             *content_identity,
             *has_active_view_box,
             dest_rect,
-            accumulated_scale,
+            object_size,
             blend,
         ),
         ImageContent::None | ImageContent::Raster(None) => {}
@@ -629,9 +633,29 @@ fn paint_attached_image_layer<O: Observer>(
     inputs: &BackgroundPaintInputs<'_>,
     layer: &ResolvedBackgroundLayer<'_>,
     context: crate::painting::visual_context::ContextRef,
+    css_clip_rect: CssPixelRect,
     clip_rect: IntRect,
     blend: ImageBlend,
 ) {
+    if layer.attachment == css_enums::background_attachment::SCROLL {
+        // NB: A root background that scrolls with the canvas covers the whole canvas, as it does when painted in the
+        //     root's own space.
+        let box_clips = recorder.recorder.replace_ambient_inline_clips(Vec::new());
+        recorder.with_context(context, |recorder| {
+            paint_image_layer(
+                recorder,
+                paintable,
+                layer,
+                inputs.image_rendering,
+                css_clip_rect,
+                clip_rect,
+                blend,
+                None,
+            );
+        });
+        recorder.recorder.replace_ambient_inline_clips(box_clips);
+        return;
+    }
     let area = if layer.attachment == css_enums::background_attachment::LOCAL {
         // https://drafts.csswg.org/css-backgrounds-3/#valdef-background-attachment-local
         // Record everything scrolling the box can reveal.
@@ -1087,6 +1111,24 @@ fn paint_image_layer<O: Observer>(
                     recorder.inputs.device_pixels_per_css_pixel,
                     natural_size,
                 );
+                // Along an axis that doesn't repeat, the one tile bounds the painted extent.
+                let painted_width = if repeat_x {
+                    clip_device_rect.width
+                } else {
+                    visible_rect.width
+                };
+                let painted_height = if repeat_y {
+                    clip_device_rect.height
+                } else {
+                    visible_rect.height
+                };
+                let force_dark_role = crate::painting::force_dark::role_for_repeated_background(
+                    force_dark_role,
+                    painted_width as f32,
+                    painted_height as f32,
+                    recorder.inputs.device_pixels_per_css_pixel,
+                    natural_size,
+                );
                 recorder.recorder.draw_repeated_decoded_image_frame(
                     tile_device_rect,
                     clip_device_rect,
@@ -1165,22 +1207,35 @@ fn paint_image_layer<O: Observer>(
             },
         );
     } else {
+        // Tiles spaced apart are judged like the gapless repetition of the same image.
+        let tile_role = match &facts.content {
+            crate::painting::image_content::ImageContent::Raster(Some(frame)) if repeat_x || repeat_y => {
+                let tile = converter.rounded_device_rect(image_rect);
+                crate::painting::force_dark::role_for_repeated_background(
+                    ForceDarkRole::Background,
+                    if repeat_x { clip_rect.width } else { tile.width } as f32,
+                    if repeat_y { clip_rect.height } else { tile.height } as f32,
+                    recorder.inputs.device_pixels_per_css_pixel,
+                    frame.natural_size(),
+                )
+            }
+            _ => ForceDarkRole::Background,
+        };
         for image_device_rect in device_rects(image_rect) {
             let dest_rect = image_device_rect.to_float();
             if let Some(gradient) = &resolved_gradient {
                 record_gradient_fill(recorder, gradient, dest_rect, blend);
                 continue;
             }
-            let accumulated_scale =
-                recorder.accumulated_2d_scale_at(recorder.recorder.accumulated_visual_context().spatial);
             paint_image_content(
                 recorder,
                 vector_image_source,
                 &facts.content,
                 dest_rect,
+                None,
                 image_rendering,
-                accumulated_scale,
                 blend,
+                tile_role,
             );
         }
     }

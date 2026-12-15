@@ -15,10 +15,6 @@
 #include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/HostObject.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/DOM/NodeClassId.h>
@@ -59,17 +55,16 @@ decltype(auto) invoke_first_available_static(FirstCall&& first_call, SecondCall&
         return invoke_first_available_static<Implementation>(second_call, remaining_calls...);
 }
 
-// The realm passed to this helper is the preferred realm for wrapper allocation.
-// Wrapper identity is keyed by the caller's WrapperWorld.
-WEB_API GC::Ref<JS::HostObject> create_wrapper_for_wrappable(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
-
 // What C++ asks of the wrapper of a wrappable in the main world, which the Rust bindings own, see
 // Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
-JS::Realm* web_bindings_main_world_wrapper_realm(Wrappable const*);
+void* web_bindings_main_world_wrapper_settings_object(Wrappable const*);
 void web_bindings_invalidate_property_lookup_caches_of_main_world_wrapper(Wrappable*);
 void web_bindings_clear_cached_accessor_value_of_main_world_wrapper(Wrappable*, u8 const* name, size_t name_length);
-JSCompletion web_bindings_set_prototype_of_main_world_wrapper(Wrappable*, JSObject* prototype);
+void web_bindings_preserve_main_world_wrapper_of_node(DOM::Node*);
+// Sets up the web interfaces of a global in the realm of its wrapper in the main world, whose global object that
+// wrapper is: the interfaces exposed to it and the members of its interface, whose InterfaceName is `interface_name`.
+void web_bindings_initialize_web_interfaces(Wrappable*, u16 interface_name);
 }
 
 #ifndef WEB_WRAPPABLE
@@ -217,53 +212,12 @@ protected:
 private:
     // NB: The flag of the embedder flags of the cell that says that the wrapper in the main world is preserved, which
     //     the Rust bindings set (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and which this reads to visit
-    //     the wrapper. DOM::EventTarget keeps one more flag there, RustFFI::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE.
+    //     the wrapper. DOM::EventTarget and DOM::NodeList also keep flags there.
     static constexpr u8 main_world_wrapper_is_preserved_flag = 1 << 0;
 
     bool main_world_wrapper_is_preserved() const { return embedder_flags() & main_world_wrapper_is_preserved_flag; }
 };
 
 static_assert(sizeof(GCAllocatedWrappable) == sizeof(Wrappable));
-
-static_assert(!IsConstructible<JS::Value, Wrappable*>);
-static_assert(!IsConstructible<JS::Value, Wrappable const*>);
-static_assert(!IsConstructible<JS::Value, GC::Ptr<Wrappable>>);
-static_assert(!IsConstructible<JS::Value, GC::Ref<Wrappable>>);
-static_assert(!IsConstructible<JS::Value, GC::Root<Wrappable> const&>);
-
-// The wrapper of the wrappable in the wrapper world of the realm, which the Rust bindings find or create
-// (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs) for the code of LibWeb that hands a wrapper to script.
-extern "C" JS::Object* web_bindings_wrap(void* realm, Wrappable* wrappable);
-
-// The same, for the code outside of LibWeb, which cannot call the Rust bindings directly on every platform.
-WEB_API JS::Object& wrap(JS::Realm&, Wrappable&);
-
-// Give the new wrapper of an object of an interface implemented in C++ the prototype of its construction, from the new
-// target of an [HTMLConstructor]. Defined in Libraries/LibWeb/Bindings/Rust/src/bindings/interface.rs.
-extern "C" JSCompletion web_bindings_set_prototype_from_new_target(JSObject* wrapper, JSObject* new_target, u16 interface_name);
-
-WEB_API Wrappable* wrappable_impl_from(JS::Object*);
-WEB_API Wrappable const* wrappable_impl_from(JS::Object const*);
-
-template<typename Impl, typename Object>
-requires(IsBaseOf<Wrappable, Impl>)
-[[nodiscard]] CopyConst<Object, Impl>* impl_from(Object* object)
-{
-    if (!object)
-        return nullptr;
-
-    if (auto* wrappable = wrappable_impl_from(object))
-        return as_if<Impl>(wrappable);
-
-    return nullptr;
-}
-
-template<typename Impl, typename Object>
-[[nodiscard]] CopyConst<Object, Impl>& impl_from(Object& object)
-{
-    auto* impl = impl_from<Impl>(&object);
-    VERIFY(impl);
-    return *impl;
-}
 
 }

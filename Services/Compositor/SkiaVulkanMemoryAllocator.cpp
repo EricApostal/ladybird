@@ -282,10 +282,16 @@ sk_sp<skgpu::VulkanMemoryAllocator> create_skia_vulkan_memory_allocator(VulkanCo
     info.device = vulkan_context.logical_device;
     info.instance = vulkan_context.instance;
     info.vulkanApiVersion = vulkan_context.api_version;
-    // Matches the block size Skia's own allocator used: a compromise between not wasting
-    // unused allocated space and not making too many small allocations. Android has pools of larger blocks for images
-    // (see SkiaVulkanMemoryAllocator).
+    // An allocation larger than half a block gets memory of its own, which goes back to the driver when it is freed.
+    // Smaller ones share blocks, and a block lasts as long as anything in it, so a few small textures that live long
+    // keep the blocks that freed tiles shared with them. With blocks of 4 MiB that held 10 to 20 MiB of unused memory.
+    // AD-HOC: Android keeps blocks of 4 MiB, as making GPU memory anew costs frames tens of milliseconds there. It also
+    //         has pools of larger blocks for images (see SkiaVulkanMemoryAllocator).
+#ifdef AK_OS_ANDROID
     info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
+#else
+    info.preferredLargeHeapBlockSize = 1024 * 1024;
+#endif
     info.pVulkanFunctions = &functions;
 
     VmaAllocator allocator;

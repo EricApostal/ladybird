@@ -10,17 +10,18 @@
 #include <AK/StringBuilder.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Error.h>
+#include <LibJS/EmbeddingABIConversions.h>
 #include <LibJS/HostClassBuilder.h>
+#include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/ExecutionContext.h>
+#include <LibJS/Runtime/FunctionObject.h>
+#include <LibJS/Runtime/JobCallback.h>
 #include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/Realm.h>
+#include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -153,9 +154,24 @@ static void read_files(JsonObject const& object, StringView key, bool is_css, Ex
 }
 
 // Runs `source` as a classic script in `realm`. Anything it throws is logged and does not reach the page.
-static bool run_script(JS::Realm& realm, String const& source, String const& filename)
+// LibJS gives C++ no way to make a string or an error, so the few that are needed come from evaluating an expression
+// whose only variable part is a string literal, which what JSON serializes to is.
+static JS::ThrowCompletionOr<JS::Value> evaluate_with_string(JS::Realm& realm, StringView before, String const& string, StringView after)
 {
-    Web::HTML::TemporaryExecutionContext execution_context { realm };
+    auto source = Utf16String::from_utf8(MUST(String::formatted("{}{}{}", before, JsonValue { string }.serialized(), after)));
+    auto script = JS::Script::parse(source.utf16_view(), realm, "moz-extension://bird/value.js"sv);
+    VERIFY(!script.is_error());
+    return realm.vm().run(script.value());
+}
+
+static JS::Realm& principal_realm_of(Web::HTML::Window& window)
+{
+    return Web::HTML::ExtensionHooks::realm_of_execution_context(*window.relevant_settings_object().realm_execution_context_cell());
+}
+
+static bool run_script(Web::HTML::Window& window, JS::Realm& realm, String const& source, String const& filename)
+{
+    Web::HTML::TemporaryExecutionContext execution_context { window.relevant_settings_object() };
 
     auto utf16_source = Utf16String::from_utf8(source);
     auto script = JS::Script::parse(utf16_source.utf16_view(), realm, filename.bytes_as_string_view());
@@ -170,7 +186,7 @@ static bool run_script(JS::Realm& realm, String const& source, String const& fil
         auto thrown = result.throw_completion().value();
         auto description = thrown.to_utf16_string(realm.vm());
         if (description.is_error())
-            dbgln("ExtensionRuntime: {} threw: {}", filename, thrown);
+            dbgln("ExtensionRuntime: {} threw something with no description", filename);
         else
             dbgln("ExtensionRuntime: {} threw: {}", filename, description.value());
         return false;
@@ -388,7 +404,7 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     for (auto& script : scripts) {
         if (script.main_world) {
             if (script.run_at == ExtensionRunAt::DocumentStart && !script.is_css)
-                run_script(window->principal_realm(), script.source, filename_for(extension.uuid, script.path));
+                run_script(*window, principal_realm_of(*window), script.source, filename_for(extension.uuid, script.path));
         } else {
             isolated_scripts.append(move(script));
         }
@@ -402,8 +418,8 @@ void ExtensionRuntime::inject_content_scripts(Web::DOM::Document& document, Exte
     // The document is not the browsing context's active one yet, so the world's proxy would still point at the window
     // of the document before it, which is another origin to the proxy's access checks.
     browsing_context->window_proxy_for(*extension_world)->set_window(window);
-    auto execution_context = Web::Bindings::create_a_realm_of_wrapper_world_for_window(*window, *extension_world);
-    auto& realm = Web::HTML::ExtensionHooks::realm_of_content_script_world(*execution_context);
+    auto execution_context = Web::Bindings::realm_execution_context_of_wrapper_world_for_window(*window, *extension_world);
+    auto& realm = Web::HTML::ExtensionHooks::realm_of_execution_context(*execution_context);
 
     // Firefox gives a content script the page's own window, with the page's own objects rather than the script's view
     // of them, as `wrappedJSObject`. Extensions use it to see what the page's scripts did.
@@ -431,7 +447,7 @@ void ExtensionRuntime::inject_extension_page(Web::DOM::Document& document, Exten
     // scripts run in the document's world and the bridge is defined on that global.
     auto window = GC::Ref { *document.window() };
     auto context_id = m_next_context_id++;
-    auto world = ExtensionWorld::create(context_id, extension.uuid, document.page().client().id(), document, *window, window->principal_realm(), nullptr, nullptr);
+    auto world = ExtensionWorld::create(context_id, extension.uuid, document.page().client().id(), document, *window, principal_realm_of(*window), nullptr, nullptr);
     m_worlds.set(context_id, GC::make_root(*world));
 
     start_context(document, extension, *world);
@@ -446,7 +462,7 @@ void ExtensionRuntime::start_context(Web::DOM::Document& document, ExtensionEntr
     auto& realm = world.realm();
 
     // Native functions belong to the VM's current realm unless told otherwise, and nothing is running yet.
-    Web::HTML::TemporaryExecutionContext temporary_execution_context { realm };
+    Web::HTML::TemporaryExecutionContext temporary_execution_context { world.window().relevant_settings_object() };
 
     // The context's only way out is two functions: one that sends a string to the browser, and one that registers where
     // the browser's strings are delivered. Everything else an extension can do is built from them in the shim, which
@@ -471,7 +487,8 @@ void ExtensionRuntime::start_context(Web::DOM::Document& document, ExtensionEntr
             realm,
             GC::create_function(GC::Heap::the(), GC::captures(world), [](auto& world, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
                 auto receiver = vm.argument(0);
-                if (receiver.is_function())
+                // NB: The shim passes a function of its own, never a native or bound one.
+                if (receiver.is_object() && receiver.as_object().is_ecmascript_function_object())
                     world.set_receiver(receiver.as_object());
                 return JS::js_undefined();
             }),
@@ -489,7 +506,8 @@ void ExtensionRuntime::start_context(Web::DOM::Document& document, ExtensionEntr
                 auto script = JS::Script::parse(source.utf16_view(), world.realm(), "moz-extension://bird/executeScript.js"sv);
                 if (script.is_error()) {
                     auto const& errors = script.error();
-                    return vm.throw_completion<JS::SyntaxError>(errors.is_empty() ? Utf16String::from_utf8("Syntax error"sv) : errors.first().message);
+                    auto message = errors.is_empty() ? "Syntax error"_string : errors.first().message.to_utf8();
+                    return evaluate_with_string(world.realm(), "throw new SyntaxError("sv, message, ")"sv);
                 }
                 return vm.run(script.value());
             }),
@@ -517,9 +535,9 @@ void ExtensionRuntime::start_context(Web::DOM::Document& document, ExtensionEntr
     // The extension's own data first, then the shim that builds `browser` on the functions above. The shim also
     // arranges for the document_end and document_idle scripts to be requested through __bird_phase.
     auto init_source = MUST(String::formatted("globalThis.__bird_init = {};", extension.init));
-    run_script(realm, init_source, "moz-extension://bird/init.js"_string);
+    run_script(world.window(), realm, init_source, "moz-extension://bird/init.js"_string);
     if (!m_shim_source.is_empty())
-        run_script(realm, m_shim_source, "moz-extension://bird/shim.js"_string);
+        run_script(world.window(), realm, m_shim_source, "moz-extension://bird/shim.js"_string);
 
     run_phase(world, ExtensionRunAt::DocumentStart);
 }
@@ -536,14 +554,14 @@ void ExtensionRuntime::run_phase(ExtensionWorld& world, ExtensionRunAt phase)
     for (auto const& script : due) {
         auto filename = filename_for(world.extension_uuid(), script.path);
         if (!script.is_css) {
-            run_script(world.realm(), script.source, filename);
+            run_script(world.window(), world.realm(), script.source, filename);
             continue;
         }
 
         // The shim defines how a stylesheet is applied, so the stylesheet is handed to it as a JSON string.
         auto escaped = JsonValue { script.source }.serialized();
         auto call = MUST(String::formatted("if (typeof __bird_insert_css === 'function') __bird_insert_css({});", escaped));
-        run_script(world.realm(), call, filename);
+        run_script(world.window(), world.realm(), call, filename);
     }
 }
 
@@ -565,12 +583,15 @@ void ExtensionRuntime::deliver_to_context(u64 context_id, String const& payload)
         return;
 
     auto& vm = world.realm().vm();
-    Web::HTML::TemporaryExecutionContext execution_context { world.realm() };
+    Web::HTML::TemporaryExecutionContext execution_context { world.window().relevant_settings_object() };
 
-    auto message = JS::PrimitiveString::create(vm, Utf16String::from_utf8(payload));
-    auto result = JS::call(vm, JS::Value { receiver }, JS::js_undefined(), message);
+    auto message = MUST(evaluate_with_string(world.realm(), ""sv, payload, ""sv));
+    // NB: A job callback is how C++ calls a function of the runtime. The receiver is one, or it was not taken.
+    auto callback = vm.host_make_job_callback(static_cast<JS::FunctionObject&>(*receiver));
+    JS::Value arguments[] { message };
+    auto result = vm.host_call_job_callback(callback, JS::js_undefined(), arguments);
     if (result.is_throw_completion())
-        dbgln("ExtensionRuntime: a message receiver threw: {}", result.throw_completion().value());
+        dbgln("ExtensionRuntime: a message receiver threw");
 }
 
 void ExtensionRuntime::document_will_be_destroyed(Web::DOM::Document& document)
@@ -608,7 +629,8 @@ GC::Ptr<JS::Module> ExtensionWorld::module(String const& url) const
 static void reject_import(Web::HTML::ExtensionHooks::ModuleLoadCompletion const& on_loaded, JS::Realm& realm, String const& why)
 {
     dbgln("ExtensionRuntime: {}", why);
-    on_loaded.function()(JS::throw_completion(JS::TypeError::create(realm, Utf16String::from_utf8(why.bytes_as_string_view()))));
+    auto error = MUST(evaluate_with_string(realm, "new TypeError("sv, why, ")"sv));
+    on_loaded.function()(JS::throw_completion(error));
 }
 
 bool ExtensionRuntime::load_extension_module(JS::Realm& realm, Utf16View specifier, GC::Ref<ModuleLoadCompletion> on_loaded)
@@ -651,7 +673,7 @@ bool ExtensionRuntime::load_extension_module(JS::Realm& realm, Utf16View specifi
         auto& world_realm = importing_world.realm();
 
         // Ends by running what the import's promise set going.
-        Web::HTML::TemporaryExecutionContext execution_context { world_realm };
+        Web::HTML::TemporaryExecutionContext execution_context { importing_world.window().relevant_settings_object() };
 
         // It may have arrived for an earlier import of the same file while this one waited.
         if (auto loaded = importing_world.module(key)) {

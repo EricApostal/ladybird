@@ -46,6 +46,9 @@ struct LineRelativeAlignedSubtree {
     block_start: CssPixels,
     block_end: CssPixels,
     shift: CssPixels,
+    /// Whether a box that counts toward the line box is in the subtree, rather than only boxes that a block overflow
+    /// ellipsis displaced, which the subtree places but which don't size the line box.
+    sizes_line_box: bool,
 }
 
 /// Extends the aligned subtree whose root and alignment `subtree` names to hold `start..end`, or the line box
@@ -62,6 +65,36 @@ fn extend_aligned_subtree_or_line_box(
         return;
     };
     match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+        Some(subtree) if subtree.sizes_line_box => {
+            subtree.block_start = subtree.block_start.min(start);
+            subtree.block_end = subtree.block_end.max(end);
+        }
+        Some(subtree) => {
+            subtree.block_start = start;
+            subtree.block_end = end;
+            subtree.sizes_line_box = true;
+        }
+        None => aligned_subtrees.push(LineRelativeAlignedSubtree {
+            root,
+            alignment,
+            block_start: start,
+            block_end: end,
+            shift: CssPixels::default(),
+            sizes_line_box: true,
+        }),
+    }
+}
+
+/// Places a box that a block overflow ellipsis displaced with the aligned subtree whose root and alignment `subtree`
+/// names, without letting the box size that subtree or the line box: It moves with the boxes of the subtree that do,
+/// or on its own where there are none.
+fn place_displaced_box_in_aligned_subtree(
+    aligned_subtrees: &mut Vec<LineRelativeAlignedSubtree>,
+    (root, alignment): (Node, u8),
+    (start, end): (CssPixels, CssPixels),
+) {
+    match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+        Some(subtree) if subtree.sizes_line_box => {}
         Some(subtree) => {
             subtree.block_start = subtree.block_start.min(start);
             subtree.block_end = subtree.block_end.max(end);
@@ -72,6 +105,7 @@ fn extend_aligned_subtree_or_line_box(
             block_start: start,
             block_end: end,
             shift: CssPixels::default(),
+            sizes_line_box: false,
         }),
     }
 }
@@ -153,6 +187,7 @@ pub(crate) struct LineBuilder<'builder, 'context> {
     direction: u8,
     /// The direction of the paragraph containing the next tab, for sizing it before it joins a line.
     plaintext_direction_of_next_content: Option<u8>,
+    ruby_columns: Vec<ruby::LineColumn>,
     last_line_needs_update: bool,
     is_continuation: bool,
     should_advance_to_last_line_box_block_end: bool,
@@ -252,6 +287,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             text_indentation: inline_formatting_context::TextIndentation::of(style, containing_inline_size),
             direction: style.direction(),
             plaintext_direction_of_next_content: None,
+            ruby_columns: Vec::new(),
             last_line_needs_update: false,
             is_continuation: false,
             should_advance_to_last_line_box_block_end: false,
@@ -655,6 +691,53 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         self.context().any_floats_intrude_in_block_range(block_start, block_end)
     }
 
+    pub(super) fn append_ruby(
+        &mut self,
+        column: ruby::Column,
+        item: &inline_level_iterator::Item,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+    ) {
+        let index = self.ensure_last_line_index();
+        let edges = item.margin_start + item.border_start + item.padding_start;
+        self.line_mut(index).advance_inline_length(edges);
+        let start = self.line(index).inline_length;
+        let column = column.append(item.inline_size, |items, annotation| {
+            let first = self.line(index).fragments.len();
+            for child in items {
+                use inline_level_iterator::ItemType;
+                match child.type_ {
+                    ItemType::Text => {
+                        let style = self.context().style(self.context().parent_node(child.node));
+                        self.append_text_item(child, prepared, style);
+                    }
+                    ItemType::Element => self.append_box(child, prepared),
+                    ItemType::InlineEdge => {
+                        child.node = self.context().inline_box_for_fragment(child.node);
+                        self.append_inline_edge(child, prepared);
+                    }
+                    ItemType::Ruby => self.append_ruby(child.take_ruby_column(), child, prepared),
+                    _ => unreachable!(),
+                }
+            }
+            let range = first..self.line(index).fragments.len();
+            if annotation {
+                for fragment in &mut self.line_mut(index).fragments[range.clone()] {
+                    fragment.is_ruby_annotation = true;
+                }
+            }
+            range
+        });
+        {
+            let mut line = self.line_mut(index);
+            let overlap = line.inline_length - start - item.inline_size;
+            line.inline_length -= overlap;
+            if let Some(last) = line.fragments.last_mut() {
+                last.bidi_edges.1 -= overlap;
+            }
+        }
+        self.ruby_columns.push(column);
+    }
+
     /// Appends the box of `item`, an element item, to the current line.
     pub(crate) fn append_box(
         &mut self,
@@ -685,7 +768,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             item.margin_start,
             item.margin_end,
             content_inline,
-            content_block,
+            || content_block,
             border_start,
             border_end,
             None,
@@ -772,7 +855,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             edges.leading_margin,
             edges.trailing_margin,
             CssPixels::default(),
-            block_size,
+            || block_size,
             CssPixels::default(),
             CssPixels::default(),
             None,
@@ -870,8 +953,13 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     ) {
         let glyphs = item.take_glyph_run(prepared);
         let text_type = glyphs.text_type;
-        let content_block_size = TextLayoutBounds::new(style, Some(glyphs.font)).block_size();
-        self.append_text_chunk(
+        let font = glyphs.font;
+        self.prepare_to_append_inline_content();
+        let line_index = self.ensure_last_line_index();
+        let facts = self.fragment_facts(item.node);
+        let text_align_is_justify = may_justify_lines(self.containing_style());
+        let bidi = self.bidi_for_position(item.bidi_position(prepared));
+        self.line_mut(line_index).add_fragment(
             item.node,
             item.offset_in_node,
             item.length_in_node,
@@ -880,71 +968,29 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             item.margin_start,
             item.margin_end,
             item.inline_size,
-            content_block_size,
-            glyphs,
+            || TextLayoutBounds::new(style, Some(font)).block_size(),
+            CssPixels::default(),
+            CssPixels::default(),
+            Some(glyphs),
+            facts,
+            text_align_is_justify,
             item.trailing_whitespace,
-            item.bidi_position(prepared),
+            bidi,
             item.bidi_start_edges_on_left + item.bidi_end_edges_on_left,
             item.bidi_inline_box_edges.take(),
         );
+        let line_block_length = self.line(line_index).block_length;
+        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
         // https://drafts.csswg.org/css-overflow-4/#block-ellipsis
         // AD-HOC: Block ellipses displace content at soft wraps. Legacy clamping preserves glyph-based truncation
         //         inside shaped runs, so only standard clamping keeps these internal opportunities.
         if self.context().parent.has_line_clamp() && !self.context().parent.clamped_content_is_scrollable_overflow() {
-            let line_index = self.line_count() - 1;
             let mut line = self.line_mut(line_index);
             let fragment = line.fragments.last_mut().unwrap();
             let text = fragment.block_ellipsis_text.get_or_insert_default();
             text.runs.push((item.offset_in_node + item.length_in_node, text_type));
             text.soft_wrap_offsets.extend(item.soft_wrap_offsets(prepared));
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn append_text_chunk(
-        &mut self,
-        node: Node,
-        offset_in_node: usize,
-        length_in_node: usize,
-        leading_size: CssPixels,
-        trailing_size: CssPixels,
-        leading_margin: CssPixels,
-        trailing_margin: CssPixels,
-        content_inline_size: CssPixels,
-        content_block_size: CssPixels,
-        glyphs: line_box_fragment::ItemGlyphRun<'_>,
-        trailing_whitespace: line_box_fragment::TrailingWhitespace,
-        bidi_position: Option<bidi::Position>,
-        bidi_edges_on_left: CssPixels,
-        bidi_inline_box_edges: Option<Box<bidi::InlineBoxEdges>>,
-    ) {
-        self.prepare_to_append_inline_content();
-        let line_index = self.ensure_last_line_index();
-        let facts = self.fragment_facts(node);
-        let text_align_is_justify = may_justify_lines(self.containing_style());
-        let bidi = self.bidi_for_position(bidi_position);
-        self.line_mut(line_index).add_fragment(
-            node,
-            offset_in_node,
-            length_in_node,
-            leading_size,
-            trailing_size,
-            leading_margin,
-            trailing_margin,
-            content_inline_size,
-            content_block_size,
-            CssPixels::default(),
-            CssPixels::default(),
-            Some(glyphs),
-            facts,
-            text_align_is_justify,
-            trailing_whitespace,
-            bidi,
-            bidi_edges_on_left,
-            bidi_inline_box_edges,
-        );
-        let line_block_length = self.line(line_index).block_length;
-        self.max_block_size_on_current_line = self.max_block_size_on_current_line.max(line_block_length);
     }
 
     fn bidi_for_position(&self, position: Option<bidi::Position>) -> Option<(bidi::Position, &bidi::Paragraph)> {
@@ -1399,7 +1445,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         };
         let fragment_count = self.line(line_index).fragments.len();
         for fragment_index in 0..fragment_count {
-            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+            if !self.line(line_index).fragments[fragment_index].is_placed_by_line_alignment() {
                 continue;
             }
             // NB: An ellipsis is text in the block's style, whichever node it stands at.
@@ -1429,6 +1475,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                     )
                 };
             self.line_mut(line_index).fragments[fragment_index].baseline = fragment_baseline;
+            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+                continue;
+            }
             if has_line_relative_aligned_subtree
                 && let Some((root, _)) = self.line_relative_aligned_subtree_root(style_source)
             {
@@ -1573,6 +1622,11 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     /// Whether `box_`, an inline box around content on the line that `text` describes, brings its own line height to
     /// it.
     fn inline_box_has_strut_on_line(&self, text: &LineTextFacts, box_: Node) -> bool {
+        if !self.ruby_columns.is_empty()
+            && ruby::inside_annotation(&self.context().pass, self.context().containing_block, box_)
+        {
+            return false;
+        }
         // https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk
         // In quirks mode and limited-quirks mode, an inline box that matches the following conditions, must, for the
         // purpose of line height calculation, act as if the box had a line-height of zero.
@@ -1597,6 +1651,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     /// Whether the fragment at `fragment_index` on the line at `line_index`, which `text` describes, extends its line
     /// box.
     fn fragment_extends_line_box(&self, line_index: usize, text: &LineTextFacts, fragment_index: usize) -> bool {
+        if !self.ruby_columns.is_empty() && self.line(line_index).fragments[fragment_index].is_ruby_annotation {
+            return false;
+        }
         // https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk
         // NB: The collapsible whitespace that a line starts or ends with isn't text the line keeps, so in quirks mode,
         //     it has no line height to bring to it either.
@@ -1665,7 +1722,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     /// Shows a hyphen at the end of a line that breaks after a soft hyphen. The hyphen joins the soft hyphen's own
     /// fragment, in its place, so that it takes the soft hyphen's style.
     fn hyphenate_end_of_line(&mut self, line_index: usize) {
-        let (fragment_index, hyphen, font, text_type, is_upright, soft_hyphen_offset) = {
+        let (fragment_index, hyphen, font, language, text_type, is_upright, soft_hyphen_offset) = {
             let line = self.line(line_index);
             // NB: Only the empty edges of inline boxes that end after the soft hyphen can follow its fragment. An atomic
             //     inline after it means the line broke after that instead.
@@ -1699,11 +1756,13 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                 text_type,
                 style.letter_spacing().to_double() as f32,
                 style.word_spacing().to_double() as f32,
+                glyphs.language,
             );
             (
                 fragment_index,
                 hyphen,
                 glyphs.font.clone(),
+                glyphs.language,
                 text_type,
                 glyphs.is_upright,
                 fragment.length_in_code_units - 1,
@@ -1724,6 +1783,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             &line_box_fragment::ItemGlyphRun {
                 glyphs: std::borrow::Cow::Borrowed(&hyphen.glyphs),
                 font: &font,
+                language,
                 text_type,
                 width: hyphen.width,
                 is_upright,
@@ -1890,7 +1950,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let (text_box_trim_start, text_box_trim_end) =
             self.text_box_trim_of_line(line_index, earliest, latest, line_box_baseline);
 
-        let refitted = self.float_fit_height() > CssPixels::default();
+        let refitted = self.float_fit_height() > CssPixels::default() || !self.ruby_columns.is_empty();
         let normal_subtree_shift = if has_line_relative_aligned_subtree || refitted {
             self.current_block_offset - earliest
         } else {
@@ -1996,6 +2056,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         if let Some(trim) = text_box_trim_end {
             self.context().set_text_box_trim_end_of_formatted_line(line_index, trim);
         }
+        self.ruby_columns.clear();
         self.should_advance_to_last_line_box_block_end = true;
     }
 
@@ -2043,9 +2104,60 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             let fragment = self.fragment_of_inline_box_strut(line_index, strut);
             self.line_mut(line_index).push_fragment(fragment);
         }
-        let alignment =
+        let mut alignment =
             self.align_fragments_and_struts_of_line(line_index, fragment_count, inline_offset, block_offset);
         self.line_mut(line_index).fragments.truncate(fragment_count);
+        if !self.ruby_columns.is_empty() {
+            let has_atomic_reading = self
+                .line(line_index)
+                .visible_fragments()
+                .any(|f| f.is_ruby_annotation && f.is_atomic_inline);
+            let available_before = if line_index == 0 {
+                CssPixels::default()
+            } else {
+                let previous = self.line(line_index - 1);
+                previous
+                    .visible_fragments()
+                    .fold(previous.block_length, |space, fragment| {
+                        let inset = if !has_atomic_reading && fragment.glyphs.is_some() {
+                            ruby::text_insets(self.style(fragment.style_source)).1
+                        } else {
+                            CssPixels::default()
+                        };
+                        space.min(self.current_block_offset - fragment.block_offset - fragment.block_length + inset)
+                    })
+            };
+            let mut line = self.line_mut(line_index);
+            let available_after = if line.has_break {
+                let style = self.containing_style();
+                let inset = if has_atomic_reading {
+                    CssPixels::default()
+                } else {
+                    ruby::text_insets(style).0
+                };
+                ((style.line_height() - content_area_block_size(style)) / 2 + inset).max(CssPixels::default())
+            } else {
+                CssPixels::default()
+            };
+            let mut baselines = ruby::Baselines::new(&line);
+            for column in &self.ruby_columns {
+                if let Some((start, end)) = column.place(
+                    self.context(),
+                    &mut line,
+                    self.current_block_offset + alignment.line_box_baseline,
+                    &mut baselines,
+                    (available_before, available_after),
+                ) {
+                    if ruby::inside_annotation(&self.context().pass, self.context().containing_block, column.container)
+                    {
+                        continue;
+                    }
+                    alignment.earliest = alignment.earliest.min(start + available_before);
+                    alignment.latest = alignment.latest.max(end - available_after);
+                }
+            }
+            baselines.apply(self.context(), &mut line);
+        }
         alignment
     }
 
@@ -2118,7 +2230,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let strut_baseline = Self::baseline_for_style(containing_style, containing_style.line_height());
         let fragment_count = self.line(line_index).fragments.len();
         let has_line_relative_aligned_subtree = self.line(line_index).fragments.iter().any(|fragment| {
-            fragment.takes_part_in_line_alignment()
+            fragment.is_placed_by_line_alignment()
                 && self.line_relative_aligned_subtree_root(fragment.style_source).is_some()
         });
         let text = self.line_text_facts(line_index, strut_fragment_start);
@@ -2151,9 +2263,11 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let mut inline_box_alignments: Vec<InlineBoxAlignment> = Vec::new();
 
         for fragment_index in 0..fragment_count {
-            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+            if !self.line(line_index).fragments[fragment_index].is_placed_by_line_alignment() {
                 continue;
             }
+            let takes_part_in_line_alignment =
+                self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment();
             inline_box_alignments.clear();
             let mut snapshot = {
                 let fragment = &self.line(line_index).fragments[fragment_index];
@@ -2250,7 +2364,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             // NB: The inline boxes around the root of an aligned subtree are aligned like any other, and hold their own
             //     layout bounds around their baselines. The walk above stops at that root, or skips them altogether
             //     for a root that isn't atomic, and a box it already recorded isn't recorded again.
-            if let Some((root, _)) = aligned_subtree {
+            if takes_part_in_line_alignment && let Some((root, _)) = aligned_subtree {
                 let enclosing_shifts = self.vertical_shifts_of_enclosing_inline_boxes(root);
                 let mut ancestor_shift = enclosing_shifts
                     .iter()
@@ -2299,6 +2413,18 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                     snapshot.block_offset + snapshot.baseline + bounds.descent,
                 )
             };
+            // NB: A fragment that doesn't take part in line alignment extends neither the line box nor the inline
+            //     boxes around it, but an aligned subtree still places it.
+            if !takes_part_in_line_alignment {
+                if let Some(subtree) = aligned_subtree {
+                    place_displaced_box_in_aligned_subtree(
+                        &mut aligned_subtrees,
+                        subtree,
+                        (inline_box_start, inline_box_end),
+                    );
+                }
+                continue;
+            }
             if self.fragment_extends_line_box(line_index, &text, fragment_index) {
                 extend_aligned_subtree_or_line_box(
                     &mut aligned_subtrees,
@@ -2395,7 +2521,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let maximum_block_size = |alignment| {
             aligned_subtrees
                 .iter()
-                .filter(|subtree| subtree.alignment == alignment)
+                .filter(|subtree| subtree.alignment == alignment && subtree.sizes_line_box)
                 .map(|subtree| subtree.block_end - subtree.block_start)
                 .max()
                 .unwrap_or_default()

@@ -9,12 +9,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
 #include <AK/Platform.h>
 #include <AK/StdLibExtras.h>
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/URL.h>
@@ -40,6 +42,7 @@
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
+#include <UI/Qt/WheelInput.h>
 #include <UI/Qt/WindowControlButton.h>
 
 #include <QAbstractButton>
@@ -419,6 +422,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     , m_tabs_container(new TabWidget(is_private, this))
     , m_is_popup_window(is_popup_window)
 {
+    static u64 s_next_hub_window_key = 1;
+    m_hub_window_key = s_next_hub_window_key++;
+
     // NB: The toolbar is made before the rest of the window, so it learns of the session's downloads once it is all here.
     toolbar().update_downloads_button();
 
@@ -509,8 +515,14 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
     });
     QObject::connect(m_tabs_container, &TabWidget::tab_close_requested, this, &BrowserWindow::request_to_close_tab);
-    QObject::connect(m_tabs_container->tab_bar(), &QTabBar::tabMoved, this, [this](int, int) {
+    QObject::connect(m_tabs_container->tab_bar(), &QTabBar::tabMoved, this, [this](int, int to) {
         sync_session_tab_order();
+        // NB: The tab widget moved the tab before this, as it connected first.
+        auto* tab = m_tabs_container->tab(to);
+        report_window_to_hub(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
+    });
+    QObject::connect(m_tabs_container, &TabWidget::tabs_changed, this, [this] {
+        report_window_to_hub();
     });
 
     if (hub_view_id.has_value()) {
@@ -529,6 +541,10 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     main_layout->addWidget(m_tabs_container, 1);
 
     m_devtools_banner = new DevToolsBanner(main_widget);
+    connect(m_devtools_banner, &DevToolsBanner::help_requested, this, [this] {
+        static AK::NeverDestroyed<URL::URL> url = URL::Parser::basic_parse("https://github.com/LadybirdBrowser/ladybird/blob/master/Documentation/DevTools.md"sv).release_value();
+        new_tab_from_url(*url, Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+    });
     connect(m_devtools_banner, &DevToolsBanner::launch_client_requested, this, [] {
         HubConnection::the().async_launch_devtools_client();
     });
@@ -553,6 +569,10 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
 BrowserWindow::~BrowserWindow()
 {
     qApp->removeEventFilter(this);
+
+    // NB: A window that goes away without a close event tells the Hub that it closes too, before its tabs do.
+    m_closing_for_hub = true;
+    report_window_to_hub();
 
     // NB: A window that goes away while a caller waits on its close check stands in the way of no close.
     if (auto on_complete = AK::move(m_window_close_preflight_on_complete)) {
@@ -643,6 +663,9 @@ void BrowserWindow::initialize_ladybird_menu()
         toolbar().show_downloads_popover();
     });
     set_shortcut_hint(*downloads_action, *application.open_downloads_action());
+    add_menu_action(*m_ladybird_menu, "Extensions"sv, [this] {
+        new_tab_from_url(URL::URL::about("extensions"sv), Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+    });
     m_ladybird_menu->addSeparator();
 
     m_ladybird_menu_zoom_row = new MenuZoomRow(*m_ladybird_menu, *application.zoom_out_action(), *application.reset_zoom_action(), *application.zoom_in_action(), toolbar().zoom_level_action());
@@ -683,7 +706,9 @@ void BrowserWindow::initialize_window_context_menu()
     m_window_context_menu = new QMenu(this);
 
     auto* new_tab_action = m_window_context_menu->addAction("New &Tab");
-    QObject::connect(new_tab_action, &QAction::triggered, this, &BrowserWindow::open_new_tab);
+    QObject::connect(new_tab_action, &QAction::triggered, this, [this] {
+        open_new_tab();
+    });
 
     m_reopen_closed_tab_action = m_window_context_menu->addAction("&Reopen Closed Tab");
     QObject::connect(m_reopen_closed_tab_action, &QAction::triggered, this, [this] {
@@ -746,6 +771,8 @@ void BrowserWindow::update_tabs_display()
     if (m_sidebar_layout != layout) {
         m_sidebar_layout = layout;
         m_sidebar_expanded = settings.vertical_tabs_expanded;
+        // The window's background follows the layout.
+        update();
     }
 
     m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
@@ -753,6 +780,7 @@ void BrowserWindow::update_tabs_display()
     m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
     m_tabs_container->set_vertical_tabs_position(position);
     m_tabs_container->set_everything_in_sidebar(settings.everything_in_sidebar);
+    m_tabs_container->tab_bar()->set_horizontal_tab_min_width_preset(settings.horizontal_tab_min_width_preset);
 }
 
 void BrowserWindow::toggle_sidebar()
@@ -789,12 +817,12 @@ Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab
     return tab;
 }
 
-void BrowserWindow::open_new_tab()
+void BrowserWindow::open_new_tab(TabLocation location)
 {
     // NB: With the focus already in the selected tab's address field, its focus ring moves to the new tab's field as it
     //     is, rather than fading in again.
     auto focus_ring_transition = focus_is_in_location_edit_of(*this) ? Tab::FocusRingTransition::Immediate : Tab::FocusRingTransition::FadeIn;
-    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, TabLocation::end());
+    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, location);
     tab.set_url_is_hidden(true);
     tab.focus_location_editor(focus_ring_transition);
 }
@@ -1022,6 +1050,7 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNav
 
 Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
 {
+    auto batch = batch_reports_to_hub();
     auto* tab = &new_tab;
 
     if (m_current_tab == nullptr) {
@@ -1065,6 +1094,11 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
 
 void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab> reopened)
 {
+    // NB: A tab that had no view, such as a discarded one, has one once it loads.
+    QObject::connect(tab, &Tab::loaded, this, [this] {
+        report_window_to_hub();
+    });
+
     if (m_session_window_id.has_value() && !tab->session_tab_id().has_value()) {
         auto insertion_index = tab_index(tab);
         SessionStore::TabOpened opened {
@@ -1128,8 +1162,9 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
                 .x = hints.screen_x.has_value() ? hints.screen_x : cascaded_configuration.x,
                 .y = hints.screen_y.has_value() ? hints.screen_y : cascaded_configuration.y,
             };
-            auto& window = Application::the().new_window({}, configuration, IsPopupWindow::Yes, m_is_private, hub_view_id);
-            window.place_popup_window(hints, *screen());
+            Application::the().new_window({}, configuration, IsPopupWindow::Yes, m_is_private, hub_view_id, ShowWindow::Yes, {}, [&](BrowserWindow& window) {
+                window.place_popup_window(hints, *screen());
+            });
             return;
         }
         create_new_tab(activate_tab, hub_view_id);
@@ -1143,8 +1178,9 @@ void BrowserWindow::uninitialize_tab(Tab* tab)
         QObject::disconnect(&tab->view(), nullptr, this, nullptr);
 }
 
-void BrowserWindow::adopt_tab(Tab& tab, int index)
+void BrowserWindow::adopt_tab(Tab& tab, int index, Web::HTML::ActivateTab activate_tab)
 {
+    auto batch = batch_reports_to_hub();
     cancel_window_close_preflight();
 
     // A tab keeps its pin in its new window, inside that window's matching group.
@@ -1182,10 +1218,11 @@ void BrowserWindow::adopt_tab(Tab& tab, int index)
         tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
     }
 
-    m_tabs_container->set_current_tab(&tab);
+    if (activate_tab == Web::HTML::ActivateTab::Yes || !m_current_tab)
+        m_tabs_container->set_current_tab(&tab);
 }
 
-void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index)
+void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index, Web::HTML::ActivateTab activate_tab)
 {
     if (index < 0 || index >= m_tabs_container->count())
         return;
@@ -1204,14 +1241,15 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     cancel_window_close_preflight();
 
     auto* tab = m_tabs_container->tab(index);
-    if (tab->is_loaded())
-        tab->view().prepare_for_window_move();
     uninitialize_tab(tab);
-    m_tabs_container->take_tab(index);
-    if (m_current_tab == tab)
-        set_current_tab(m_tabs_container->count() > 0 ? m_tabs_container->tab(m_tabs_container->current_index()) : nullptr);
+    {
+        auto batch = batch_reports_to_hub();
+        m_tabs_container->take_tab(index);
+        if (m_current_tab == tab)
+            set_current_tab(m_tabs_container->count() > 0 ? m_tabs_container->tab(m_tabs_container->current_index()) : nullptr);
+    }
 
-    target_window.adopt_tab(*tab, target_index);
+    target_window.adopt_tab(*tab, target_index, activate_tab);
     sync_session_tab_order();
 
     if (m_tabs_container->count() == 0)
@@ -1263,6 +1301,9 @@ void BrowserWindow::set_current_tab(Tab* tab)
     if (tab == m_current_tab)
         return;
 
+    // NB: The Hub hears of a tab that loads as it is selected only once it is the current one.
+    auto batch = batch_reports_to_hub();
+
     // A tab that waits to load, such as a restored tab, loads once it's selected.
     if (tab) {
         tab->ensure_loaded();
@@ -1278,6 +1319,7 @@ void BrowserWindow::set_current_tab(Tab* tab)
 
     m_current_tab = tab;
     m_background_tabs_from_current_tab.clear();
+    m_tabs_container->show_page_of(tab);
 
     if (m_current_tab) {
         m_current_tab->clear_attention();
@@ -1291,6 +1333,7 @@ void BrowserWindow::set_current_tab(Tab* tab)
     update_pointer_lock_toast();
     reposition_page_cards();
     Application::the().report_active_view();
+    report_window_to_hub();
 }
 
 void BrowserWindow::show_page_card(PageCardSlot slot, QString const& title, QString const& text, Vector<PageCard::Button> buttons)
@@ -1303,7 +1346,7 @@ void BrowserWindow::show_page_card(PageCardSlot slot, QString const& title, QStr
         QTimer::singleShot(0, this, [this] { reposition_page_cards(); });
     });
     if (m_page_cards_view)
-        m_page_cards_view->add_floating_surface(*card);
+        m_page_cards_view->add_floating_surface(*card, WebContentView::FloatingSurfaceStay::UntilDismissed);
     card->show();
     // The shadow of a card follows where the card moves while it is shown, so the card only moves once it is.
     reposition_page_cards();
@@ -1326,7 +1369,7 @@ void BrowserWindow::reposition_page_cards()
             if (card && m_page_cards_view)
                 m_page_cards_view->remove_floating_surface(*card);
             if (card && view)
-                view->add_floating_surface(*card);
+                view->add_floating_surface(*card, WebContentView::FloatingSurfaceStay::UntilDismissed);
         }
         m_page_cards_view = view;
     }
@@ -1372,12 +1415,20 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     cancel_window_close_preflight();
 
     if (m_tabs_container->count() == 1 && RemoteDownloads::the().has_active_downloads() && visible_browser_window_count() <= 1) {
+        QPointer<Tab> tab_to_close = m_tabs_container->tab(index);
         if (!Application::the().confirm_stop_active_downloads(this))
+            return false;
+
+        index = tab_index(tab_to_close);
+        if (index < 0)
             return false;
     }
 
     auto* tab = m_tabs_container->tab(index);
-    m_tabs_container->remove_tab(index);
+    {
+        auto batch = batch_reports_to_hub();
+        m_tabs_container->remove_tab(index);
+    }
     if (auto session_tab_id = tab->session_tab_id(); session_tab_id.has_value()) {
         SessionStore::TabClosed closed {
             .tab_id = *session_tab_id,
@@ -1446,7 +1497,11 @@ void BrowserWindow::discard_tab(Tab& tab)
     }
 
     uninitialize_tab(&tab);
-    m_tabs_container->replace_tab(index, discarded_tab);
+    {
+        auto batch = batch_reports_to_hub();
+        m_tabs_container->replace_tab(index, discarded_tab);
+        report_window_to_hub();
+    }
     initialize_tab(discarded_tab);
     tab_title_changed(index, discarded_tab->title());
     tab_favicon_changed(index, discarded_tab->favicon());
@@ -1614,6 +1669,50 @@ void BrowserWindow::sync_session_tab_order()
         .ordered_tabs = AK::move(tab_order),
     };
     session().tab_order_changed(AK::move(changed));
+}
+
+void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
+{
+    // NB: Nothing of a private window reaches extensions, and a window that closes says nothing after that.
+    if (m_is_private == WebView::IsPrivate::Yes || m_reported_closing_to_hub || !m_tabs_container)
+        return;
+    // NB: A window that is not shown yet has no bounds of its own yet, so it is reported first as it shows.
+    if (!isVisible() && !m_closing_for_hub)
+        return;
+    if (m_hub_report_batch_depth > 0 && !m_closing_for_hub) {
+        m_hub_report_is_held_back = true;
+        if (moved_view_id.has_value())
+            m_held_back_moved_view_id = moved_view_id;
+        return;
+    }
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub)
+        return;
+    WebView::WindowReport report;
+    report.window_key = m_hub_window_key;
+    report.is_popup = m_is_popup_window == IsPopupWindow::Yes;
+    if (isFullScreen())
+        report.state = WebView::WindowState::Fullscreen;
+    else if (isMinimized())
+        report.state = WebView::WindowState::Minimized;
+    else if (isMaximized())
+        report.state = WebView::WindowState::Maximized;
+    report.is_focused = isActiveWindow();
+    report.is_closing = m_closing_for_hub;
+    auto frame = frameGeometry();
+    report.bounds = { frame.x(), frame.y(), frame.width(), frame.height() };
+    // NB: The Hub keeps no more tabs of a window than a report holds, so the report holds those that come first.
+    auto count = min(static_cast<size_t>(m_tabs_container->count()), WebView::WindowReport::max_view_count);
+    report.view_ids.ensure_capacity(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto* tab = m_tabs_container->tab(static_cast<int>(i));
+        report.view_ids.unchecked_append(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
+    }
+    if (auto index = m_current_tab ? m_tabs_container->index_of(m_current_tab) : -1; index >= 0 && static_cast<size_t>(index) < count)
+        report.current_index = static_cast<u32>(index);
+    report.moved_view_id = moved_view_id;
+    m_reported_closing_to_hub = m_closing_for_hub;
+    hub->async_window_did_report(report);
 }
 
 void BrowserWindow::open_file()
@@ -1803,7 +1902,7 @@ void BrowserWindow::handle_menu_bar_event(QWidget& widget, QEvent& event)
 
 void BrowserWindow::reveal_menu_bar_temporarily()
 {
-    if (!isActiveWindow() || isFullScreen() || QApplication::activePopupWidget() || !menuBar()->isHidden() || menuBar()->isNativeMenuBar())
+    if (!isActiveWindow() || isFullScreen() || page_is_fullscreen() || QApplication::activePopupWidget() || !menuBar()->isHidden() || menuBar()->isNativeMenuBar())
         return;
 
     m_focus_before_menu_bar = focusWidget();
@@ -1830,7 +1929,8 @@ void BrowserWindow::hide_temporary_menu_bar()
 
 void BrowserWindow::update_menu_bar_visibility()
 {
-    auto show_menu_bar = show_menu_bar_option_available() && (Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible);
+    auto show_menu_bar = show_menu_bar_option_available() && !page_is_fullscreen()
+        && (Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible);
 
     // Update the controls first so the menu bar measures its corner widgets with the controls visible when shown.
     if (m_menu_bar_window_controls)
@@ -1839,7 +1939,12 @@ void BrowserWindow::update_menu_bar_visibility()
     menuBar()->setVisible(show_menu_bar);
 
     // A full-screen window has no window controls of its own on display, so the chrome leaves no room for them.
-    m_tabs_container->set_window_controls_visible(!show_menu_bar && has_chrome_in_titlebar() && !isFullScreen());
+    m_tabs_container->set_window_controls_visible(!show_menu_bar && has_chrome_in_titlebar() && !isFullScreen() && !page_is_fullscreen());
+}
+
+bool BrowserWindow::page_is_fullscreen() const
+{
+    return m_fullscreen_mode && m_fullscreen_mode->is_api_fullscreen();
 }
 
 void BrowserWindow::update_menu_bar_window_control_icons()
@@ -2092,6 +2197,7 @@ void BrowserWindow::place_popup_window(Web::HTML::WebViewHints const& hints, QSc
 void BrowserWindow::enter_fullscreen()
 {
     m_tabs_container->set_tab_bar_visible(false);
+    update_menu_bar_visibility();
 
     // The window comes back in the state it had: A window the user already made full screen stays so after the page
     // leaves full screen, and a maximized one is maximized again.
@@ -2108,6 +2214,7 @@ void BrowserWindow::exit_fullscreen()
         return;
 
     m_tabs_container->set_tab_bar_visible(true);
+    update_menu_bar_visibility();
 
     // A full-screen window is no longer maximized, so it has to ask to be maximized again. On macOS, the window is
     // zoomed again as it leaves full screen, and asking for the normal state would then unzoom it.
@@ -2123,6 +2230,8 @@ void BrowserWindow::exit_fullscreen()
 
 bool BrowserWindow::event(QEvent* event)
 {
+    if (event->type() == QEvent::Show)
+        report_window_to_hub();
 #if defined(AK_OS_WINDOWS)
     if (event->type() == QEvent::WinIdChange)
         give_frameless_window_native_frame_styles();
@@ -2146,6 +2255,11 @@ bool BrowserWindow::event(QEvent* event)
         }
     }
 #endif
+
+    // NB: Qt activates the window that gains the focus before it deactivates the one that loses it, so the Hub never
+    //     sees the focus leave the browser as it moves between two of its windows.
+    if (event->type() == QEvent::WindowActivate || event->type() == QEvent::WindowDeactivate)
+        report_window_to_hub();
 
     if (event->type() == QEvent::WindowActivate) {
         Application::the().set_active_window(*this);
@@ -2395,6 +2509,7 @@ void BrowserWindow::resizeEvent(QResizeEvent* event)
     });
 
     report_session_window_geometry();
+    report_window_to_hub();
 }
 
 void BrowserWindow::changeEvent(QEvent* event)
@@ -2415,6 +2530,7 @@ void BrowserWindow::changeEvent(QEvent* event)
         m_tabs_container->update_window_button_icons();
         update_window_border();
         report_session_window_geometry();
+        report_window_to_hub();
 
         QWindowStateChangeEvent* stateChangeEvent = static_cast<QWindowStateChangeEvent*>(event);
         bool was_fullscreen = stateChangeEvent->oldState() & Qt::WindowFullScreen;
@@ -2516,6 +2632,16 @@ bool BrowserWindow::should_draw_window_border() const
 #endif
 }
 
+// The window's background shows between its outline and its contents. It continues the chrome at the window's edges, as
+// the system's palette may not match the interface theme, the color theme or a private window.
+QColor BrowserWindow::window_background() const
+{
+    auto palette = Theme::chrome_palette(*this);
+    if (m_sidebar_layout.has_value() && m_sidebar_layout->vertical_tabs_enabled)
+        return ChromeStyle::chrome_sidebar_background(palette);
+    return ChromeStyle::chrome_tab_strip_background(palette);
+}
+
 void BrowserWindow::update_window_border()
 {
 #if defined(AK_OS_WINDOWS)
@@ -2553,18 +2679,19 @@ void BrowserWindow::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     if (!should_draw_window_border()) {
 #if !defined(AK_OS_MACOS)
-        painter.fillRect(rect(), palette().window());
+        painter.fillRect(rect(), window_background());
 #endif
         return;
     }
 
+    auto background = window_background();
     if (testAttribute(Qt::WA_OpaquePaintEvent))
-        painter.fillRect(rect(), palette().window());
+        painter.fillRect(rect(), background);
     painter.setRenderHint(QPainter::Antialiasing);
 
     auto color = ChromeStyle::chrome_window_outline(Theme::chrome_palette(*this));
     painter.setPen(QPen(color, 1));
-    painter.setBrush(palette().window());
+    painter.setBrush(background);
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), WINDOW_CORNER_RADIUS - 0.5, WINDOW_CORNER_RADIUS - 0.5);
 }
 
@@ -2577,6 +2704,7 @@ void BrowserWindow::moveEvent(QMoveEvent* event)
     });
 
     report_session_window_geometry();
+    report_window_to_hub();
 }
 
 void BrowserWindow::wheelEvent(QWheelEvent* event)
@@ -2603,19 +2731,19 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             return;
         }
 
-        if (RemoteDownloads::the().has_active_downloads()) {
-            if (visible_browser_window_count() <= 1) {
-                if (!Application::the().confirm_stop_active_downloads(this)) {
-                    event->ignore();
-                    return;
-                }
-            }
+        if (!may_stop_active_downloads_on_close()) {
+            event->ignore();
+            return;
         }
 
         begin_window_close_preflight();
         event->ignore();
         return;
     }
+
+    // NB: The Hub hears that the window closes before its tabs do, so that it tells extensions why they closed.
+    m_closing_for_hub = true;
+    report_window_to_hub();
 
     Vector<Function<void()>> close_requests;
     for_each_tab([&](auto& tab) {
@@ -2654,6 +2782,13 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             m_tabs_container->tab(i)->clear_session_tab_id();
         Application::the().update_reopen_recently_closed_actions();
     }
+}
+
+bool BrowserWindow::may_stop_active_downloads_on_close()
+{
+    if (!RemoteDownloads::the().has_active_downloads() || visible_browser_window_count() > 1)
+        return true;
+    return Application::the().confirm_stop_active_downloads(this);
 }
 
 void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_complete)

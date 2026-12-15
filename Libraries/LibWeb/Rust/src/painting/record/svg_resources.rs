@@ -342,10 +342,14 @@ impl<O: Observer> PaintRecorder<'_, O> {
         self.recorder.set_ambient_inline_transform(enclosing_transform);
         self.svg_resource_walk = enclosing_walk;
         self.recorder.set_accumulated_visual_context(walk.enclosing_context);
+        let transform = super::vector_images::viewport_to_raster_transform(
+            self.inputs.css_viewport_rect.size(),
+            self.inputs.device_pixels_per_css_pixel as f32,
+        );
         let mut child = crate::painting::paint_order::first_paint_child(self.source, viewport);
         while let Some(current) = child {
             child = crate::painting::paint_order::next_paint_sibling(self.source, current);
-            self.walk_svg_resource(current, AffineTransform::identity(), true, false, consumer_clip_rect);
+            self.walk_svg_resource(current, transform, true, false, consumer_clip_rect);
         }
     }
 
@@ -369,8 +373,12 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let walk = self
             .svg_resource_walk
             .expect("resource content paints inside a resource walk");
-        let (facts, svg_filter_bounds) =
-            BoxFacts::gather_for_resource_content(self.source, svg_box, self.inputs.device_pixels_per_css_pixel);
+        let (facts, svg_filter_bounds) = BoxFacts::gather_for_resource_content(
+            self.source,
+            svg_box,
+            self.inputs.device_pixels_per_css_pixel,
+            self.recorder.force_dark_settings().is_some(),
+        );
         if facts.is_hidden_by_empty_svg_mask_or_clip() {
             return;
         }

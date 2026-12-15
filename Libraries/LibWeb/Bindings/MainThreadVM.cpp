@@ -11,7 +11,6 @@
 #include <AK/Atomic.h>
 #include <AK/FFIHelpers.h>
 #include <AK/Math.h>
-#include <AK/NeverDestroyed.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
@@ -22,7 +21,6 @@
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/SystemTheme.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/Element.h>
@@ -30,7 +28,6 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/WindowExposedInterfaces.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
@@ -69,16 +66,10 @@
 
 namespace Web::Bindings {
 
-// The VM of the window agent. A process that hosts only workers has none.
-static auto& main_thread_vm_ptr()
-{
-    static NeverDestroyed<RefPtr<JS::VM>> vm;
-    return *vm;
-}
-
 static Atomic<bool, AK::MemoryOrder::memory_order_relaxed> s_collect_garbage_on_every_allocation { false };
 static Atomic<size_t, AK::MemoryOrder::memory_order_relaxed> s_worker_agent_count { 0 };
 
+// The window agent. A process that hosts only workers has none.
 static HTML::SimilarOriginWindowAgent*& main_thread_similar_origin_window_agent_ptr()
 {
     static HTML::SimilarOriginWindowAgent* agent;
@@ -115,6 +106,20 @@ HTML::SimilarOriginWindowAgent& main_thread_similar_origin_window_agent()
 void set_collect_garbage_on_every_allocation_in_new_agents(bool enabled)
 {
     s_collect_garbage_on_every_allocation = enabled;
+}
+
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/exports.rs.
+extern "C" size_t web_rust_agent_thread_stack_size();
+extern "C" void web_rust_set_log_all_javascript_exceptions(bool);
+
+size_t agent_thread_stack_size()
+{
+    return web_rust_agent_thread_stack_size();
+}
+
+void set_log_all_javascript_exceptions(bool enabled)
+{
+    web_rust_set_log_all_javascript_exceptions(enabled);
 }
 
 // NB: The Rust bindings install the host hooks of asynchronous atomic waits, in
@@ -178,25 +183,30 @@ void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer)
 //     Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs, which this sets up for the agent.
 extern "C" void web_html_initialize_agent(HTML::EventLoop&, HTML::MicrotaskCheckpointState&, AsyncWaitEventLoop*, bool can_block);
 
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/exports.rs.
+extern "C" void web_rust_create_agent_vm();
+extern "C" void web_rust_release_agent_vm();
+
 void initialize_agent(HTML::AgentType type)
 {
-    auto new_vm = JS::VM::create();
-    auto& vm = *new_vm;
+    // NOTE: We intentionally leak the JavaScript VM, unless the agent is shut down.
+    //       This avoids doing an exhaustive garbage collection on process exit.
+    web_rust_create_agent_vm();
+    auto& heap = GC::Heap::the();
     if (type == HTML::AgentType::SimilarOriginWindow) {
-        VERIFY(!main_thread_vm_ptr());
-        main_thread_vm_ptr() = new_vm;
+        VERIFY(!main_thread_similar_origin_window_agent_ptr());
         DOM::register_rust_rooted_node_lists();
     } else {
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();
     }
-    HTML::set_surrounding_agent(create_agent(vm.heap(), type));
+    HTML::set_surrounding_agent(create_agent(heap, type));
     auto& agent = HTML::surrounding_agent();
     auto& event_loop = *agent.event_loop;
     auto* async_wait_event_loop = Core::EventLoop::is_running() ? new AsyncWaitEventLoop { Core::EventLoop::current_weak() } : nullptr;
     web_html_initialize_agent(event_loop, event_loop.microtask_checkpoint_state(), async_wait_event_loop, agent.can_block() == HTML::Agent::CanBlock::Yes);
 
-    vm.heap().set_should_collect_on_every_allocation(s_collect_garbage_on_every_allocation);
+    heap.set_should_collect_on_every_allocation(s_collect_garbage_on_every_allocation);
 
     // A window agent has the main thread, whose priority its process sets. Workers run below it, at what a worker
     // process would give its own main thread.
@@ -204,22 +214,17 @@ void initialize_agent(HTML::AgentType type)
         if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInitiated); result.is_error())
             warnln("Could not set the QoS of an agent's thread: {}", result.error());
     }
-
-    // NOTE: We intentionally leak the JavaScript VM, unless the agent is shut down.
-    //       This avoids doing an exhaustive garbage collection on process exit.
-    vm.ref();
 }
 
 extern "C" void web_rust_shut_down_agent();
 
 void shut_down_agent()
 {
-    auto& vm = JS::VM::the();
+    auto& agent = HTML::surrounding_agent();
 
     // NB: A window agent lives as long as its process does.
-    VERIFY(&vm != main_thread_vm_ptr().ptr());
+    VERIFY(&agent != main_thread_similar_origin_window_agent_ptr());
 
-    auto& agent = HTML::surrounding_agent();
     agent.detach_script_abort_handle();
 
     // What the agent keeps outside its heap refers to cells in it, so that goes while the heap is alive.
@@ -257,7 +262,7 @@ void shut_down_agent()
     // NB: The agent goes before the heap does, as it holds roots. The VM stays reachable while it is destroyed, as the
     //     finalizers of the cells in its heap use it.
     (void)HTML::take_surrounding_agent();
-    vm.unref();
+    web_rust_release_agent_vm();
 
     // NB: What this agent used is of no use to this process unless another worker comes along, which may be never. What
     //     this thread's allocator still holds goes back when the thread exits.
@@ -273,12 +278,33 @@ size_t worker_agent_count()
     return s_worker_agent_count;
 }
 
-JS::VM& main_thread_vm()
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
+extern "C" {
+void web_html_request_interrupt_of_surrounding_agent();
+void web_html_clear_javascript_jit_hints();
+void web_html_clear_javascript_system_time_zone_cache();
+void web_html_set_keeps_long_stack_traces_of_surrounding_agent(bool);
+}
+
+void request_interrupt_of_surrounding_agent()
 {
-    auto* vm = main_thread_vm_ptr().ptr();
-    VERIFY(vm);
-    VERIFY(&JS::VM::the() == vm);
-    return *vm;
+    web_html_request_interrupt_of_surrounding_agent();
+}
+
+void clear_javascript_jit_hints()
+{
+    web_html_clear_javascript_jit_hints();
+}
+
+void clear_javascript_system_time_zone_cache()
+{
+    web_html_clear_javascript_system_time_zone_cache();
+}
+
+void set_keeps_long_stack_traces(bool keeps_long_stack_traces)
+{
+    VERIFY(&HTML::surrounding_agent() == main_thread_similar_origin_window_agent_ptr());
+    web_html_set_keeps_long_stack_traces_of_surrounding_agent(keeps_long_stack_traces);
 }
 
 // NB: The Rust bindings create a new JavaScript realm, in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs, and
@@ -346,35 +372,11 @@ void push_realm_execution_context(GC::Cell& realm_execution_context)
 // installed its normal event-loop plugin and main-thread VM.
 static void ensure_main_thread_vm_initialized()
 {
-    if (main_thread_vm_ptr())
+    if (main_thread_similar_origin_window_agent_ptr())
         return;
 
     Platform::EventLoopPlugin::install(*new Platform::EventLoopPlugin);
     initialize_agent(HTML::AgentType::SimilarOriginWindow);
-}
-
-GC::Ref<JS::Realm> create_a_simple_javascript_realm()
-{
-    ensure_main_thread_vm_initialized();
-
-    static auto& principal_realm = *new GC::Root<JS::Realm>;
-    if (!principal_realm) {
-        auto depth = main_thread_vm().execution_context_stack().size();
-        principal_realm = create_a_principal_javascript_realm();
-        while (main_thread_vm().execution_context_stack().size() > depth)
-            main_thread_vm().pop_execution_context();
-    }
-
-    auto execution_context = create_a_new_javascript_realm(HTML::CrossOriginIsolationMode::None, HTML::Window::create());
-
-    auto wrapper_world = GC::Heap::the().allocate<WrapperWorld>(WrapperWorld::Type::Internal);
-    set_host_defined_of_new_realm(execution_context, GC::Heap::the().allocate<HostDefined>(*wrapper_world, host_defined_of(*principal_realm).principal_host_defined()));
-
-    // Keep the test realm alive and current for the lifetime of this VM.
-    static auto& execution_contexts = *new Vector<GC::Root<GC::Cell>>;
-    execution_contexts.append(GC::make_root(execution_context));
-    push_realm_execution_context(execution_context);
-    return *main_thread_vm().current_realm();
 }
 
 namespace {
@@ -434,7 +436,7 @@ GC_DEFINE_ALLOCATOR(HeadlessPageClient);
 
 }
 
-GC::Ref<JS::Realm> create_a_principal_javascript_realm()
+HTML::Window& create_a_window_for_testing()
 {
     ensure_main_thread_vm_initialized();
 
@@ -455,7 +457,7 @@ GC::Ref<JS::Realm> create_a_principal_javascript_realm()
         HTML::CrossOriginIsolationMode::None);
 
     push_realm_execution_context(execution_context);
-    return *main_thread_vm().current_realm();
+    return as<HTML::Window>(global_of_realm_execution_context(execution_context));
 }
 
 }

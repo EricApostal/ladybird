@@ -47,15 +47,17 @@ if (NOT LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 option(LADYBIRD_GENERATE_DSYM "Generate dSYM bundles for binaries and libraries (macOS only)" OFF)
 option(LADYBIRD_GENERATE_SYMBOL_FILES "Build with debug info and write the symbols of the installed executables to separate files" OFF)
-if (LADYBIRD_GENERATE_SYMBOL_FILES AND MSVC)
-    message(FATAL_ERROR "LADYBIRD_GENERATE_SYMBOL_FILES is not supported with MSVC-style toolchains")
-endif()
 option(LADYBIRD_BASELINE_CPU_TARGET "Use a common CPU baseline for portable binaries and ccache sharing" OFF)
 # NB: Meta/ladybird.py takes no CMake options, so a build that goes through it, as an embedder's does, asks for this with
 #     the environment. Rust's -Ctarget-cpu=native cannot be relied on in a virtual machine, where it can come out without
 #     the AES and SHA features that `ring` insists on for Apple's arm64, and distributed binaries need a baseline anyway.
 if (DEFINED ENV{LADYBIRD_BASELINE_CPU_TARGET} AND NOT "$ENV{LADYBIRD_BASELINE_CPU_TARGET}" STREQUAL "")
     set(LADYBIRD_BASELINE_CPU_TARGET "$ENV{LADYBIRD_BASELINE_CPU_TARGET}" CACHE BOOL "Use a common CPU baseline for portable binaries and ccache sharing" FORCE)
+endif()
+
+set(LADYBIRD_BROWSER_NAME "Ladybird" CACHE STRING "Name of the browser built around the Ladybird engine")
+if (LADYBIRD_BROWSER_NAME STREQUAL "")
+    set(LADYBIRD_BROWSER_NAME "Ladybird")
 endif()
 
 set(LADYBIRD_VERSION "" CACHE STRING "Version of a release, such as 2026.46.0")
@@ -84,6 +86,8 @@ option(LADYBIRD_ENABLE_CCACHE "Compile through ccache when it is installed" ON)
 set(LAGOM_USE_LINKER "" CACHE STRING "The linker to use (e.g. lld, mold) instead of the system default")
 set(LAGOM_LINK_POOL_SIZE "" CACHE STRING "The maximum number of parallel jobs to use for linking")
 option(LADYBIRD_ENABLE_LTO "Enable link-time optimization" OFF)
+option(LADYBIRD_PGO_GENERATE "Instrument the build to record a profile for profile-guided optimization" OFF)
+set(LADYBIRD_PGO_PROFILE "" CACHE FILEPATH "The merged profile to optimize the build with")
 option(ENABLE_LAGOM_COVERAGE_COLLECTION "Enable code coverage instrumentation for lagom binaries in clang" OFF)
 
 if (ENABLE_FUZZERS_LIBFUZZER)

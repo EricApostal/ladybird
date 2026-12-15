@@ -27,7 +27,7 @@ namespace Web::CSS {
 extern "C" {
 
 // Defined in Bindings/Rust/src/css/exports.rs.
-void* web_font_face_set_create(void* realm, void* environment);
+void* web_font_face_set_create(void* environment);
 size_t web_font_face_set_size(void* set);
 void* web_font_face_set_relevant_settings_object(void* set);
 void web_font_face_set_add_css_connected_font(void* set, void* font_face);
@@ -44,6 +44,7 @@ void web_css_font_face_unref(void* font_face);
 void web_css_font_face_visit_edges(void* font_face, void* visitor);
 void* web_css_font_face_cssom_font_face(void* font_face);
 bool web_css_font_face_is_css_connected(void* font_face);
+bool web_css_font_face_is_from_injected_style_sheet(void* font_face);
 bool web_css_font_face_css_rule_identity(void* font_face, u64* identity);
 bool web_css_font_face_is_loading(void* font_face);
 bool web_css_font_face_is_loaded(void* font_face);
@@ -70,7 +71,7 @@ static FontFaceSet& set_from_abi(void* set)
 
 GC::Ref<FontFaceSet> FontFaceSet::create(HTML::EnvironmentSettingsObject& environment)
 {
-    return *static_cast<FontFaceSet*>(web_font_face_set_create(&environment.realm(), static_cast<GC::Cell*>(&environment)));
+    return *static_cast<FontFaceSet*>(web_font_face_set_create(static_cast<GC::Cell*>(&environment)));
 }
 
 size_t FontFaceSet::set_size()
@@ -141,6 +142,11 @@ void* web_css_font_face_cssom_font_face(void* font_face)
 bool web_css_font_face_is_css_connected(void* font_face)
 {
     return state_from_abi(font_face).is_css_connected();
+}
+
+bool web_css_font_face_is_from_injected_style_sheet(void* font_face)
+{
+    return state_from_abi(font_face).is_from_injected_style_sheet();
 }
 
 bool web_css_font_face_css_rule_identity(void* font_face, u64* identity)
@@ -236,7 +242,7 @@ bool web_css_font_face_set_for_each_font_face_rule(void* set, void* context, voi
     if (!window)
         return false;
     Vector<Parser::ValueParserFFI::NativeStyleSheet const*> sheets;
-    window->associated_document().for_each_active_css_style_sheet([&](StyleSheetState& sheet) {
+    window->associated_document().style_scope().for_each_active_css_style_sheet([&](StyleSheetState& sheet) {
         sheets.append(sheet.native_sheet().handle());
     });
     Parser::ValueParserFFI::rust_style_sheets_visit_font_face_rules(sheets.data(), sheets.size(), context, callback);

@@ -14,19 +14,23 @@
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Scripting/ModuleMap.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
+
+namespace Web::Bindings {
+
+class PrincipalHostDefined;
+
+}
 
 namespace Web::HTML {
 
@@ -92,9 +96,6 @@ public:
 
     EnvironmentSettingsObjectAddress address() const { return m_address; }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-module-map
-    ModuleMap& module_map();
-
     // https://html.spec.whatwg.org/multipage/webappapis.html#responsible-document
     virtual GC::Ptr<DOM::Document> responsible_document() = 0;
 
@@ -130,7 +131,9 @@ public:
     Optional<URL::URL> parse_url(Utf16View);
     Optional<URL::URL> encoding_parse_url(Utf16View);
 
-    JS::Realm& realm();
+    Page& page();
+    // NB: The [[HostDefined]] field of the principal realm, which every realm of a wrapper world for the global names.
+    Bindings::PrincipalHostDefined& principal_host_defined();
     // The object that the global object wraps, which is the same in every world.
     Bindings::Wrappable& global_object_impl();
     Bindings::Wrappable const& global_object_impl() const;
@@ -172,6 +175,9 @@ public:
         return HighResolutionTime::coarsen_time(unsafe_walltime, cross_origin_isolated_capability());
     }
 
+    // AD-HOC: For browser extensions, which run code in this realm outside of any script.
+    GC::Ref<GC::Cell> realm_execution_context_cell() const { return m_realm_execution_context; }
+
     // NB: The Rust bindings read the realm execution context at this offset.
     static size_t realm_execution_context_offset() { return offsetof(EnvironmentSettingsObject, m_realm_execution_context); }
 
@@ -185,7 +191,6 @@ private:
     // NB: A cell from Bindings::create_a_new_javascript_realm(), which only the Rust bindings read.
     GC::Ref<GC::Cell> m_realm_execution_context;
     EnvironmentSettingsObjectAddress m_address;
-    GC::Ptr<ModuleMap> m_module_map;
 
     GC::Ptr<EventLoop> m_responsible_event_loop;
 
@@ -209,16 +214,18 @@ private:
     Vector<GC::Ref<WorkerAgentParent>> m_owned_worker_agents;
 };
 
-RunScriptDecision can_run_script(EnvironmentSettingsObject const&);
+// NB: Script of a wrapper world other than the main one bypasses disabled scripting, see can_run_script().
+enum class BypassDisabledScripting {
+    No,
+    Yes,
+};
+RunScriptDecision can_run_script(EnvironmentSettingsObject const&, BypassDisabledScripting = BypassDisabledScripting::No);
 bool is_scripting_enabled(EnvironmentSettingsObject const&);
 bool is_scripting_disabled(EnvironmentSettingsObject const&);
 void prepare_to_run_script(EnvironmentSettingsObject&);
 void clean_up_after_running_script(EnvironmentSettingsObject const&);
 WEB_API void prepare_to_run_callback(EnvironmentSettingsObject&);
 WEB_API void clean_up_after_running_callback(EnvironmentSettingsObject const&);
-WEB_API bool module_type_allowed(EnvironmentSettingsObject&, Utf16View module_type);
-
-WEB_API void add_module_to_resolved_module_set(EnvironmentSettingsObject&, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url);
 
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress);
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&);
@@ -226,12 +233,9 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(E
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
-WEB_API EnvironmentSettingsObject& principal_realm_settings_object(JS::Realm&);
 EnvironmentSettingsObject& current_settings_object();
 
 WEB_API Window& current_window();
-
-WEB_API JS::Realm& relevant_realm(WindowOrWorkerGlobalScopeMixin const&);
 
 WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);

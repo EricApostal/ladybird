@@ -194,11 +194,18 @@ pub(crate) fn has_attached_background(style: ComputedValuesView<'_>) -> bool {
     any_background_layer_has_an_image_with_attachment(style, &[css_enums::keyword::FIXED, css_enums::keyword::LOCAL])
 }
 
-/// Distinct attachment and clip boxes needed by the image layers that change spatial node.
-pub(super) fn attachment_boxes(style: ComputedValuesView<'_>, owner: NodeSlotId) -> Vec<(u8, u8)> {
+/// Distinct attachment and clip boxes needed by the image layers that change spatial node: those not attached to the
+/// box by scrolling, and with `include_scroll`, those too.
+pub(super) fn attachment_boxes(
+    style: ComputedValuesView<'_>,
+    owner: NodeSlotId,
+    include_scroll: bool,
+) -> Vec<(u8, u8)> {
     let mut boxes: Vec<_> = computed_background_layers(style, owner)
         .into_iter()
-        .filter(|layer| layer.image.is_some() && layer.attachment != css_enums::background_attachment::SCROLL)
+        .filter(|layer| {
+            layer.image.is_some() && (include_scroll || layer.attachment != css_enums::background_attachment::SCROLL)
+        })
         .map(|layer| (layer.attachment, layer.clip))
         .collect();
     boxes.sort_unstable();
@@ -927,6 +934,17 @@ pub(crate) fn root_paint_covers_canvas(arena: &impl PaintRead, root: NodeSlotId)
             && !style_queries::has_css_transform(arena, root, style)
             && !style_queries::is_sticky_position(style)
     })
+}
+
+/// Whether the root element's clip path clips the root background, which it then paints alone, inside that clip.
+/// https://drafts.fxtf.org/compositing/#pagebackdrop
+/// The root element group includes the root background, so the clip of the root element applies to it, and the
+/// canvas outside shows only the root group's backdrop.
+pub(crate) fn root_clip_path_clips_root_background(arena: &impl PaintRead, root: NodeSlotId) -> bool {
+    root_paint_covers_canvas(arena, root)
+        && arena
+            .node_style_if_live(root)
+            .is_some_and(|style| style_queries::clip_path_has_value(style.mask()))
 }
 
 /// The root background covers the viewport and everything it can scroll to. Moving the viewport

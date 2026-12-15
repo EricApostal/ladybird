@@ -7,8 +7,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/Export.h>
@@ -28,8 +26,14 @@ WEB_API void initialize_agent(HTML::AgentType);
 // Agents that start after this inherit it.
 WEB_API void set_collect_garbage_on_every_allocation_in_new_agents(bool);
 
-// The VM of the window agent, from that agent's thread only. Code that a worker can reach has to use JS::VM::the().
-WEB_API JS::VM& main_thread_vm();
+// The size of the stack that a thread that hosts an agent should have at least, which its JavaScript engine needs.
+WEB_API size_t agent_thread_stack_size();
+
+// Turns logging every JavaScript exception where it is thrown on or off for every agent of the process.
+WEB_API void set_log_all_javascript_exceptions(bool);
+
+// Whether errors of the window agent keep long stack traces, for DevTools and WebDriver BiDi to list their frames.
+WEB_API void set_keeps_long_stack_traces(bool);
 
 // Ends the agent of the current thread: releases what it keeps outside its heap, runs the events queued on the thread,
 // and destroys its VM and heap. The caller has run its closing steps and given up its roots. None of this ends the
@@ -38,6 +42,16 @@ WEB_API void shut_down_agent();
 
 // How many agents other than the window agent are alive in this process, on any thread.
 WEB_API size_t worker_agent_count();
+
+// Stops the script that runs in the agent of the current thread for good, as when its worker is terminated.
+WEB_API void request_interrupt_of_surrounding_agent();
+
+// Drops the hints that the JavaScript engine keeps for every thread of the process to compile scripts, as when the
+// HTTP memory cache is cleared.
+WEB_API void clear_javascript_jit_hints();
+
+// Has the JavaScript engine of every thread of the process look up the system time zone again, once it changed.
+WEB_API void clear_javascript_system_time_zone_cache();
 
 // Creates a new realm in the agent of the current thread, whose global object is the wrapper of `global` in the realm.
 // Given a browsing context, the global this binding is the browsing context's WindowProxy object for the wrapper world,
@@ -60,15 +74,15 @@ WEB_API void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, Ho
 // keeps it alive until it pops it off again.
 WEB_API void push_realm_execution_context(GC::Cell& realm_execution_context);
 
-// Creates a new realm of the wrapper world for the window, whose principal realm is the principal realm of the window,
-// and sets up the web interfaces of the window in it. Returns the realm execution context of the new realm, which the
-// caller keeps alive.
-WEB_API GC::Ref<GC::Cell> create_a_realm_of_wrapper_world_for_window(HTML::Window&, WrapperWorld&);
+// The realm execution context of the realm that the window has in the wrapper world, a world other than the main one.
+// The first call for the window and the world creates the realm, whose principal realm is the principal realm of the
+// window, and sets up the web interfaces of the window in it, which runs no script. The principal realm of the window
+// keeps the realm alive. See Bindings/Rust/src/bindings/world_realms.rs.
+WEB_API GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Window&, WrapperWorld&);
 
-// Creates a bare Window-backed realm for tests and tools that do not need a full Document.
-WEB_API GC::Ref<JS::Realm> create_a_simple_javascript_realm();
-
-// Creates a principal realm backed by a Page and window environment settings object.
-WEB_API GC::Ref<JS::Realm> create_a_principal_javascript_realm();
+// For tests and tools that do not need a full Document: sets up the window agent if there is none yet, creates a new
+// window, whose principal realm is backed by a Page and a window environment settings object, pushes the realm
+// execution context of the realm, which stays on the execution context stack, and returns the window.
+WEB_API HTML::Window& create_a_window_for_testing();
 
 }

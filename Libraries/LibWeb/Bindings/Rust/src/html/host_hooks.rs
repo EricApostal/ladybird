@@ -19,7 +19,9 @@ use libjs_rust::api::{
 use crate::bindings::conversions::window_proxy_from_object;
 use crate::bindings::interface::implementation_if_wrapper;
 use crate::bindings::location::is_location_wrapper;
-use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_string_compilation;
+use crate::content_security_policy::blocking_algorithms::{
+    ensure_csp_does_not_block_string_compilation, policies_of_global_govern_compilation_in,
+};
 use crate::trusted_types::trusted_script::TrustedScript;
 
 unsafe extern "C" {
@@ -58,6 +60,11 @@ pub(crate) fn host_ensure_can_compile_strings(
     // AD-HOC: The page's policy does not keep a browser extension's content scripts from compiling strings.
     // SAFETY: The realm is live.
     if unsafe { web_html_realm_is_extension_content_script_world(realm.as_ptr().cast()) } {
+        return Ok(());
+    }
+
+    // NB: See policies_of_global_govern_compilation_in().
+    if !policies_of_global_govern_compilation_in(vm, realm) {
         return Ok(());
     }
 

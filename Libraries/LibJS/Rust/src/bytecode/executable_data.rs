@@ -6,14 +6,14 @@
 
 //! Compiled bytecode together with everything needed to run it, as owned Rust values.
 
-use core::num::NonZeroU32;
 use std::sync::Arc;
 
 use ak::Utf16String;
+use libjs_abi::ClassElementKind;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::PropertyKeyTableIndex;
+use super::operand::IdentifierTableIndex;
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -64,7 +64,7 @@ pub struct PendingSharedFunctionData {
 }
 
 // NB: Code has these bytes for every function it creates, until the code is linked for the last time.
-const _: () = assert!(size_of::<PendingSharedFunctionData>() == 64);
+const _: () = assert!(size_of::<PendingSharedFunctionData>() == 40);
 
 /// Metadata computed from scope analysis for a SharedFunctionInstanceData.
 #[derive(Clone)]
@@ -74,11 +74,8 @@ pub struct FunctionSfdMetadata {
     pub uses_this: bool,
     pub this_value_needs_environment_resolution: bool,
     pub function_environment_needed: bool,
-    /// Whether the code of the function can change the running lexical environment.
-    pub creates_environment: bool,
-    pub function_environment_bindings_count: usize,
-    pub var_environment_bindings_count: usize,
-    pub might_need_arguments: bool,
+    pub function_environment_bindings_count: u32,
+    pub var_environment_bindings_count: u32,
     pub contains_eval: bool,
 }
 
@@ -103,32 +100,27 @@ impl PrecompiledFunction {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum PendingLiteralValueKind {
-    None,
-    Number,
-    BooleanTrue,
-    BooleanFalse,
+/// The value of a field whose initializer is a literal.
+pub enum PendingLiteralValue {
+    Number(f64),
+    Boolean(bool),
     Null,
-    String,
+    String(Utf16String),
 }
 
 pub struct PendingClassElement {
-    pub kind: u8,
+    pub kind: ClassElementKind,
     pub is_static: bool,
     pub is_private: bool,
-    pub private_identifier: Option<Utf16String>,
+    pub identifier: Option<Utf16String>,
     pub shared_function_data_index: Option<u32>,
-    pub has_initializer: bool,
-    pub literal_value_kind: PendingLiteralValueKind,
-    pub literal_value_number: f64,
-    pub literal_value_string: Option<Utf16String>,
+    pub literal_value: Option<PendingLiteralValue>,
 }
 
 pub struct PendingClassBlueprint {
     pub name: Option<Utf16String>,
-    pub source_text_offset: usize,
-    pub source_text_length: usize,
+    pub source_text_offset: u32,
+    pub source_text_length: u32,
     pub constructor_sfd_index: u32,
     pub has_super_class: bool,
     pub has_name: bool,
@@ -144,13 +136,19 @@ impl PendingClassBlueprint {
             + self
                 .elements
                 .iter()
-                .map(|element| string_size(&element.private_identifier) + string_size(&element.literal_value_string))
+                .map(|element| {
+                    let literal_size = match &element.literal_value {
+                        Some(PendingLiteralValue::String(string)) => utf16_string_memory_size(string),
+                        _ => 0,
+                    };
+                    string_size(&element.identifier) + literal_size
+                })
                 .sum::<usize>()
     }
 }
 
 /// How many inline cache and feedback slots of each kind the bytecode indexes into.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ExecutableCacheCounts {
     pub property_lookup: u32,
     pub global_variable: u32,
@@ -207,9 +205,10 @@ pub struct ExecutableData {
     pub number_of_registers: u32,
     pub number_of_arguments: u32,
     pub is_strict: bool,
+    /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
+    /// the arguments of the frame, so that CreateRestParams creates no array.
+    pub rest_parameter_is_only_forwarded: bool,
     cache_slot_counts: CacheSlotCounts,
-    /// The index of the length in the property key table, plus one.
-    length_identifier: Option<NonZeroU32>,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
     pub variable_names: BlockSlice<ak::Utf16FlyString>,
@@ -240,6 +239,7 @@ struct RareExecutableData {
     /// Sorted by start offset. Where a class body makes the code strict, if the function is not.
     strict_ranges: Box<[StrictRange]>,
     string_table: Box<[ak::Utf16FlyString]>,
+    binding_names: Box<[IdentifierTableIndex]>,
     template_object_caches: u32,
     object_property_iterator_caches: u32,
     environment_shape_caches: u32,
@@ -304,9 +304,9 @@ impl ExecutableData {
         cache_counts: ExecutableCacheCounts,
         identifier_table: BlockSlice<ak::Utf16FlyString>,
         string_table: Box<[ak::Utf16FlyString]>,
+        binding_names: Box<[IdentifierTableIndex]>,
         variable_names: BlockSlice<ak::Utf16FlyString>,
         local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-        length_identifier: Option<PropertyKeyTableIndex>,
         property_key_table: BlockSlice<ak::Utf16FlyString>,
         constants: BlockSlice<ConstantValue>,
         shared_function_data: BlockSlice<PendingSharedFunctionData>,
@@ -319,6 +319,7 @@ impl ExecutableData {
             exception_handlers,
             strict_ranges,
             string_table,
+            binding_names,
             template_object_caches: cache_counts.template_object,
             object_property_iterator_caches: cache_counts.object_property_iterator,
             environment_shape_caches: cache_counts.environment_shape,
@@ -326,6 +327,7 @@ impl ExecutableData {
         let has_rare_data = !rare_data.exception_handlers.is_empty()
             || !rare_data.strict_ranges.is_empty()
             || !rare_data.string_table.is_empty()
+            || !rare_data.binding_names.is_empty()
             || rare_data.template_object_caches != 0
             || rare_data.object_property_iterator_caches != 0
             || rare_data.environment_shape_caches != 0;
@@ -335,6 +337,7 @@ impl ExecutableData {
             number_of_registers,
             number_of_arguments,
             is_strict,
+            rest_parameter_is_only_forwarded: false,
             cache_slot_counts: CacheSlotCounts {
                 property_lookup: CacheSlotCounts::compact(cache_counts.property_lookup),
                 global_variable: CacheSlotCounts::compact(cache_counts.global_variable),
@@ -345,8 +348,6 @@ impl ExecutableData {
                 call_feedback: CacheSlotCounts::compact(cache_counts.call_feedback),
                 keyed_feedback: CacheSlotCounts::compact(cache_counts.keyed_feedback),
             },
-            length_identifier: length_identifier
-                .map(|index| NonZeroU32::new(index.0 + 1).expect("the index plus one is not zero")),
             identifier_table,
             variable_names,
             local_variable_metadata,
@@ -380,11 +381,6 @@ impl ExecutableData {
         }
     }
 
-    pub fn length_identifier(&self) -> Option<PropertyKeyTableIndex> {
-        self.length_identifier
-            .map(|index| PropertyKeyTableIndex(index.get() - 1))
-    }
-
     /// Sorted by start offset, and not overlapping.
     pub fn exception_handlers(&self) -> &[ExceptionHandler] {
         self.rare_data
@@ -403,6 +399,14 @@ impl ExecutableData {
         self.rare_data
             .as_deref()
             .map_or(&[], |rare_data| &rare_data.string_table)
+    }
+
+    /// The names of the bindings that instructions have the coordinates of, in the order of those instructions, if
+    /// bytecode gets dumped.
+    pub fn binding_names(&self) -> &[IdentifierTableIndex] {
+        self.rare_data
+            .as_deref()
+            .map_or(&[], |rare_data| &rare_data.binding_names)
     }
 
     /// The entries of the source map, with the lines and columns that they stand for, which get worked out when something
@@ -436,6 +440,7 @@ impl ExecutableData {
                     + size_of_val(&*rare_data.exception_handlers)
                     + size_of_val(&*rare_data.strict_ranges)
                     + size_of_val(&*rare_data.string_table)
+                    + size_of_val(&*rare_data.binding_names)
             })
             + size_of_val(&*self.source_map)
             + size_of_val(&*self.identifier_table)

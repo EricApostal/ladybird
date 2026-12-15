@@ -10,12 +10,12 @@
 use super::animation::AnimationCell;
 use super::document_animations::DocumentAnimations;
 use super::effect::EffectFlag;
-use super::ffi::{FfiKeepAlive, FfiScrollTimelineSource, FfiTimelineDescription, HostEffectPerformer, run_procedure};
+use super::ffi::{FfiKeepAlive, FfiScrollTimelineSource, HostEffectPerformer, run_procedure};
 use super::procedures::update_leaves_animation_as_it_is;
 use super::rendering_trace::note_rendering_trace_event;
 use super::throttling::can_skip_per_frame_animation_tick;
 use super::timeline::{ScrollTimelineBoxes, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
-use super::timing::TimeValue;
+use super::timing::{TimeValue, is_at_timeline_boundary};
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{BegunRead, DocumentHost};
@@ -120,7 +120,7 @@ extern "C" fn perform_nothing(_: &super::ffi::FfiHostEffect) {
 
 /// https://drafts.csswg.org/web-animations-1/#animation-frame-loop
 /// Updates the animations associated with `timeline` as its current time changed.
-fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHost<'_>) {
+fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHost<'_>, boundary_changed: bool) {
     // Note: Due to the hierarchical nature of the timing model, updating the current time of a timeline also involves:
     // - Updating the current time of any animations associated with the timeline.
     // - Running the update an animation's finished state procedure for any animations whose current time has been
@@ -141,7 +141,9 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     for animation in &animations {
         let is_associated = timeline.associated_animations().borrow().contains(animation);
         if is_associated {
-            run_procedure(animation, host.perform, |procedures| procedures.update());
+            run_procedure(animation, host.perform, |procedures| {
+                procedures.update(boundary_changed);
+            });
         }
         if !is_associated || update_leaves_animation_as_it_is(animation) {
             timeline.animations_needing_update().borrow_mut().remove(animation);
@@ -182,6 +184,7 @@ unsafe extern "C" fn update_from_boxes(context: *mut c_void, boxes: &FfiScrollTi
         }
         _ => (None, None),
     };
+    let previous_sample = subject.is_some().then(|| timeline.sample());
     update.updated = timeline.update_current_time(
         TimelineUpdate::Layout {
             scroller: scroller.as_ref(),
@@ -190,7 +193,14 @@ unsafe extern "C" fn update_from_boxes(context: *mut c_void, boxes: &FfiScrollTi
         },
         update.task_generation,
         update.only_if_stale,
-        || update_associated_animations(timeline, update.host),
+        || {
+            let boundary_changed = previous_sample.is_some_and(|previous| {
+                let current = timeline.sample();
+                previous.current_time == current.current_time
+                    && is_at_timeline_boundary(Some(&previous)) != is_at_timeline_boundary(Some(&current))
+            });
+            update_associated_animations(timeline, update.host, boundary_changed);
+        },
     );
 }
 
@@ -203,7 +213,7 @@ fn host_source(timeline: &TimelineCell) -> (FfiScrollTimelineSource, bool) {
 
 /// Updates the current time of the scroll timeline `timeline` from where the render state lays out the boxes it
 /// follows, unless that leaves it as it was where `only_if_stale`, answering whether it updated it.
-fn update_current_time_from_layout(
+pub(crate) fn update_current_time_from_layout(
     timeline: &TimelineCell,
     only_if_stale: bool,
     host: &TimelineUpdateHost<'_>,
@@ -242,7 +252,7 @@ pub(crate) fn update_current_time(
     }
     let task_generation = document_clock(timeline.document()).task_generation;
     timeline.update_current_time(TimelineUpdate::Timestamp(timestamp), task_generation, false, || {
-        update_associated_animations(timeline, host);
+        update_associated_animations(timeline, host, false);
     })
 }
 
@@ -324,7 +334,7 @@ pub(crate) fn set_internal_time(
     let task_generation = document_clock(timeline.document()).task_generation;
     let host = TimelineUpdateHost { keep_alive, perform };
     timeline.set_internal_time(time, for_observation, task_generation, || {
-        update_associated_animations(timeline, &host);
+        update_associated_animations(timeline, &host, false);
     });
 }
 
@@ -464,42 +474,6 @@ pub extern "C" fn animations_document_animations_timeline_at(
     animations.timelines.get(index).map_or(std::ptr::null(), |timeline| {
         std::ptr::from_ref::<TimelineCell>(timeline)
     })
-}
-
-/// A new timeline associated with the host's `DOM::Document` `document`, as `description` describes it, which the
-/// document keeps alive.
-///
-/// # Safety
-/// The calculations of a view timeline's inset must be null or live style values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_create_timeline(
-    document: NonNull<c_void>,
-    description: &FfiTimelineDescription,
-) -> *const TimelineCell {
-    // SAFETY: Guaranteed by the caller.
-    let timeline = unsafe { super::ffi::timeline_of_description(document, description) };
-    associate_new_timeline(&timeline);
-    // NB: The document keeps the timeline alive.
-    std::ptr::from_ref::<TimelineCell>(&*timeline)
-}
-
-/// Sets the axis of the scroll timeline `timeline` to `axis`, the host's `ScrollAxis`, and the inset of a view
-/// timeline to `inset`, updating its current time through `host` where that changed either.
-///
-/// # Safety
-/// The calculations of `inset` must be null or live style values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_scroll_timeline_set_axis_and_inset(
-    timeline: &TimelineCell,
-    axis: u8,
-    inset: Option<&super::ffi::FfiViewTimelineInset>,
-    host: &FfiTimelineAnimationsHost,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let inset = inset.map(|inset| unsafe { inset.retained() });
-    if timeline.set_axis_and_inset(axis, inset) {
-        host.with(|host| update_current_time_from_layout(timeline, false, host));
-    }
 }
 
 /// Runs `run` with `context`, with the timelines associated with a document whose animations are `animations` that

@@ -21,7 +21,6 @@ bool code_point_has_general_category(u32 code_point, GeneralCategory general_cat
 
 bool code_point_has_letter_general_category(u32 code_point);
 bool code_point_has_mark_general_category(u32 code_point);
-bool code_point_has_number_general_category(u32 code_point);
 bool code_point_has_punctuation_general_category(u32 code_point);
 bool code_point_has_separator_general_category(u32 code_point);
 bool code_point_has_space_separator_general_category(u32 code_point);
@@ -35,6 +34,8 @@ bool code_point_has_emoji_property(u32 code_point);
 bool code_point_has_emoji_presentation_property(u32 code_point);
 bool code_point_has_emoji_modifier_base_property(u32 code_point);
 bool code_point_has_extended_pictographic_property(u32 code_point);
+bool code_point_has_regional_indicator_property(u32 code_point);
+bool code_point_has_variation_selector_property(u32 code_point);
 bool code_point_has_default_ignorable_code_point_property(u32 code_point);
 bool code_point_has_identifier_start_property(u32 code_point);
 bool code_point_has_identifier_continue_property(u32 code_point);
