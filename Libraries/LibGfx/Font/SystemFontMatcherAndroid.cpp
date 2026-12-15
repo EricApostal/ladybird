@@ -19,7 +19,7 @@ Optional<SystemFontMatch> match_family_style(StringView, u16, u16, u8)
     return {};
 }
 
-Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16, u8 slope, bool prefer_color_emoji)
+Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weight, u16, u8 slope, bool prefer_color_emoji)
 {
     if (code_point > 0x10FFFF || (code_point >= 0xD800 && code_point <= 0xDFFF))
         return {};
@@ -54,7 +54,13 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16, u8 s
     return SystemFontMatch { file.release_value() };
 }
 
-Optional<Utf16FlyString> resolve_generic_family(StringView, u16, u8)
+// The matcher of the platform answers for the font that the text is in, not for a family's own fallback list.
+bool code_point_match_depends_on_base_family()
+{
+    return false;
+}
+
+Optional<Utf16FlyString> resolve_family(StringView, u16, u8)
 {
     return {};
 }

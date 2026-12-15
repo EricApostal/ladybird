@@ -54,7 +54,7 @@ struct FirstWheelStepRouteForTesting {
     Optional<Web::UniqueNodeID> document_id;
 };
 
-enum class AsyncScrollOperationTracking : u8 {
+enum class AsyncScrollOperationTracking {
     No,
     Yes,
 };

@@ -8,7 +8,7 @@
 
 namespace Compositing::WebGL {
 
-enum class WebGLVersion : u8 {
+enum class WebGLVersion {
     WebGL1,
     WebGL2,
 };

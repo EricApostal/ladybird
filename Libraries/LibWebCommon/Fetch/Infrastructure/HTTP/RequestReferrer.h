@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <AK/Types.h>
 #include <AK/Variant.h>
 #include <LibURL/URL.h>
 
@@ -14,7 +13,7 @@ namespace Web::Fetch::Infrastructure {
 
 // https://fetch.spec.whatwg.org/#concept-request-referrer
 // A request has an associated referrer, which is "no-referrer", "client", or a URL.
-enum class RequestReferrer : u8 {
+enum class RequestReferrer {
     NoReferrer,
     Client,
 };

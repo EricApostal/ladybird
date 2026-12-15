@@ -106,7 +106,7 @@ class MimeType;
 
 namespace Web::ReferrerPolicy {
 
-enum class ReferrerPolicy : u8;
+enum class ReferrerPolicy;
 
 }
 

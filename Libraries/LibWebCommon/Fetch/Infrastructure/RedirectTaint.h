@@ -6,12 +6,10 @@
 
 #pragma once
 
-#include <AK/Types.h>
-
 namespace Web::Fetch::Infrastructure {
 
 // https://fetch.spec.whatwg.org/#response-redirect-taint
-enum class RedirectTaint : u8 {
+enum class RedirectTaint {
     SameOrigin,
     SameSite,
     CrossSite,
