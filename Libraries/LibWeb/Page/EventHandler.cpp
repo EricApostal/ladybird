@@ -3859,7 +3859,7 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
                         return EventResult::Handled;
                     // AD-HOC: A tap puts the caret where it lands, as a press of the mouse does.
                     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseDown);
-                    run_mousedown_default_actions(read, *document, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, pointer.modifiers, 1, false);
+                    run_mousedown_default_actions(read, *document, *mouse_target, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, pointer.modifiers, 1, false);
                 }
                 if (m_navigable->active_document() != document)
                     return EventResult::Handled;

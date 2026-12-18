@@ -279,6 +279,28 @@ endfunction()
 function(build_rust_binary)
     cmake_parse_arguments(PARSE_ARGV 0 ARG "WITHOUT_UNREACHED_CXX_SYMBOLS" "MANIFEST_PATH;CRATE_NAME;BINARY_NAME;OUTPUT_NAME;OUTPUT_PATH_VAR" "FEATURES;IMPORT_LIBRARIES")
 
+    # A binary the build runs has to run where the build does, so in a cross build it is made for the machine that is
+    # building, with that machine's compilers, whatever the build is for.
+    if (CMAKE_CROSSCOMPILING)
+        execute_process(COMMAND "${RUST_RUSTC}" -vV OUTPUT_VARIABLE rustc_version_info OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if (NOT rustc_version_info MATCHES "host: ([^\n\r]+)")
+            message(FATAL_ERROR "Cannot tell which machine ${RUST_RUSTC} runs on")
+        endif()
+        set(RUST_TARGET_TRIPLE "${CMAKE_MATCH_1}")
+        find_program(HOST_C_COMPILER NAMES cc clang gcc NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+        find_program(HOST_CXX_COMPILER NAMES c++ clang++ g++ NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+        find_program(HOST_AR NAMES ar llvm-ar NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+        set(CMAKE_C_COMPILER "${HOST_C_COMPILER}")
+        set(CMAKE_CXX_COMPILER "${HOST_CXX_COMPILER}")
+        set(CMAKE_AR "${HOST_AR}")
+        # What the flags of the target ask for, such as its CPU, is not what this machine is.
+        set(RUSTC_TARGET_FLAGS "-Dwarnings -Csymbol-mangling-version=v0")
+        set(RUSTC_TARGET_LTO_FLAGS "")
+        set(RUSTC_TARGET_PGO_FLAGS "")
+        set(CMAKE_OSX_SYSROOT "")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "")
+    endif()
+
     if (NOT ARG_OUTPUT_NAME)
         set(ARG_OUTPUT_NAME "${ARG_BINARY_NAME}")
     endif()

@@ -3433,8 +3433,7 @@ static JsonObject describe_form_field(Web::HTML::HTMLInputElement& input, Web::P
     add_attribute("label"sv, "aria-label"_utf16_fly_string);
     field.set("value"sv, input.value().to_utf8());
 
-    input.document().update_layout(Web::DOM::UpdateLayoutReason::ElementGetClientRects);
-    auto rect = page.enclosing_device_rect(input.bounding_client_rect_assuming_layout_clean());
+    auto rect = page.enclosing_device_rect(Web::Page::bounding_client_rect_of(input));
     JsonArray bounds;
     bounds.must_append(rect.x().value());
     bounds.must_append(rect.y().value());
@@ -3456,8 +3455,7 @@ static JsonArray describe_form(Web::HTML::HTMLInputElement& focused, Web::Page& 
         if (input.form() != form.ptr() || !takes_typed_text(input))
             return Web::TraversalDecision::Continue;
         if (&input != &focused) {
-            input.document().update_layout(Web::DOM::UpdateLayoutReason::ElementGetClientRects);
-            auto rect = input.bounding_client_rect_assuming_layout_clean();
+            auto rect = Web::Page::bounding_client_rect_of(input);
             if (rect.width() <= 0 || rect.height() <= 0)
                 return Web::TraversalDecision::Continue;
         }

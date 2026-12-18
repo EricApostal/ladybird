@@ -615,6 +615,9 @@ public:
     // AD-HOC: For the embedder's own Picture-in-Picture button.
     GC::Ptr<HTML::HTMLVideoElement> video_in_picture_in_picture();
     GC::Ptr<HTML::HTMLVideoElement> best_video_for_picture_in_picture();
+
+    // AD-HOC: Where an element is in its viewport, for the embedder's overlays. Brings layout up to date first.
+    WEB_API static CSSPixelRect bounding_client_rect_of(DOM::Element const&);
     void toggle_media_controls_state();
     void set_media_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
