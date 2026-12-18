@@ -53,7 +53,7 @@ namespace Web::CSS {
 // The @font-feature-values a resolution reads for a family, in the tree scope the request comes from.
 using FontFeatureValuesProvider = Function<FontFeatureValues const&(Utf16FlyString const&)>;
 
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
 [[nodiscard]] bool generic_font_uses_feature_values_for_family(ComputedFontCacheKey const&, Utf16FlyString const&);
 #endif
 

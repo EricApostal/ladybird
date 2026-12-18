@@ -472,7 +472,7 @@ void FontComputer::clear_computed_font_cache(Utf16FlyString const& family_name)
     bump_environment_generation();
     Vector<Gfx::FontCascadeList const*> invalidated_font_lists;
     m_font_cascade_memo->forget_matching(m_environment_generation, [&](auto const& key, [[maybe_unused]] auto const& font_list) {
-#ifdef AK_OS_MACOS
+#ifdef AK_OS_APPLE
         if (generic_font_uses_feature_values_for_family(key, family_name)) {
             invalidated_font_lists.append(font_list.ptr());
             return true;
