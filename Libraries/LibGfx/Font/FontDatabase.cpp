@@ -135,7 +135,15 @@ ErrorOr<Vector<String>> FontDatabase::font_paths()
         "/res/fonts"_string,
     } };
 
-#    elif defined(AK_OS_APPLE)
+#    elif defined(AK_OS_IOS)
+    // AD-HOC: iOS has no CTFontManagerCopyAvailableFontURLs; its fonts are in these.
+    return Vector<String> { {
+        "/System/Library/Fonts"_string,
+        "/Library/Fonts"_string,
+        TRY(String::formatted("{}/Library/Fonts"sv, Core::StandardPaths::home_directory())),
+    } };
+
+#    elif defined(AK_OS_MACOS)
     Vector<String> paths {
         "/System/Library/Fonts"_string,
         "/Library/Fonts"_string,
