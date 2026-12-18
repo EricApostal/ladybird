@@ -25,6 +25,7 @@
 #include <LibCore/Forward.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
+#include <LibGfx/Bitmap.h>
 #include <LibGfx/Cursor.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Palette.h>
@@ -116,6 +117,7 @@
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
 
 namespace Web {
@@ -259,7 +261,7 @@ public:
     EventResult handle_mouseleave();
     EventResult handle_mousecancel();
     void set_mouse_event_tracking_navigable(Badge<EventHandler>, HTML::LocalNavigable&);
-    bool select_word_for_dictionary_lookup(DevicePixelPoint);
+    Optional<WebView::DictionaryLookup> dictionary_lookup(Optional<DevicePixelPoint>);
     UniqueNodeID node_id_at_position(DevicePixelPoint);
     EventResult handle_mousewheel(DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision = Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase = Web::ScrollGesturePhase::None, bool async_scroll_performed_default_action = false, Optional<AsyncScrollOperation>* async_scroll_operation = nullptr);
 
@@ -297,6 +299,7 @@ public:
     // The popup of a WebExtension's toolbar button is browser UI, which script of the popup can always close, and
     // which the browser sizes to fit its content, as the page tells it.
     bool is_extension_popup() const { return m_extension_view_type == WebExtensions::ExtensionViewType::Popup; }
+    bool is_extension_sidebar() const { return m_extension_view_type == WebExtensions::ExtensionViewType::Sidebar; }
 
     // What the browser shows the page in, as the pages of an extension see it, the ID of the tab, if it is one, and the
     // ID of the window that it is in, or for a page in no tab, the window that it acts from, if there is one.
@@ -357,6 +360,9 @@ public:
     // How far the locked pointer moved with the mouse event that is handled now.
     CSSPixelPoint& locked_pointer_movement(Badge<HTML::EventLoop>) { return m_locked_pointer_movement; }
     CSSPixelPoint locked_pointer_movement() const { return m_locked_pointer_movement; }
+    // Whether the mouse event that is handled now is a click of the user that opens a link in a background tab.
+    bool& is_handling_background_tab_click(Badge<HTML::EventLoop>) { return m_is_handling_background_tab_click; }
+    bool is_handling_background_tab_click() const { return m_is_handling_background_tab_click; }
 
     Gfx::Cursor current_cursor() const { return m_cursor->current(); }
     PageCursor& cursor() { return *m_cursor; }
@@ -405,16 +411,18 @@ public:
     void did_request_file_picker(GC::Weak<HTML::HTMLInputElement> target, HTML::FileFilter const& accepted_file_types, HTML::AllowMultipleFiles);
     void file_picker_closed(Span<HTML::SelectedFile> selected_files);
 
-    bool did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items);
+    bool did_request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items);
     void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id);
     u64 select_dropdown_request_id() const { return m_select_dropdown_request_id; }
-    void close_select_dropdown_of(HTML::HTMLSelectElement const&);
+    void close_select_dropdown_of(HTML::HTMLElement const&);
     Vector<HTML::SelectItem> const& select_dropdown_items() const { return m_select_dropdown_items; }
+    CSSPixelRect last_select_dropdown_rect() const { return device_to_css_rect(m_last_select_dropdown_rect); }
 
-    using ClipboardRequest = GC::Ref<GC::Function<void(Vector<Clipboard::SystemClipboardItem>)>>;
+    // NB: The data is missing if the page may not read the system clipboard.
+    using ClipboardRequest = GC::Ref<GC::Function<void(Optional<Vector<Clipboard::SystemClipboardItem>>)>>;
     void request_clipboard_entries_for_paste(ClipboardRequest);
     void request_clipboard_entries(ClipboardRequest, HTML::CrossProcessId reading_document_id);
-    void retrieved_clipboard_entries(u64 request_id, Vector<Clipboard::SystemClipboardItem>);
+    void retrieved_clipboard_entries(u64 request_id, Optional<Vector<Clipboard::SystemClipboardItem>>);
 
     using SpellCheckRequest = GC::Ref<GC::Function<void(Vector<SpellingError>)>>;
     bool spell_checking_available() const { return m_spell_checking_available; }
@@ -435,6 +443,7 @@ public:
     bool is_translating() const { return m_translation_target_language.has_value(); }
     void did_translate(TranslatedUnit);
     void did_completely_load_document(DOM::Document&);
+    void start_document_translation(DOM::Document&);
     u64 allocate_translation_unit_id() { return m_next_translation_unit_id++; }
     // Sends the most urgent units of the page's documents, as many as may be in flight at once.
     void notify_translation_progress();
@@ -720,6 +729,7 @@ private:
     // a child navigable. Retain the interaction owner separately from focus to clear its non-DOM input state.
     GC::Weak<HTML::LocalNavigable> m_mouse_event_tracking_navigable;
     CSSPixelPoint m_locked_pointer_movement;
+    bool m_is_handling_background_tab_click { false };
     // The navigable whose event handler reported the hovered link or tooltip the client shows, while it shows one. Only
     // that handler ends the hover when its document is replaced; another navigable's replacement (an iframe the pointer
     // once passed through, e.g.) leaves the report standing.
@@ -799,6 +809,7 @@ private:
     PendingNonBlockingDialog m_pending_non_blocking_dialog { PendingNonBlockingDialog::None };
     GC::Weak<HTML::HTMLElement> m_pending_non_blocking_dialog_target;
     Vector<HTML::SelectItem> m_select_dropdown_items;
+    DevicePixelRect m_last_select_dropdown_rect;
     u64 m_select_dropdown_request_id { 0 };
     Optional<Utf16String> m_value_before_color_picker;
     Utf16String m_pending_date_picker_input_type;
@@ -1071,7 +1082,7 @@ public:
     virtual void page_did_middle_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
     virtual void page_did_enter_tooltip_area(ByteString const&) { }
     virtual void page_did_leave_tooltip_area() { }
-    virtual void page_did_change_favicon(HTML::CrossProcessId, Optional<URL::URL> const&, Gfx::Bitmap const&, HTML::FaviconChangeCause) { }
+    virtual void page_did_change_favicon(HTML::CrossProcessId, Optional<URL::URL> const&, Optional<Gfx::Bitmap const&>, HTML::FaviconChangeCause) { }
     virtual void page_did_change_media_session_state(Optional<MediaSession::MediaSessionState> const&) { }
     virtual void page_did_request_alert(Utf16String const&) { }
     virtual void page_did_request_before_unload(String const&) { }
@@ -1168,7 +1179,9 @@ public:
     using ExtensionResourceCallback = Function<void(Optional<ByteBuffer>, Vector<HTTP::Header>)>;
     // NB: The navigable of the Window that asks lets the browser decide which files of an extension it may load.
     // NB: The URL that redirected the request, if one did, keeps the request to what that URL's origin may load too.
-    virtual void request_extension_resource(URL::URL const&, StringView /* method */, Optional<HTML::CrossProcessId> /* client_document_id */, Optional<URL::URL> const& /* document_url */, Optional<URL::URL> const& /* url_that_redirected */, StringView /* web_request_type */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
+    // NB: A request that has the origin of its URL, unlike the Window that asks, may get more of the files, if the
+    //     browser lets a wrapper world of that Window have that origin.
+    virtual void request_extension_resource(URL::URL const&, StringView /* method */, Optional<HTML::CrossProcessId> /* client_document_id */, bool /* has_origin_of_url_unlike_client */, Optional<URL::URL> const& /* document_url */, Optional<URL::URL> const& /* url_that_redirected */, StringView /* web_request_type */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
     // Sends a request that a page of the WebExtension whose pages this process hosts, or the content scripts of the
     // extension with the UUID in a document, made through its API to the Hub, which answers it with
     // WebExtensions::deliver_response().
@@ -1183,7 +1196,7 @@ public:
     virtual void page_did_request_file_picker([[maybe_unused]] HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles) { }
     virtual void page_did_show_validation_message(HTML::CrossProcessId, CSSPixelPoint, Utf16String) { }
     virtual void page_did_close_select_dropdown() { }
-    virtual void page_did_request_select_dropdown([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::CSSPixelPoint content_position, [[maybe_unused]] Web::CSSPixels minimum_width, [[maybe_unused]] Web::CSSPixels item_font_size, [[maybe_unused]] Vector<Web::HTML::SelectItem> items) { }
+    virtual void page_did_request_select_dropdown([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::DevicePixelRect select_rect, [[maybe_unused]] Web::CSSPixels item_font_size, [[maybe_unused]] Vector<Web::HTML::SelectItem> items) { }
     virtual void page_did_request_geolocation_position([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_cancel_geolocation_position_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }

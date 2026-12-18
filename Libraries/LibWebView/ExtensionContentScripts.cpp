@@ -9,6 +9,8 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -16,6 +18,7 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/NavigationLoader.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -37,20 +40,48 @@ Optional<URL::URL> principal_url_of(CanonicalNavigable const& navigable, URL::Or
     return {};
 }
 
-// Whether the extensions may put anything into the document that the page hosts. Nothing goes into the documents of
-// private sessions, or into an error page or the PDF viewer, which are the browser's own.
-static bool may_put_content_into(WebContentPage const& page, CanonicalDocument const& document)
+// Whether the extension may put anything into the document that the page hosts. Nothing goes into the documents of
+// private sessions, unless the extension runs in them, or into an error page or the PDF viewer, which are the browser's
+// own.
+static bool may_put_content_into(Extension const& extension, WebContentPage const& page, CanonicalDocument const& document)
 {
-    return page.client().is_private() == IsPrivate::No && !document.is_the_browsers_own();
+    return extension.may_run_in(page.client().is_private()) && !document.is_the_browsers_own();
 }
 
-void add_to_population(WebContentPage& page, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation& population)
+static String fallback_origin(NavigationLoader const& loader, Web::HTML::DocumentInitialization const& document)
+{
+    auto const& url = document.creation_url;
+    if (url.scheme() == "blob"sv)
+        return loader.result().blob_content_script_origin;
+    auto is_blank = Web::HTML::url_matches_about_blank(url) || Web::HTML::url_matches_about_srcdoc(url);
+    if (url.scheme() == "data"sv || (document.origin.is_opaque() && is_blank)) {
+        auto const& creator = loader.creator_origin();
+        if (creator.has_value())
+            return creator->is_opaque() ? loader.creator_content_script_precursor() : creator->serialize();
+        return {};
+    }
+    if (is_blank)
+        return document.origin.serialize();
+    return {};
+}
+
+void add_to_population(WebContentPage& page, NavigationLoader const& loader, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation& population)
 {
     if (!population.document.has_value() || !populated_document || populated_document->id() != population.document->initialization.document_id)
         return;
     auto& document = *population.document;
-    if (!may_put_content_into(page, *populated_document))
+    if (populated_document->is_the_browsers_own())
         return;
+    auto& initialization = document.initialization;
+    auto fallback_url = fallback_origin(loader, initialization);
+    if (initialization.origin.is_opaque()) {
+        auto const& url = initialization.creation_url;
+        if (has_flag(initialization.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin) && url.scheme().is_one_of("http"sv, "https"sv))
+            populated_document->set_content_script_precursor(url.origin().serialize());
+        else
+            populated_document->set_content_script_precursor(fallback_url);
+    }
+
     auto const& extensions = Application::extension_registry().extensions();
     if (extensions.is_empty())
         return;
@@ -58,11 +89,15 @@ void add_to_population(WebContentPage& page, CanonicalDocument* populated_docume
     if (!navigable.has_value())
         return;
 
-    auto& initialization = document.initialization;
     auto principal_url = principal_url_of(*navigable, initialization.origin);
+    if (!navigable->parent() && Web::HTML::url_matches_about_blank(initialization.creation_url)
+        && !initialization.origin.is_opaque() && loader.creator_origin() == initialization.origin)
+        principal_url = URL::Parser::basic_parse(initialization.origin.serialize());
     HashTable<u64> extensions_with_content_scripts;
     for (auto const& extension : extensions) {
-        if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, !navigable->parent()); scripts.has_value()) {
+        if (!may_put_content_into(*extension, page, *populated_document))
+            continue;
+        if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, fallback_url, !navigable->parent(), page.client().is_private()); scripts.has_value()) {
             initialization.content_scripts.append(scripts.release_value());
             extensions_with_content_scripts.set(extension->load_serial());
         }
@@ -98,7 +133,7 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
 
 bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNavigable const& navigable, CanonicalDocument const& document)
 {
-    if (!may_put_content_into(page, document))
+    if (!may_put_content_into(extension, page, document))
         return false;
     if (auto injected = injected_documents().get(document.id()); injected.has_value() && injected->contains(extension.load_serial()))
         return true;
@@ -113,11 +148,11 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
     return extension.content_scripts_run_in_document(document.creation_url(), principal_url_of(navigable, document.origin()), !navigable.parent());
 }
 
-// Calls the callback for each navigable with an active document that a page of a process that is not private hosts.
+// Calls the callback for each navigable with an active document that a page hosts.
 static void for_each_hosted_navigable(Function<void(WebContentPage&, CanonicalNavigable const&)> const& callback)
 {
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        if (!client.is_open() || client.is_private() == IsPrivate::Yes)
+        if (!client.is_open())
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
             // NB: A page that is not open never answers, and one that closed has no traversable.
@@ -257,7 +292,7 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
         if (!is_named && !action.all_frames)
             return;
         auto const& document = navigable.active_document();
-        auto may_inject = may_put_content_into(page, document) && extension.may_inject_into(document.creation_url(), principal_url_of(navigable, document.origin()), action.match_about_blank, tab_id);
+        auto may_inject = may_put_content_into(extension, page, document) && extension.may_inject_into(document.creation_url(), principal_url_of(navigable, document.origin()), action.match_about_blank, tab_id);
         if (is_named) {
             found_frame_ids.set(navigable.extension_frame_id());
             may_inject_into_named_frames &= may_inject;
@@ -315,7 +350,7 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
                                                                   : Web::WebExtensions::ContentInjectionKind::RemoveStyleSheet,
         .extension_uuid = extension.uuid(),
         .extension_load_serial = extension.load_serial(),
-        .api_bootstrap_json = extension.api_bootstrap_json(),
+        .api_bootstrap_json = extension.api_bootstrap_json(tab->is_private()),
         .files = action.files,
         .run_at = action.run_at,
         .is_user_style_sheet = action.is_user_style_sheet,

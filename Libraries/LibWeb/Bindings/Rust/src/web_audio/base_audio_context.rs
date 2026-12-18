@@ -36,6 +36,7 @@ use super::audio_context::AudioContext;
 use super::audio_destination_node::AudioDestinationNode;
 use super::audio_listener::AudioListener;
 use super::audio_node::AnyAudioNode;
+use super::audio_worklet::AudioWorklet;
 #[cfg(web_idl_bindings)]
 use super::biquad_filter_node::{BiquadFilterNode, BiquadFilterOptions};
 #[cfg(web_idl_bindings)]
@@ -68,16 +69,16 @@ use super::wave_shaper_node::{WaveShaperNode, WaveShaperOptions};
 use crate::bindings::callback::CallbackFunction;
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::EmptyDictionary;
-use crate::bindings::conversions::{CppInterface, ToJs};
+use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, Wrapped, cell_into_abi};
 use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
-use crate::css::css_rule::wrap_cpp_cell;
+use crate::dom::event::Event;
 use crate::html::exception_reporting::report_the_exception;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,7 +110,7 @@ pub(crate) struct BaseAudioContext {
     rendering_thread_state: Cell<AudioContextState>,
     media_element_event_task_source: MediaElementTaskSource,
     document_observer: GcRefCell<Option<CppCell>>,
-    audio_worklet: GcRefCell<Option<CppCell>>,
+    audio_worklet: Cell<Option<Ref<AudioWorklet>>>,
     control_message_queue: Arc<ControlMessageQueue>,
     playing_sources: GcRefCell<Vec<(u64, AnyAudioNode)>>,
     script_processor_nodes: RefCell<Vec<GcWeak<EmbedderCell<Wrapped<ScriptProcessorNode>>>>>,
@@ -186,7 +187,6 @@ unsafe extern "C" {
     fn web_audio_context_global_settings_object(global: *mut c_void) -> *mut c_void;
     fn web_audio_context_document_is_fully_active(global: *mut c_void) -> bool;
     fn web_audio_context_navigable_is_destroyed(global: *mut c_void) -> bool;
-    fn web_audio_context_get_worklet(cell: *mut c_void) -> *mut c_void;
 }
 
 impl BaseAudioContext {
@@ -220,7 +220,7 @@ impl BaseAudioContext {
                 NonNull::new(unsafe { web_audio_context_create_task_source() }).unwrap(),
             ),
             document_observer: GcRefCell::new(None),
-            audio_worklet: GcRefCell::new(None),
+            audio_worklet: Cell::new(None),
             control_message_queue: Arc::new(ControlMessageQueue::default()),
             playing_sources: GcRefCell::new(Vec::new()),
             script_processor_nodes: RefCell::new(Vec::new()),
@@ -363,7 +363,7 @@ impl BaseAudioContext {
                 continue;
             };
             self.queue_a_media_element_task(vm, node, |_, node| {
-                node.event_target().dispatch_event(&CppEvent::create(
+                node.event_target().dispatch_event(Event::create(
                     node.context_value().realm(),
                     "ended",
                     false,
@@ -396,21 +396,21 @@ impl BaseAudioContext {
 
     pub(crate) fn dispatch_statechange(&self) {
         self.event_target
-            .dispatch_event(&CppEvent::create(self.realm(), "statechange", false, false, false));
+            .dispatch_event(Event::create(self.realm(), "statechange", false, false, false));
     }
 
-    pub(crate) fn audio_worklet_cell(&self, vm: &Vm) -> CppCell {
-        if self.audio_worklet.borrow().is_none() {
-            let worklet = unsafe { CppCell::from_raw(web_audio_context_get_worklet(self.this().as_abi())) };
-            *self.audio_worklet.borrow_mut(vm) = Some(worklet);
+    pub(super) fn audio_worklet_value(&self, vm: &Vm) -> Ref<AudioWorklet> {
+        if let Some(worklet) = self.audio_worklet.get() {
+            return worklet;
         }
-        self.audio_worklet.borrow().as_ref().unwrap().clone()
+        let worklet = AudioWorklet::create(vm, self.this());
+        self.audio_worklet.set(Some(worklet));
+        worklet
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet
-    pub(crate) fn audio_worklet(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-        let worklet = self.audio_worklet_cell(cx.vm());
-        Ok(wrap_cpp_cell(cx, &worklet))
+    pub(crate) fn audio_worklet(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioWorklet>> {
+        Ok(self.audio_worklet_value(cx.vm()))
     }
 
     pub(crate) fn add_audio_worklet_pipe(&self, pipe: Arc<AudioWorkletPipe>) {
@@ -750,16 +750,6 @@ impl AnyBaseAudioContext {
         }
         unreachable!("C++ holds a context cell")
     }
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_rust_audio_context_sample_rate(cell: &InterfaceCell) -> f32 {
-    AnyBaseAudioContext::from_abi(cell).sample_rate_value()
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_rust_audio_context_global(cell: &InterfaceCell) -> *mut c_void {
-    AnyBaseAudioContext::from_abi(cell).global_object.as_ptr()
 }
 
 // Called when the associated document is destroyed or otherwise stops being fully active, so rendering resources

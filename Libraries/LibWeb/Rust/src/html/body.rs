@@ -82,12 +82,11 @@ pub(crate) fn attribute_change_steps(
     }
     if WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
-        let local_name = BorrowedString::of(name.local_name());
         event_handlers::element_event_handler_attribute_changed(
             main_thread,
             element,
             event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
-            &local_name,
+            name.local_name().raw_identity(),
             value,
         );
     }
@@ -95,7 +94,7 @@ pub(crate) fn attribute_change_steps(
 
 /// What `read` reads of the value of the attribute of `element` whose namespace and local name are those of `name`,
 /// the attribute that changed, or none where the element has no such attribute any more.
-pub(super) fn changed_attribute_value<R>(
+pub(crate) fn changed_attribute_value<R>(
     main_thread: &MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
@@ -127,20 +126,12 @@ pub enum DocumentBodyColor {
 impl DocumentBodyColor {
     /// The name of the content attribute of the body element that the member reflects, and its raw word.
     fn content_attribute(self) -> (&'static str, usize) {
-        const fn short_string(name: &str) -> usize {
-            ak::utf16_short_string_raw(name).expect("the names of the color attributes of a body element are short")
-        }
-        const TEXT: usize = short_string("text");
-        const LINK: usize = short_string("link");
-        const VLINK: usize = short_string("vlink");
-        const ALINK: usize = short_string("alink");
-        const BGCOLOR: usize = short_string("bgcolor");
         match self {
-            Self::Fg => ("text", TEXT),
-            Self::Link => ("link", LINK),
-            Self::Vlink => ("vlink", VLINK),
-            Self::Alink => ("alink", ALINK),
-            Self::Bg => ("bgcolor", BGCOLOR),
+            Self::Fg => ("text", ak::fly_string_raw!("text")),
+            Self::Link => ("link", ak::fly_string_raw!("link")),
+            Self::Vlink => ("vlink", ak::fly_string_raw!("vlink")),
+            Self::Alink => ("alink", ak::fly_string_raw!("alink")),
+            Self::Bg => ("bgcolor", ak::fly_string_raw!("bgcolor")),
         }
     }
 }

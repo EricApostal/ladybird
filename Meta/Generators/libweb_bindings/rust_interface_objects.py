@@ -308,14 +308,9 @@ fn initialize_{name}_constructor(vm: &Vm, _realm: Gc<Realm>, object: Gc<Object>)
             return
 
         out.write(f"fn initialize_{name}_prototype(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{\n")
-        if interface.name == "DOMException":
-            # https://webidl.spec.whatwg.org/#es-DOMException-specialness
-            # Object.getPrototypeOf(DOMException.prototype) === Error.prototype
-            out.write("    object.set_prototype(vm, Some(realm.intrinsics().error_prototype(vm)));\n")
-        else:
-            out.write(
-                f"    set_interface_prototype_object_prototype(vm, realm, object, {self.interface_name_of(interface.parent_name)});\n"
-            )
+        out.write(
+            f"    set_interface_prototype_object_prototype(vm, realm, object, {self.interface_name_of(interface.parent_name)});\n"
+        )
         if interface_supports_named_properties(interface):
             out.write(f"    object.set_prototype(vm, Some(named_properties_object(vm, realm, {id})));\n")
         if "Global" not in interface.extended_attributes:
@@ -493,6 +488,8 @@ static {constant}_LEGACY_FACTORY_FUNCTION: LegacyFactoryFunctionDefinition = Leg
             function = self.unforgeable_members_function(interface)
             if function is not None:
                 unforgeable = f"Some({function})"
+        elif has_unforgeable_members(interface):
+            unforgeable = f"Some({self.module_of(interface)}::define_unforgeable_attributes)"
         out.write(
             f"""
 static {constant}_METADATA: InterfaceObjectMetadata = InterfaceObjectMetadata {{
@@ -734,7 +731,8 @@ WRAPPER_CLASSES_IMPORTS = """    use core::ffi::c_void;
         JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_IS_HTMLDDA,
         JS_HOST_CLASS_IS_PLATFORM_OBJECT, JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
         JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE,
-        JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT, JSHostClass,
+        JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT,
+        JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSHostClass,
     };
     use libweb_rust::dom::bindings::HookException;
 
@@ -751,7 +749,6 @@ WRAPPER_CLASSES_IMPORTS = """    use core::ffi::c_void;
 # named_and_indexed_properties.legacy_platform_object_function_signature().
 CPP_SPECIAL_OPERATION_RUST_SIGNATURES = {
     "wrappable_item": "(wrappable: *mut c_void, index: u32) -> *mut c_void",
-    "wrappable_named_item": "(wrappable: *mut c_void, name: usize) -> *mut c_void",
     "wrappable_set_value_of_new_indexed_property": (
         "(wrappable: *mut c_void, index: u32, value: *mut c_void, exception: *mut HookException) -> bool"
     ),

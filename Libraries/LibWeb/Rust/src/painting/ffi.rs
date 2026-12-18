@@ -7,7 +7,7 @@
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
-use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge};
+use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
 use crate::layout::script_entries::FfiCaretPosition;
 use crate::layout::svg_formatting_context;
 use crate::layout::used_values::FfiCssPixelPoint;
@@ -23,9 +23,14 @@ use std::ffi::c_void;
 mod main_thread_entries;
 
 pub(crate) use main_thread_entries::{
-    MainThreadFfiEntry, all_point_hits, caret_at_point, hit_caret_position, layout_row_paintable_maximum_scroll_offset,
-    layout_row_paintable_minimum_scroll_offset, layout_row_paintable_wheel_scrollable_axes, main_visual_context_tree,
-    render_state_is_scroll_snap_container, render_state_sticky_device_offset, take_recording_traces, topmost_point_hit,
+    MainThreadFfiEntry, all_point_hits, caret_at_point,
+    first_wheel_scrollable_box_along_axis_in_containing_block_chain, hit_caret_position,
+    layout_row_paintable_maximum_scroll_offset, layout_row_paintable_minimum_scroll_offset,
+    layout_row_paintable_wheel_scrollable_axes, layout_row_scroll_snapport_rect, main_visual_context_tree,
+    render_state_box_ending_scroll_chain, render_state_first_wheel_scrollable_box_in_containing_block_chain,
+    render_state_is_scroll_snap_container, render_state_sticky_device_offset,
+    render_state_translations_snap_to_device_pixels, select_resnap_destination, select_snap_destination,
+    take_recording_traces, topmost_point_hit,
 };
 
 crate::render_state::held_node_entries!();
@@ -42,33 +47,14 @@ pub(crate) fn read_arena<A, R>(
     host.ask(wait, |state| answer(state.arena_mut(), args))
 }
 
-/// Clears the committed box of `layout_node` and tells the document's chrome state, at once or
-/// once the change that clears it is over.
-pub(crate) fn paintable_cleared_from_node(
-    host_calls: crate::layout::tree_mutation::HostCalls<'_>,
-    arena: &mut LayoutNodeArena,
-    layout_node: NodeSlotId,
-) {
+/// Clears the committed box of `layout_node` and invalidates the ancestors that held it.
+pub(crate) fn paintable_cleared_from_node(arena: &mut LayoutNodeArena, layout_node: NodeSlotId) {
     // NB: A box can stay in the tree after it gives up its committed box, until its parent's rebuild frees it, and a
     //     layout before that keeps the fragments of its ancestors that hold it.
     if arena.slot_is_live(layout_node) {
         arena.invalidate_committed_geometry_of_ancestors(layout_node);
     }
-    paintable_cleared_from_node_leaving_ancestors(host_calls, arena, layout_node);
-}
-
-/// As [`paintable_cleared_from_node`], for a box whose ancestors the build that takes it out of the tree invalidates as
-/// far as its leaving changes them.
-pub(crate) fn paintable_cleared_from_node_leaving_ancestors(
-    host_calls: crate::layout::tree_mutation::HostCalls<'_>,
-    arena: &mut LayoutNodeArena,
-    layout_node: NodeSlotId,
-) {
-    arena.clear_committed_fragment_link(layout_node);
-    if let Some(reset) = arena.prepare_paintable_row_cleared_reset(layout_node) {
-        host_calls.paintable_row_reset(reset);
-        arena.paintable_row_cleared(reset);
-    }
+    arena.clear_committed_box(layout_node);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,12 +117,6 @@ pub extern "C" fn render_state_has_paintable_row(host: &DocumentHost, slot: Node
     read_arena(host, node_read(), slot, |arena, slot| {
         arena.paintable_rows().paintable_row_is_populated(slot)
     })
-}
-
-#[repr(C)]
-pub struct FfiPhysicalOverflowDirections {
-    pub horizontal_axis_is_positive: bool,
-    pub vertical_axis_is_positive: bool,
 }
 
 /// # Safety
@@ -318,20 +298,15 @@ pub(crate) fn committed_transform_reference_box(rows: &impl PaintRead, slot: Nod
     ))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_physical_overflow_directions(
+pub(crate) fn physical_overflow_directions(
     host: &DocumentHost,
     paintable: NodeSlotId,
-) -> FfiPhysicalOverflowDirections {
+) -> crate::painting::scrollable_overflow::PhysicalOverflowDirections {
     read_arena(host, node_read(), paintable, |arena, paintable| {
-        let directions = if arena.paintable_row_is_populated(paintable) {
+        if arena.paintable_row_is_populated(paintable) {
             crate::painting::scrollable_overflow::physical_overflow_directions(arena, paintable)
         } else {
             crate::painting::scrollable_overflow::PhysicalOverflowDirections::default()
-        };
-        FfiPhysicalOverflowDirections {
-            horizontal_axis_is_positive: directions.horizontal_axis_is_positive,
-            vertical_axis_is_positive: directions.vertical_axis_is_positive,
         }
     })
 }
@@ -384,6 +359,7 @@ pub enum FfiFlightBlocker {
     ViewTransition,
     /// Scroll-state container queries read the scroll state the update snapshots after layout.
     ScrollStateContainer,
+    SizeDependentStartingStyle,
     /// An element's `content-visibility: auto` is determined after layout, and styles it again.
     ContentVisibilityAuto,
     /// A scroll-driven timeline takes its time from the layout of the update it is stale in.
@@ -506,47 +482,8 @@ pub extern "C" fn render_state_inline_paintable_first_piece_position(
     };
 }
 
-/// The DOM offsets a line renders of a DOM text.
-#[repr(C)]
-pub struct FfiVisualLine {
-    pub start_offset: usize,
-    pub end_offset: usize,
-}
-
-/// Pushes the lines that hold rendered text of the DOM text whose layout node is `primary`, in DOM order.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_text_visual_lines(
-    host: &DocumentHost,
-    primary: NodeSlotId,
-    context: *mut c_void,
-    push: unsafe extern "C" fn(*mut c_void, FfiVisualLine),
-) {
-    let lines = {
-        read_arena(host, node_read(), primary, |arena, primary| {
-            InlineCursor::new(&arena.paintable_rows()).lines_of_text(primary)
-        })
-    };
-    for line in lines.into_iter().filter(|line| line.has_fragments) {
-        // SAFETY: The consumer copies the POD line synchronously.
-        unsafe {
-            push(
-                context,
-                FfiVisualLine {
-                    start_offset: line.start_offset,
-                    end_offset: line.end_offset,
-                },
-            );
-        }
-    }
-}
-
 /// Whether a line holds rendered text of the DOM text whose layout node is `primary`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_rendered_text(host: &DocumentHost, primary: NodeSlotId) -> bool {
+pub(crate) fn render_state_text_has_rendered_text(host: &DocumentHost, primary: NodeSlotId) -> bool {
     read_arena(host, node_read(), primary, |arena, primary| {
         InlineCursor::new(&arena.paintable_rows())
             .lines_of_text(primary)
@@ -592,6 +529,27 @@ pub(crate) fn render_state_text_rendered_edge_line(
     read_arena(host, node_read(), (primary, end), |arena, (primary, end)| {
         FfiInlineLine::of(InlineCursor::new(&arena.paintable_rows()).rendered_text_edge_line(primary, end))
     })
+}
+
+pub(crate) fn render_state_opposite_run(
+    host: &DocumentHost,
+    text: NodeSlotId,
+    offset: usize,
+    downstream: bool,
+    rtl: bool,
+    forward: bool,
+) -> Option<OppositeRun> {
+    let args = (text, offset, downstream, rtl, forward);
+    read_arena(
+        host,
+        node_read(),
+        args,
+        |arena, (text, offset, downstream, rtl, forward)| {
+            let rows = arena.paintable_rows();
+            let cursor = InlineCursor::new(&rows);
+            cursor.opposite_run(cursor.line_of(text, offset, downstream)?, offset, rtl, forward)
+        },
+    )
 }
 
 /// The caret position one grapheme right of (`forward`) or left of `offset` in the DOM text whose layout node is

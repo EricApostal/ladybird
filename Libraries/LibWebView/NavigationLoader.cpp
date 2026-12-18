@@ -237,6 +237,16 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
         m_source_origin = source->client_context->origin;
     else if (m_request.source_snapshot_params.fetch_client.has_value())
         m_source_origin = m_request.history_entry.document_state.initiator_origin;
+    // NB: A traversal's source is the document that started the traversal, or the one it leaves, so only the source
+    //     that has the entry's initiator origin tells what stands for that origin when it is opaque.
+    m_creator_origin = m_request.history_entry.document_state.initiator_origin;
+    if (m_creator_origin.has_value() && m_creator_origin->is_opaque()) {
+        auto& precursor = entry.document_state->initiator_content_script_precursor;
+        if (source.has_value() && source->client_context->origin.is_same_origin(*m_creator_origin))
+            precursor = CanonicalDocumentState::InitiatorContentScriptPrecursor { *m_creator_origin, source->content_script_precursor };
+        if (precursor.has_value() && precursor->initiator_origin.is_same_origin(*m_creator_origin))
+            m_creator_content_script_precursor = precursor->precursor;
+    }
     m_population_completion_steps = move(completion_steps);
     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, source, allow_POST, may_read_local_file, started_in_browser_ui, entry.document_state->held_extension_uuid, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {
         if (weak_this)
@@ -308,6 +318,14 @@ void NavigationLoader::process_navigation_response()
     //        false,
     //      then:
     if (auto const* error = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsNullOrError>()) {
+        // INTEROP: A top-level navigation whose request the embedder canceled ends without a document, as one to a 204
+        //          response does: the tab keeps its document, and its location shows that document's URL again. A
+        //          frame still gets the error page, whose load event the container's page may wait for.
+        if (m_result->was_canceled_by_embedder && m_navigable->is_top_level_traversable()) {
+            report_navigation_failed(m_result->failed_url.value_or(m_request.history_entry.url));
+            complete_population(m_population_page);
+            return;
+        }
         populate_document(Web::HTML::NavigationErrorPage {
                               .failed_url = m_result->failed_url.value_or(m_request.history_entry.url),
                               .message = error->value_or("Unknown error"_utf16),
@@ -564,6 +582,10 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
         return;
     }
     auto placed = placed_or_error.release_value();
+    // The RequestServer keeps a connection pool per client. Keep the one that fetched the top-level
+    // document alive so the next navigation in this tab can reuse its connections.
+    if (placed.document->is_top_level() && m_response_body_client && m_response_body_client->sites().has_value())
+        placed.document->set_navigation_client(m_response_body_client);
     if (placed.document->is_top_level() && !m_inline_document_params.has_value() && m_result->history_entry_updates.url.has_value()) {
         auto const& response = m_result->navigation_params.get<NavigationParams>().response;
         placed.document->set_favicon_redirect_sources(favicon_redirect_sources(m_requested_url, response->url_list()));

@@ -244,6 +244,7 @@ type Setting = (&'static str, &'static str);
 /// The values that extensions gave the settings they may control, which last while each extension stays loaded.
 #[derive(Default)]
 struct ControlledSettings {
+    new_tab_page: Option<(String, String)>,
     /// The loaded extensions, by ID, in the order that they loaded: as other browsers do, the one that loaded last
     /// controls a setting that several extensions set.
     load_order: Vec<String>,
@@ -287,6 +288,9 @@ thread_local! {
 
 /// The value of a setting that an extension may control: that of the extension that controls it, if any.
 fn controllable_value(namespace: &str, name: &str) -> Option<Value> {
+    if (namespace, name) == ("browserSettings", "newTabPageOverride") {
+        return CONTROLLED.with_borrow(|settings| settings.new_tab_page.as_ref().map(|(page, _)| json!(page)));
+    }
     if let Some(value) = CONTROLLED.with_borrow(|controlled| controlled.winner(namespace, name).map(|(_, value)| value))
     {
         return Some(value);
@@ -315,9 +319,37 @@ pub fn did_unload(extension_id: &str) {
     });
 }
 
+/// Forgets the values that the extension with the ID gave settings it may no longer control with its permissions.
+pub fn permissions_did_change(extension_id: &str, permissions: &Permissions) {
+    CONTROLLED.with_borrow_mut(|controlled| {
+        controlled.values.retain(|(id, namespace, _, _)| {
+            id != extension_id
+                || NAMESPACES
+                    .iter()
+                    .any(|(name, permission, _)| name == namespace && permissions.has(permission))
+        });
+    });
+}
+
+pub fn update_new_tab_page(page: String, owner: String) -> bool {
+    CONTROLLED.with_borrow_mut(|settings| {
+        let next = (page, owner);
+        let changed = settings.new_tab_page.as_ref().is_some_and(|previous| previous != &next);
+        settings.new_tab_page = Some(next);
+        changed
+    })
+}
+
 /// How far the extension with the ID controls the setting.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/types/BrowserSetting/get
 fn level_of_control(extension_id: &str, namespace: &str, name: &str) -> &'static str {
+    if (namespace, name) == ("browserSettings", "newTabPageOverride") {
+        return CONTROLLED.with_borrow(|settings| match &settings.new_tab_page {
+            Some((_, owner)) if owner == extension_id => "controlled_by_this_extension",
+            Some((_, owner)) if !owner.is_empty() => "controlled_by_other_extensions",
+            _ => "not_controllable",
+        });
+    }
     if !CONTROLLABLE.iter().any(|(setting, _)| *setting == (namespace, name)) {
         return "not_controllable";
     }
@@ -514,6 +546,14 @@ mod tests {
         );
         did_unload("second");
         assert!(!network_prediction_enabled());
+        permissions_did_change("first", &privacy);
+        assert!(!network_prediction_enabled());
+        permissions_did_change("first", &permissions(&["browserSettings"]));
+        assert!(network_prediction_enabled());
+        assert_eq!(
+            call("first", "set", "networkPredictionEnabled", json!({ "value": false })),
+            Ok(json!(true))
+        );
         assert!(
             call(
                 "first",

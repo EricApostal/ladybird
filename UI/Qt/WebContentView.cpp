@@ -46,6 +46,7 @@
 #include <UI/Qt/ScreenshotViewer.h>
 #include <UI/Qt/WebCompatReportReview.h>
 #ifdef AK_OS_MACOS
+#    include <Carbon/Carbon.h>
 #    include <UI/Qt/MacWindow.h>
 #endif
 #include <UI/Qt/InputMethodUtils.h>
@@ -64,6 +65,10 @@
 #    include "WebContentViewAccessibility.h"
 #else
 #    include "AccessibilityInterface.h"
+#endif
+
+#if defined(AK_OS_WINDOWS)
+#    include <UI/Qt/TouchpadGesturesWindows.h>
 #endif
 
 #include <QAction>
@@ -99,9 +104,11 @@
 #include <QWheelEvent>
 #include <QWindow>
 
-#if __has_include(<QtGui/private/qkeymapper_p.h>)
+#if defined(AK_OS_MACOS) && __has_include(<QtGui/private/qkeymapper_p.h>)
 #    define LADYBIRD_QT_HAS_KEY_MAPPER
 #    include <QtGui/private/qkeymapper_p.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
 #endif
 
 template<>
@@ -225,6 +232,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     m_accessibility_manager = make<WebView::AccessibilityTreeManager>();
 
 #if defined(Q_OS_MACOS)
+    if (QGuiApplication::platformName() == "cocoa")
+        createWinId();
     install_accessibility(this);
 #else
     static bool accessibility_factory_installed = false;
@@ -273,8 +282,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             return;
         }
         m_accessibility_whole_tree_pending = false;
+#if defined(Q_OS_MACOS)
+        auto changes = text_control_changes(*m_accessibility_manager, nodes.value());
+#endif
         m_accessibility_manager->update_tree(nodes.release_value(), sequence);
         did_update_accessibility_tree({});
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_tree_changed = [this](u64 base_sequence, u64 sequence, auto const& encoded_delta) {
@@ -282,6 +297,11 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (m_accessibility_whole_tree_pending)
             return;
         auto delta = encoded_delta.decode();
+#if defined(Q_OS_MACOS)
+        Vector<TextControlChange> changes;
+        if (!delta.is_error())
+            changes = text_control_changes(*m_accessibility_manager, delta.value().changed_nodes);
+#endif
         auto removed_ids = delta.is_error() ? Optional<Vector<i64>> {} : m_accessibility_manager->apply_delta(delta.value(), base_sequence, sequence);
         if (!removed_ids.has_value()) {
             // A change to a tree this view doesn't hold (one it dropped while it didn't display the tab, e.g.), or one
@@ -294,6 +314,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         announce_accessibility_objects_arriving();
 #endif
         did_update_accessibility_tree(removed_ids.release_value());
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_focus_changed = [this](i64 node_id) {
@@ -435,10 +458,22 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+        if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
+            if (!m_data_list_popup) {
+                m_data_list_popup = new DataListPopup(this);
+                m_data_list_popup->on_closed = [this](u64 id, Optional<u32> const& choice) {
+                    select_dropdown_closed(id, choice);
+                };
+            }
+            auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
+            auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
+            m_data_list_popup->open(request_id, QRectF(position, size).toAlignedRect(), items);
+            return;
+        }
         // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
         //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, request_id, content_position, minimum_width, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
+        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
             // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
             //     has closed since. The page hears that the request closed without a choice, as it can be another
             //     select's.
@@ -452,13 +487,18 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
             if (m_select_dropdown->parentWidget() != this->window())
                 m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            m_select_dropdown->open(request_id, map_point_to_global_position(content_position), minimum_width, item_font_size, items);
+            auto top_left = map_point_to_global_position(select_rect.top_left());
+            auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
+            auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
+            m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
         });
     };
 
     // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
     //     that comes after it is for a menu of its own, not new options for the menu it closes.
     on_close_select_dropdown = [this] {
+        if (m_data_list_popup)
+            m_data_list_popup->close_without_reporting();
         ++m_select_dropdown_closes_queued;
         QTimer::singleShot(0, m_select_dropdown, [this] {
             --m_select_dropdown_closes_queued;
@@ -555,10 +595,40 @@ Web::UIEvents::KeyModifier get_modifiers_from_qt_keyboard_modifiers(Qt::Keyboard
     return result;
 }
 
-static Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent const& event)
+static bool is_keypad_key(QKeyEvent const& event)
+{
+#ifdef AK_OS_MACOS
+    // AppKit also sets the numeric-pad flag on the standalone arrow keys.
+    static constexpr auto keypad_keys = to_array<u32>({
+        kVK_ANSI_Keypad0,
+        kVK_ANSI_Keypad1,
+        kVK_ANSI_Keypad2,
+        kVK_ANSI_Keypad3,
+        kVK_ANSI_Keypad4,
+        kVK_ANSI_Keypad5,
+        kVK_ANSI_Keypad6,
+        kVK_ANSI_Keypad7,
+        kVK_ANSI_Keypad8,
+        kVK_ANSI_Keypad9,
+        kVK_ANSI_KeypadPlus,
+        kVK_ANSI_KeypadMinus,
+        kVK_ANSI_KeypadMultiply,
+        kVK_ANSI_KeypadDivide,
+        kVK_ANSI_KeypadEquals,
+        kVK_ANSI_KeypadDecimal,
+        kVK_JIS_KeypadComma,
+        kVK_ANSI_KeypadEnter,
+    });
+    return keypad_keys.contains_slow(event.nativeVirtualKey());
+#else
+    return event.modifiers().testFlag(Qt::KeypadModifier);
+#endif
+}
+
+Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent const& event)
 {
     auto modifiers = get_modifiers_from_qt_keyboard_modifiers(event.modifiers());
-    if (event.modifiers().testFlag(Qt::KeypadModifier))
+    if (is_keypad_key(event))
         modifiers |= Web::UIEvents::KeyModifier::Mod_Keypad;
     return modifiers;
 }
@@ -889,6 +959,18 @@ QVariant WebContentView::inputMethodQuery(Qt::InputMethodQuery query) const
     if (auto result = input_method_query_for_state(input_method_state(), query, device_pixel_ratio()); result.isValid())
         return result;
     return WebContentViewBase::inputMethodQuery(query);
+}
+
+void WebContentView::enterEvent(QEnterEvent* event)
+{
+    WebContentViewBase::enterEvent(event);
+    // A pointer that enters a child, such as an overlay covering the page, enters this view too.
+    if (childAt(event->position().toPoint()))
+        return;
+    // Synthesize a move event when the content is entered so that the window being focused on macOS triggers a hover
+    // change.
+    QMouseEvent move_event { QEvent::MouseMove, event->position(), event->globalPosition(), Qt::NoButton, QGuiApplication::mouseButtons(), QGuiApplication::keyboardModifiers() };
+    mouseMoveEvent(&move_event);
 }
 
 void WebContentView::leaveEvent(QEvent* event)
@@ -1319,6 +1401,8 @@ static bool wants_input_panel(WebView::ViewImplementation::InputMethodState cons
 
 void WebContentView::focusOutEvent(QFocusEvent*)
 {
+    if (m_data_list_popup)
+        m_data_list_popup->dismiss();
     // NB: The page hears of the focus only once the events of a change of focus have all arrived, and not at all if the
     //     view has the focus again by then. So it is told to exit pointer lock, as the view lets go of the pointer.
     if (pointer_is_locked())
@@ -1734,6 +1818,8 @@ private:
 
 void WebContentView::close_select_dropdown_after_crash()
 {
+    if (m_data_list_popup)
+        m_data_list_popup->close_without_reporting();
     ++m_select_dropdown_crash_count;
     m_select_dropdown->close_without_reporting();
 }
@@ -2311,6 +2397,9 @@ void WebContentView::showEvent(QShowEvent* event)
 {
     WebContentViewBase::showEvent(event);
     set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+#if defined(AK_OS_WINDOWS)
+    take_touchpad_gestures_in_window_of(*this);
+#endif
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     // A frame may have arrived before this view had a native view for the page host to attach its layer to.
     schedule_repaint();
@@ -2339,6 +2428,8 @@ AccessibilityInterface* WebContentView::take_accessibility_interface(i64 node_id
 
 void WebContentView::hideEvent(QHideEvent* event)
 {
+    if (m_data_list_popup)
+        m_data_list_popup->dismiss();
     WebContentViewBase::hideEvent(event);
     set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
 
@@ -3074,8 +3165,9 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
             }
-            auto qpixmap = QPixmap::fromImage(qimage);
-            if (qimage.isNull()) {
+            // NB: QPixmap can share the image's pixels, and the system may draw the cursor after we unmap the bitmap.
+            auto qpixmap = QPixmap::fromImage(qimage.copy());
+            if (qpixmap.isNull()) {
                 dbgln("Failed to set cursor: Couldn't create QPixmap from QImage.");
                 return;
             }
@@ -3193,7 +3285,7 @@ bool WebContentView::event(QEvent* event)
 
     if (event->type() == QEvent::ShortcutOverride) {
         auto* key_event = static_cast<QKeyEvent*>(event);
-        if (is_browser_reserved_shortcut(*key_event, *window())) {
+        if (!hasFocus() || is_browser_reserved_shortcut(*key_event, *window())) {
             event->ignore();
             return false;
         }
@@ -3379,6 +3471,11 @@ static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent con
     auto modifiers = event.modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
     if (!combinations.isEmpty() && combinations.first().keyboardModifiers() == modifiers)
         return get_keycode_from_qt_key(combinations.first().key());
+#elif defined(AK_OS_WINDOWS)
+    // MapVirtualKeyExW sets the high bit for dead keys.
+    auto character = MapVirtualKeyExW(event.nativeVirtualKey(), MAPVK_VK_TO_CHAR, GetKeyboardLayout(0));
+    if (character && !(character & 0x80000000u))
+        return Web::UIEvents::code_point_to_key_code(character);
 #else
     (void)event;
 #endif

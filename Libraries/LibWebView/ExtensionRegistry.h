@@ -46,7 +46,18 @@ struct ExtensionInstallPrompt {
     Vector<ExtensionPermissionGroup> kept_groups;
     String notice;
     // Whether the extension replaces one with the same ID that is loaded from a folder, whose data is deleted.
+    bool is_signed { false };
+    bool is_reapproval { false };
     bool replaces_folder_copy { false };
+};
+
+// What the user is asked before an extension gets optional permissions that one of its pages requested, all of it in
+// words that the UI lays out as plain text.
+struct ExtensionPermissionPrompt {
+    u64 request_id { 0 };
+    String title;
+    String intro;
+    Vector<ExtensionPermissionGroup> groups;
 };
 
 // Why an extension could not be installed, or an installed one could not load: what the user is told, one short sentence
@@ -63,11 +74,17 @@ struct InstalledExtension {
     String version;
     bool enabled { false };
     bool is_loaded { false };
+    Optional<String> load_error;
+    bool can_review { false };
+    u64 install_time { 0 };
     bool is_update_pending { false };
     // Marked removed, as while it was loaded.
     bool removed { false };
     // Removed, and deleted at the next start, rather than removed by a removal that failed.
     bool is_removal_pending { false };
+    bool private_browsing_allowed { false };
+    // Whether the manifest of the loaded extension keeps it out of private windows.
+    bool private_browsing_refused { false };
 };
 
 // What became of an extension that the user installed, enabled or removed.
@@ -82,6 +99,7 @@ enum class InstalledExtensionChange : u8 {
     UnloadNow,
     // The extension is loaded, and a new version of it runs now, which unloading it and then load_installed() do.
     ReloadNow,
+    ReplacementBlocked,
     Done,
 };
 
@@ -150,22 +168,32 @@ public:
     void find_orphaned_origins(ReadonlySpan<String> storage_keys);
     // The warnings about the list of installed extensions, given once. See installed.rs.
     Vector<String> take_installed_warnings();
+    void set_allow_unsigned(bool);
     // Gives the IDs of the installed extensions that load at the start. The browser that owns the profile first deletes
     // those that the user removed, and the packages of installs that were never answered.
     Vector<String> prepare_installed_for_start(ProfileOwnership, Vector<String>& warnings);
     ErrorOr<NonnullRefPtr<Extension>, ExtensionError> load_installed(StringView id);
-    // Copies the package at the path into the profile and checks it, for the user to accept or decline.
-    ErrorOr<ExtensionInstallPrompt, ExtensionError> begin_install(StringView path);
+    // The source is an installed ID for reapproval and a user-selected file path otherwise.
+    ErrorOr<ExtensionInstallPrompt, ExtensionError> begin_install(StringView source, bool is_reapproval);
     struct InstallAnswer {
         String id;
         InstalledExtensionChange change { InstalledExtensionChange::Nothing };
     };
     ErrorOr<InstallAnswer, ExtensionError> answer_install(u64 request_id, bool accepted);
     Vector<InstalledExtension> installed() const;
+    // What the user is asked before the extension gets the permissions, as JSON that permissions.request() made, or
+    // nothing if it gets them without asking. Returns false if the JSON is not that. See permissions.rs.
+    bool permission_prompt(Extension const&, StringView permissions_json, Optional<ExtensionPermissionPrompt>&) const;
+    // Grants the extension the permissions, as JSON that permissions.request() made, or takes away those that
+    // permissions.remove() made, and keeps that for the extension. Returns what changed, as the same JSON, or an empty
+    // string if nothing did. Fails if the JSON is not that, or if the change could not be kept, which changes nothing.
+    ErrorOr<String> change_granted_permissions(Extension&, StringView permissions_json, bool is_grant);
     // What the installed extension with the ID may do, in plain words, as its package tells.
     ErrorOr<Vector<ExtensionPermissionGroup>, String> installed_permissions(StringView id) const;
     ErrorOr<InstalledExtensionChange, String> set_installed_enabled(StringView id, bool enabled);
     ErrorOr<InstalledExtensionChange, String> remove_installed(StringView id);
+    // Lets the extension run in private windows or not. A loaded one is to be loaded again, which ReloadNow says.
+    ErrorOr<InstalledExtensionChange, String> set_private_browsing_allowed(StringView id, bool allowed);
 
     // Runs management.getAll() or management.get() for the extension. See management.rs.
     struct ManagementAnswer {
@@ -175,10 +203,11 @@ public:
     ManagementAnswer management_request(Extension const&, StringView function_name, StringView arguments_json) const;
 
     Vector<NonnullRefPtr<Extension>> const& extensions() const { return m_extensions; }
+    URL::URL new_tab_page_url(IsPrivate, URL::URL const& configured_url) const;
     RefPtr<Extension> find_by_id(StringView id) const;
 
     // The settings, as "namespace.name", whose controlling extension or value changed since the last call.
-    Vector<String> take_changed_settings();
+    Vector<String> take_changed_settings(URL::URL const& configured_new_tab_page);
     static bool network_prediction_enabled();
     RefPtr<Extension> find_by_uuid(StringView uuid) const;
     // The extension whose files the URL names, if it is an extension URL of a loaded extension.

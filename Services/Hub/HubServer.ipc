@@ -24,8 +24,10 @@
 #include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/ProcessSnapshot.h>
@@ -62,6 +64,14 @@ struct Core::GeolocationError {
 }
 
 [ExistingCpp]
+struct WebView::ExtensionHistoryPage {
+    String url;
+    Optional<String> title;
+    i64 visit_count;
+    UnixDateTime last_visit_time;
+}
+
+[ExistingCpp]
 struct WebView::WindowReport {
     u64 window_key;
     bool is_popup;
@@ -72,6 +82,7 @@ struct WebView::WindowReport {
     Vector<Optional<u64>> view_ids;
     Optional<u32> current_index;
     Optional<u64> moved_view_id;
+    bool is_private;
 }
 
 [ExistingCpp]
@@ -230,7 +241,8 @@ endpoint HubServer
     finish_prepared_close(u64 close_id) =|
     pip_did_resize(u64 view_id, Gfx::IntSize size) =|
     pip_did_close(u64 view_id, bool video_keeps_playing) =|
-    extension_action_clicked(u64 owner_view_id, String extension_id) =|
+    extension_sidebar_opened(u64 view_id) =|
+    extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar) =|
     // The items of the extension for the menu of its toolbar button, which a click names as those of a context menu.
     extension_button_menu_items(u64 owner_view_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
     open_extension_options_page(u64 owner_view_id, String extension_id) =|
@@ -239,6 +251,7 @@ endpoint HubServer
     extension_popup_dismissed(u64 view_id) =|
     install_extension_from_file(ByteString path) =|
     answer_extension_install(u64 request_id, bool accepted) =|
+    answer_extension_permission_prompt(u64 request_id, bool accepted) =|
     notification_shown(u64 id) =|
     notification_failed(u64 id) =|
     notification_clicked(u64 id) =|
@@ -267,6 +280,8 @@ endpoint HubServer
     cancel_download(u64 id) =|
     pause_download(u64 id) =|
     resume_download(u64 id) =|
+    retry_download(u64 id) =|
+    remove_inactive_download(u64 id) =|
     prune_inactive_downloads(WebView::IsPrivate is_private) =|
     pause_active_downloads() =|
     cancel_unresumable_downloads() =|
@@ -275,6 +290,15 @@ endpoint HubServer
     window_did_report(WebView::WindowReport report) =|
     // The UI did the request of window_request() with the ID, after it reported the windows that changed, or could not.
     window_request_done(u64 request_id, Optional<String> error, Optional<u64> window_key) =|
+    // The pages that the UI found for extension_history_search(), and the changes of the history. See
+    // LibWebView/ExtensionPlaces.h.
+    extension_history_search_done(u64 search_id, Vector<WebView::ExtensionHistoryPage> pages) =|
+    history_page_visited(WebView::ExtensionHistoryPage page) =|
+    history_pages_removed(bool all_history, Vector<String> urls) =|
+    extension_bookmarks_read(u64 request_id, String items_json) =|
+    extension_closed_tabs_read(u64 request_id, String closed_tabs_json) =|
+    extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id) =|
+    closed_tabs_changed() =|
     answer_clipboard_text(u64 request_id, Utf16String text) =|
     answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) =|
     answer_download_path(u64 request_id, Optional<ByteString> path) =|
@@ -290,11 +314,12 @@ endpoint HubServer
     view_set_screen_rects(u64 view_id, WebView::ViewImplementation::ScreenRects screen_rects) =|
     view_set_page_background_color_to_system_canvas(u64 view_id, bool dark) =|
     release_backing_store(u64 page_id, i32 bitmap_id) =|
+    did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval) =|
     view_enqueue_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) =|
     view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event) =|
     view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) =|
-    view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
+    view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
     view_load_html(u64 view_id, ByteString html) =|
     view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     view_set_window_position(u64 view_id, Gfx::IntPoint position) =|
@@ -344,7 +369,7 @@ endpoint HubServer
     view_find_in_page_end(u64 view_id) =|
     view_report_website_issue(u64 view_id) =|
     view_request_accessibility_tree(u64 view_id) =|
-    view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) =|
+    view_perform_accessibility_action(u64 view_id, i64 node_id, String action, WebView::AccessibilityActionValue value) =|
     view_clear_node_picker(u64 view_id) =|
     view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|

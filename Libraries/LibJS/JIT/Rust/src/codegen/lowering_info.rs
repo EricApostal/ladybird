@@ -288,12 +288,16 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::LoadSlot { .. } | Op::StoreSlot { .. } | Op::PublishFrame | Op::Suspend { .. } => plain,
         // A value and a cursor for filling the registers and locals.
         Op::InitializeFrame | Op::EnsureFrameInitialized => plain.with_temps(2),
-        Op::LoadOuterEnvironment | Op::LoadEnvironmentBinding { .. } => plain,
+        Op::LoadOuterEnvironment | Op::LoadEnvironmentBinding { .. } | Op::LoadImmutableEnvironmentBinding { .. } => {
+            plain
+        }
         // The environment's binding values.
         Op::StoreEnvironmentBinding { .. } => plain.with_temps(1),
-        // The index of the appended binding.
-        Op::AppendEnvironmentBinding => plain.with_temps(1),
-        Op::BoxCell | Op::SetLexicalEnvironment | Op::LeavePrivateEnvironment | Op::IsCallable => plain,
+        Op::BoxCell
+        | Op::SetLexicalEnvironment
+        | Op::SetLexicalAndVariableEnvironment
+        | Op::LeavePrivateEnvironment
+        | Op::IsCallable => plain,
         // The function, besides the scratch register.
         Op::KeepOwnEnvironments => plain.with_temps(1),
         Op::ToBoolean => LoweringInfo {
@@ -446,6 +450,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain
         },
         // The tag of an operand, with a bit that tells two of the tags apart set.
+        Op::CheckNoAlias => plain,
         Op::CheckIdentityComparable => plain.with_temps(1),
         Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
@@ -527,10 +532,9 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::Uint32ShiftRight => plain.with_shift_amount(1),
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
         Op::SingleCharacterString => plain,
+        Op::SameValue | Op::StrictlyEquals { .. } => plain.saving_registers(),
         // Both string addresses, then their storage words.
-        Op::StringsEqual => plain.with_temps(2),
-        Op::SameValue => plain.saving_registers(),
-        Op::StringEqualsValue => plain.with_temps(2).saving_registers(),
+        Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
         // The new rope string, its length and a temp.
         Op::ConcatenateStrings { .. } => plain.with_temps(3).saving_registers(),
         Op::IntegerToString => plain,
@@ -544,7 +548,6 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         }
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
         Op::StoreArrayIteratorIndex | Op::FinishArrayIterator => plain,
-        Op::LoadGeneratorCompletionType | Op::LoadGeneratorCompletionValue => plain,
         Op::LoadPropertyIteratorKeyCount | Op::LoadPropertyIteratorKey => plain,
         // NB: The output comes from where the slow path call left it.
         Op::SlowPathOutput { .. } => LoweringInfo {
@@ -588,7 +591,6 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::ArrayIterator
-        | BranchCondition::GeneratorObject
         | BranchCondition::ProxyObject
         | BranchCondition::HoldsValidWatchpointSet
         | BranchCondition::Shape(_)
@@ -613,10 +615,6 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => plain.with_temps(1),
         // The function object.
         BranchCondition::Builtin(_) => plain.with_temps(1),
-        // The binding's index, and a temp.
-        BranchCondition::BindingMutable { .. } => plain.with_temps(2),
-        // The environment's shape and the binding's index.
-        BranchCondition::NextBindingOfShape { .. } => plain.with_temps(2),
         // The object, the property iterator cache, and a temp.
         BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
     }

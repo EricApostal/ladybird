@@ -103,6 +103,7 @@ public:
     void take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)>);
     void did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap>);
     void set_has_system_focus(bool has_system_focus) { HubConnection::the().async_view_set_has_system_focus(view_id(), has_system_focus); }
+    void load_new_tab_page();
     void load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     void load_from_user_input(URL::URL const&);
     void load_from_user_input(StringView input);
@@ -151,6 +152,8 @@ public:
     double zoom_level() const { return m_state.zoom_level; }
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
     Optional<u64> display_id() const { return m_display_id; }
+    // The display the view is on started a refresh at this time, and starts one every interval from then on.
+    void did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval);
     void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
     {
         m_display_id = display_id;
@@ -186,7 +189,7 @@ public:
     void view_source() { HubConnection::the().async_view_get_source(view_id()); }
     void report_website_issue() { HubConnection::the().async_view_report_website_issue(view_id()); }
     void request_accessibility_tree() { HubConnection::the().async_view_request_accessibility_tree(view_id()); }
-    void perform_accessibility_action(i64 node_id, String action, Optional<double> value = {}) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action), value); }
+    void perform_accessibility_action(i64 node_id, String action, WebView::AccessibilityActionValue value = {}) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action), move(value)); }
     void clear_node_picker() { HubConnection::the().async_view_clear_node_picker(view_id()); }
     bool is_node_picker_active() const { return m_state.is_node_picker_active; }
     void node_picker_hover(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_hover(view_id(), move(device_pixel_point)); }
@@ -338,10 +341,6 @@ private:
     void update_bookmark_icon(bool is_bookmarked);
     void update_translation_icon();
 
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-    Hub::View* m_view { nullptr };
-#endif
-
     QWidget& m_widget;
     QObject m_action_owner;
     QAction* m_navigate_back_action { nullptr };
@@ -361,8 +360,9 @@ private:
     // 0 names no view: The Hub couldn't open the tab's page, so it keeps what it's asked for until Reload opens one.
     u64 m_view_id { 0 };
     Optional<Hub::View::InitialState> m_initial_state_to_open_view_with;
+    void load_url(Optional<URL::URL> const&, Web::Bindings::NavigationHistoryBehavior);
     struct DeferredLoad {
-        URL::URL url;
+        Optional<URL::URL> url;
         Web::Bindings::NavigationHistoryBehavior navigation_history_behavior;
     };
     void release_navigation_once_opened();

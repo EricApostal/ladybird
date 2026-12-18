@@ -238,6 +238,14 @@ impl PaintChange {
             Self::NoteVisualContextBoxDirty { node, kind } => {
                 if arena.paintable_row_is_populated(node) {
                     arena.note_visual_context_box_dirty(node, kind);
+                    // A table box's wrapper carries some of its properties, such as its clip and what makes
+                    // its stacking context. Look it up here so the host need not read back a layout snapshot
+                    // to find the parent of every restyled box.
+                    if let Some(parent) = arena.table_wrapper_of(node)
+                        && arena.paintable_row_is_populated(parent)
+                    {
+                        arena.note_visual_context_box_dirty(parent, kind);
+                    }
                 }
             }
             Self::RequestFullVisualContextRebuild(scope) => arena.request_full_visual_context_rebuild(scope),
@@ -720,21 +728,13 @@ pub(crate) fn begin_visual_context_trace(host: &DocumentHost) {
     queue(host, PaintChange::BeginVisualContextTrace);
 }
 
-/// Hands `append_line` each line of what the updates of the visual context tree of `host`'s document did since the
-/// trace began, and stops tracing: whether the line is indented, the element of the box it is about or zero, the name
-/// of a box without an element, and the rest of the line.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append_line` must copy the bytes synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_take_visual_context_trace(
+/// The lines of what the updates of the visual context tree of `host`'s document did since the trace began, which stops
+/// tracing.
+pub(crate) fn take_visual_context_trace(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    context: *mut std::ffi::c_void,
-    append_line: unsafe extern "C" fn(*mut std::ffi::c_void, bool, u32, *const u8, usize, *const u8, usize),
-) {
-    let lines = crate::layout::shell_reads::read_arena(host, read, (), |arena, ()| {
+    wait: impl crate::render_state::RenderWait,
+) -> Vec<crate::painting::visual_context::trace::TraceLine> {
+    crate::layout::shell_reads::read_arena(host, wait, (), |arena, ()| {
         arena
             .paint_state_mut()
             .visual_context
@@ -742,20 +742,5 @@ pub unsafe extern "C" fn render_state_take_visual_context_trace(
             .take()
             .map(|trace| trace.lines)
             .unwrap_or_default()
-    });
-    for line in lines {
-        let name = line.name_without_element;
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            append_line(
-                context,
-                line.indented,
-                line.element.map_or(0, |element| element.raw()),
-                name.as_ptr(),
-                name.len(),
-                line.text.as_ptr(),
-                line.text.len(),
-            );
-        };
-    }
+    })
 }

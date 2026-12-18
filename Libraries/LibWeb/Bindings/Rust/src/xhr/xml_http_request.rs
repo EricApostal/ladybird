@@ -35,7 +35,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     current_settings_object, relevant_settings_object, settings_object_of_realm,
 };
-use crate::bindings::event_target::{CppEvent, CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Inherits, Ref, Wrappable, allocate, cell_into_abi, realm_is_window, with_temporary_execution_context, wrap,
@@ -45,9 +45,11 @@ use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
 use crate::domurl::url_input;
 use crate::domurl::url_search_params::URLSearchParams;
+use crate::fetch::body::{ProcessBodyIncrementally, incrementally_read};
 use crate::fetch::body_init::{XMLHttpRequestBodyInit, new_stream_with_byte_reading_support, safely_extract_body};
 use crate::fetch::headers::is_forbidden_request_header;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
@@ -80,7 +82,11 @@ unsafe extern "C" {
     );
     fn web_xhr_document_is_html_document(document: *mut c_void) -> bool;
     fn web_xhr_document_as_body(stream: *mut c_void, document: *mut c_void) -> *mut c_void;
-    fn web_xhr_create_request(settings_object: *mut c_void, request: *const RequestAbi<'_>) -> *mut c_void;
+    fn web_xhr_create_request(
+        settings_object: *mut c_void,
+        host_defined: *mut c_void,
+        request: *const RequestAbi<'_>,
+    ) -> *mut c_void;
     fn web_xhr_fetch(
         settings_object: *mut c_void,
         request: *mut c_void,
@@ -88,13 +94,6 @@ unsafe extern "C" {
         sync_send: *mut c_void,
         request_body_length: u64,
     ) -> *mut c_void;
-    fn web_xhr_incrementally_read_body(
-        settings_object: *mut c_void,
-        response: *mut c_void,
-        xhr: *mut c_void,
-        request: *mut c_void,
-        length: u64,
-    );
     fn web_xhr_pause_until_sync_send_is_over(sync_send: *mut c_void);
     fn web_xhr_create_document_response(
         relevant_settings_object: *mut c_void,
@@ -269,6 +268,38 @@ pub(crate) type SyncSendRef = Gc<EmbedderCell<SyncSend>>;
 impl SyncSend {
     pub(crate) fn is_over(&self) -> bool {
         self.processed_response.get() || self.did_time_out.get()
+    }
+}
+
+/// The processBodyChunk, the processEndOfBody and the processBodyError of send(), for the fetch of its request.
+#[derive(Trace)]
+struct ResponseBodySteps {
+    xhr: Ref<XMLHttpRequest>,
+    /// The controller of the fetch, which keeps the request alive, so that no other request can take its address.
+    fetch_controller: CppFetchController,
+    #[gc(untraced)]
+    request: *mut c_void,
+    #[gc(untraced)]
+    length: u64,
+}
+
+impl ProcessBodyIncrementally for ResponseBodySteps {
+    fn process_body_chunk(&self, vm: &Vm, bytes: &[u8]) {
+        if self.xhr.is_fetching(self.request) {
+            self.xhr.process_body_chunk(vm, self.length, bytes);
+        }
+    }
+
+    fn process_end_of_body(&self, vm: &Vm) {
+        if self.xhr.is_fetching(self.request) {
+            self.xhr.process_end_of_body(vm);
+        }
+    }
+
+    fn process_body_error(&self, vm: &Vm) {
+        if self.xhr.is_fetching(self.request) {
+            self.xhr.process_body_error(vm);
+        }
     }
 }
 
@@ -555,7 +586,7 @@ fn fire_progress_event(
         total: length as f64,
     };
     let event = ProgressEvent::create(vm, realm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
-    target.dispatch_event(event.event());
+    target.dispatch_event(event);
 }
 
 fn current_global_object_is_window(vm: &Vm) -> bool {
@@ -631,8 +662,8 @@ impl XMLHttpRequest {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = CppEvent::create(self.realm, event_name, false, false, false);
-        self.event_target().dispatch_event(&event);
+        let event = Event::create(self.realm, event_name, false, false, false);
+        self.event_target().dispatch_event(event);
     }
 
     fn fire_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
@@ -1433,9 +1464,18 @@ impl XMLHttpRequest {
                 use_url_credentials: request_url.includes_credentials(),
             };
             let settings_object = relevant_settings_object(associated_realm.global_object());
-            // SAFETY: The settings object is live, the fields are lent for the call, and LibWeb hands over a reference
-            //         to the request.
-            unsafe { CppRequest::adopt(web_xhr_create_request(settings_object.as_ptr(), &raw const request)) }
+            let host_defined = associated_realm
+                .host_defined()
+                .expect("a realm of LibWeb has host defined data");
+            // SAFETY: The settings object and the host defined data are live, the fields are lent for the call, and
+            //         LibWeb hands over a reference to the request.
+            unsafe {
+                CppRequest::adopt(web_xhr_create_request(
+                    settings_object.as_ptr(),
+                    host_defined.as_ptr(),
+                    &raw const request,
+                ))
+            }
         };
 
         // 7. Unset this’s upload complete flag.
@@ -1654,7 +1694,7 @@ impl XMLHttpRequest {
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
     pub(crate) fn process_response(this: Ref<Self>, vm: &Vm, request: *mut c_void, response: CppResponseView) {
         // 1. Set this’s response to response.
-        this.set_response(Response::Fetched(response.clone()));
+        this.set_response(Response::Fetched(response));
 
         // 2. Handle errors for this.
         // NOTE: This cannot throw, as `handle_errors` only throws in a synchronous context.
@@ -1678,11 +1718,12 @@ impl XMLHttpRequest {
         }
 
         // 7. If this’s response’s body is null, then run handle response end-of-body for this and return.
-        if !this.response.borrow().has_body() {
+        let body = this.response.borrow().fetched().and_then(CppResponseView::body);
+        let Some(body) = body else {
             // NOTE: This cannot throw, as `handle_response_end_of_body` only throws in a synchronous context.
             this.handle_response_end_of_body(vm).must();
             return;
-        }
+        };
 
         // 8. Let length be the result of extracting a length from this’s response’s header list.
         // 9. If length is not an integer, then set it to 0.
@@ -1703,17 +1744,13 @@ impl XMLHttpRequest {
         // NB: See process_body_error().
 
         // 13. Incrementally read this’s response’s body, given processBodyChunk, processEndOfBody, processBodyError, and this’s relevant global object.
-        // SAFETY: The settings object, the response and this are live, and the request is that of the algorithm that
-        //         runs.
-        unsafe {
-            web_xhr_incrementally_read_body(
-                settings_object_of_realm(vm, this.realm).as_ptr(),
-                response.as_ptr(),
-                cell_into_abi(this),
-                request,
-                length,
-            );
-        }
+        let steps = ResponseBodySteps {
+            xhr: this,
+            fetch_controller: this.fetch_controller(),
+            request,
+            length,
+        };
+        incrementally_read(vm, &body, steps, settings_object_of_realm(vm, this.realm).realm());
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send

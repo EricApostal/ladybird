@@ -25,6 +25,8 @@ public:
     virtual void frame_ended() { }
     virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) = 0;
     virtual void did_receive_input_that_next_frame_shows() { }
+    // For a scheduler that does not follow the display by itself.
+    virtual void did_refresh_display(MonotonicTime, AK::Duration) { }
 
 protected:
     VSyncScheduler() = default;

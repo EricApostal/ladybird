@@ -14,7 +14,6 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/ARIA/ARIAMixin.h>
 #include <LibWeb/Animations/Animatable.h>
 #include <LibWeb/Bindings/Element.h>
@@ -34,7 +33,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
-#include <LibWeb/HTML/ScrollOptions.h>
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
@@ -75,26 +73,28 @@ namespace Web::Bindings {
 
 class WrapperWorld;
 enum class ScrollBehavior : u8;
-enum class ScrollIntoViewContainer : u8;
 enum class ScrollLogicalPosition : u8;
 // NB: The frozen arrays of the reflected FrozenArray<Element>? attributes are created by the Rust bindings, see
 //     Bindings/Rust/src/bindings/reflection.rs. C++ keeps them as the foreign cells they are.
 WEB_API GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
 WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<GC::ForeignCell>);
-WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell>, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const&);
+WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell>, GC::RootVector<GC::Ref<DOM::Element>> const&);
 
 }
 
 namespace Web::DOM {
 
-using ScrollIntoViewTarget = Variant<Element*, AbstractRange*>;
-
-enum class ScrollIntoViewMode {
+enum class ScrollIntoViewMode : u8 {
     Always,
     IfNeeded,
 };
 
-void scroll_a_target_into_view(Layout::BegunRead const&, ScrollIntoViewTarget, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, GC::Ptr<Element> container = nullptr, GC::Ptr<WebIDL::Promise> promise = nullptr, ScrollIntoViewMode = ScrollIntoViewMode::Always);
+// Scrolls the element into view as scrollIntoView() does, or where it is null, scrolls the target range into view, see
+// Bindings/Rust/src/html/navigable_scrolling/scroll_into_view.rs.
+extern "C" void web_dom_scroll_into_view(Node*, AbstractRange const*, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, ScrollIntoViewMode = ScrollIntoViewMode::Always);
+
+// NB: For callers outside LibWeb, which cannot link against an export of the Rust crates directly.
+WEB_API void scroll_element_into_view(Element&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
 
 // https://dom.spec.whatwg.org/#concept-element-custom-element-state
 // An element’s custom element state is one of "undefined", "failed", "uncustomized", "precustomized", or "custom".
@@ -116,13 +116,6 @@ enum class ProximityToTheViewport : u8 {
     // - The element’s proximity to the viewport is not determined:
     NotDetermined,
 };
-
-// NB: The steps of these algorithms that follow running the reflected target's get the element, shared by the
-//     element and ElementInternals reflected targets.
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-element
-WEB_API GC::Ptr<Element> get_the_attribute_associated_element(Element const& element, Optional<Utf16String> const& content_attribute_value, GC::Ptr<Element> explicitly_set_attribute_element);
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements
-WEB_API Optional<GC::RootVector<GC::Ref<Element>>> get_the_attribute_associated_elements(Element const& element, Function<Optional<Utf16String>()> const& get_the_content_attribute, Optional<Vector<GC::Weak<Element>> const&> explicitly_set_attribute_elements);
 
 // NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
 //     Rust/src/dom/element_objects.rs.
@@ -170,7 +163,13 @@ public:
 
     bool creates_a_hyperlink() const;
     Utf16String hyperlink_href() const;
-    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
+    // NB: Laid out as the Rust side's InNewTopLevelTraversable.
+    enum class InNewTopLevelTraversable : u8 {
+        No,
+        InForeground,
+        InBackground,
+    };
+    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None, InNewTopLevelTraversable = InNewTopLevelTraversable::No);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
     void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
 
@@ -209,7 +208,6 @@ public:
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> get_the_attribute_associated_elements(Utf16FlyString const& content_attribute, Optional<Vector<GC::Weak<DOM::Element>> const&> explicitly_set_attribute_elements) const;
 
     GC::Ref<DOMTokenList> class_list();
-    GC::Ref<DOMTokenList> part_list();
 
     // https://dom.spec.whatwg.org/#dictdef-shadowrootinit
     struct ShadowRootOptions {
@@ -364,9 +362,6 @@ public:
 
     Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read);
     Layout::NodeWithStyle const* layout_node(Layout::BegunRead const& read) const;
-
-    // The box that CSSOM View geometry describes. For a table, this is the table wrapper box.
-    Layout::NodeWithStyle const* principal_layout_node(Layout::BegunRead const& read) const;
 
     Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     Layout::NodeWithStyle const* unsafe_layout_node(Layout::BegunRead const& read) const;
@@ -603,10 +598,6 @@ public:
 
     bool is_void_element() const;
 
-    [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean() const;
-    // The same, with the compositor's animations sampled at the time, as the screen shows them then.
-    [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean(Layout::BegunRead const& read, MonotonicTime visual_animation_sample_time) const;
-
     virtual void did_receive_focus() { }
     virtual void did_lose_focus() { }
     bool should_indicate_focus() const;
@@ -622,9 +613,6 @@ public:
 
     void serialize_children_as_json(Layout::BegunRead const& read, JsonObjectSerializer<Utf16StringBuilder>&) const;
 
-    i32 tab_index() const;
-    void set_tab_index(i32 tab_index);
-
     enum class TreatOverflowClipOnBodyParentAsOverflowHidden {
         No,
         Yes,
@@ -633,21 +621,10 @@ public:
     bool is_viewport_propagation_source() const;
 
     static void rust_prepare_geometry_read(Node*, RustFFI::GeometryRead, RustFFI::GeometryReadFacts*);
-    static bool rust_scroll_step(Node*, RustFFI::ScrollStep, RustFFI::ScrollStepArguments const*, void* promise);
+    static bool rust_does_not_snap(Node*);
 
     bool is_actually_disabled() const;
     bool is_disabled_form_control() const;
-
-    WebIDL::ExceptionOr<GC::Ptr<Element>> insert_adjacent_element(Utf16View where, GC::Ref<Element> element);
-    WebIDL::ExceptionOr<void> insert_adjacent_text(Utf16View where, Utf16View data);
-
-    using ScrollBehavior = Bindings::ScrollBehavior;
-    using ScrollLogicalPosition = Bindings::ScrollLogicalPosition;
-    using ScrollIntoViewContainer = Bindings::ScrollIntoViewContainer;
-    using ScrollIntoViewOptions = HTML::ScrollIntoViewOptions;
-
-    // https://w3c.github.io/csswg-drafts/cssom-view-1/#dom-element-scrollintoview
-    void scroll_into_view(ScrollIntoViewOptions const&, GC::Ptr<WebIDL::Promise>, ScrollIntoViewMode = ScrollIntoViewMode::Always);
 
     // https://www.w3.org/TR/wai-aria-1.2/#ARIAMixin
 #define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute) \
@@ -657,27 +634,18 @@ public:
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
     // https://www.w3.org/TR/html-aria/#docconformance
-    virtual Optional<ARIA::Role> default_role() const { return {}; }
 
     // The value of the default ARIA state or property semantics for the given state or property, if the host language
     // defines one.
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const { return {}; }
 
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
-    bool exclude_from_accessibility_tree() const;
     bool has_display_contents() const;
-    bool is_aria_hidden() const;
-
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_inclusion
-    bool include_in_accessibility_tree() const;
 
     bool is_hidden(Layout::BegunRead const& read) const;
     bool has_hidden_ancestor(Layout::BegunRead const& read) const;
 
     bool is_referenced() const;
     bool has_referenced_and_hidden_ancestor(Layout::BegunRead const& read) const;
-
-    HTML::CustomStateSet& ensure_custom_state_set();
 
     GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
     bool has_custom_element_definition() const { return !!custom_element_definition(); }
@@ -714,11 +682,6 @@ public:
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
     // Returns whether the offset changed.
     bool store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
-
-    // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
-    // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
-    using TranslationMode = RustFFI::TranslationMode;
-    TranslationMode translation_mode() const;
 
     enum class Directionality {
         Ltr,
@@ -775,9 +738,6 @@ public:
     // https://drafts.csswg.org/css-view-transitions-1/#document-scoped-view-transition-name
     Optional<Utf16FlyString> document_scoped_view_transition_name();
 
-    // https://drafts.csswg.org/css-view-transitions-1/#capture-the-image
-    Optional<Gfx::DecodedImageFrame> capture_the_image();
-
     WebIDL::ExceptionOr<void> set_pointer_capture(WebIDL::Long pointer_id);
     WebIDL::ExceptionOr<void> release_pointer_capture(WebIDL::Long pointer_id);
     bool has_pointer_capture(WebIDL::Long pointer_id) const;
@@ -786,8 +746,6 @@ public:
 
     void set_had_duplicate_attribute_during_tokenization(Badge<HTML::HTMLParser>);
     bool had_duplicate_attribute_during_tokenization() const;
-
-    GC::Ref<CSS::StylePropertyMapReadOnly> computed_style_map();
 
     // https://html.spec.whatwg.org/multipage/dom.html#block-rendering
     void block_rendering();
@@ -839,7 +797,6 @@ protected:
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
-    virtual i32 default_tab_index_value() const;
 
     // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
     MUST_UPCALL virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
@@ -862,9 +819,6 @@ protected:
     void clear_element_reference_pseudo_elements();
 
     struct RareData;
-
-public:
-    void bump_dom_tree_version_for_attribute_change();
 
 private:
     void publish_implicit_anchor_element();
@@ -918,7 +872,6 @@ private:
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
 
     friend class Attr;
-    friend class NamedNodeMap;
     friend struct RustAttributeHooks;
     friend struct RustElementObjectHooks;
     friend class RustDOMHooks;

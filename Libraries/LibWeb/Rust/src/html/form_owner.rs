@@ -28,11 +28,12 @@ use libgc_api::Trace;
 use libgc_api::WeakImpl;
 use smallvec::SmallVec;
 
+use crate::dom::collection::CollectionAttributeType;
+use crate::dom::collection::collection_state_changed;
 use crate::dom::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_LISTED;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
-use crate::dom::hooks;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -49,6 +50,7 @@ use crate::html::form_controls::is_submit_button;
 use crate::html::form_controls::update_face_disabled_state;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::radio_button_group::update_radio_button_group_registration_if_needed;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -462,7 +464,7 @@ fn form_attribute_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -
     Some(attribute(element, "form")?.units())
 }
 
-/// Associates `element` with `form`, or with no form, and tells C++ where that changed its form owner.
+/// Associates `element` with `form`, or with no form.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-association
 fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, form: Option<NodeRef>) {
     let old_form = form_owner(element);
@@ -472,7 +474,10 @@ fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, form: Option<No
         if let Some(old_form) = old_form {
             crate::html::form::remove_past_names_of_associated_element(old_form, element);
         }
-        hooks::form_owner_changed(main_thread, element, old_form);
+        collection_state_changed(main_thread, element, CollectionAttributeType::FormControls);
+        if element.class_id() == NodeClassId::HTMLInputElement {
+            update_radio_button_group_registration_if_needed(main_thread, element);
+        }
     }
 }
 

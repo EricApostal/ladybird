@@ -37,14 +37,16 @@ Endpoints:
     - POST /echo <json body>, Creates an echo response for later use. See "Echo" class below for body properties.
       With "replace": true, the echo replaces one that exists for its method and path.
       With "not_modified_headers": {...}, the echo adds those headers to a 304 that it answers a revalidation with.
+      With "authorization": "...", a request without exactly that Authorization header gets a 401 with the body
+      "denied" and the WWW-Authenticate header "challenge", by default 'Basic realm="test"'.
     - Echo responses accept chunks=<byte-counts> and chunk_unblock_tokens=<tokens> query parameters.
     - Echo responses accept request_body_read_size=<bytes> and request_body_read_delay_ms=<ms> query parameters,
       which read the request's body that many bytes at a time, waiting that long before each read.
       Each named token holds the response after the corresponding chunk until GET /unblock/<token>.
     - GET /lock/<name> answers once no other request holds the named lock, which it then holds until
-      GET /unlock/<name>?token=<token>, with the token that the answer gave. Tests that change state of the whole
-      browser take one, so that their copies run one at a time. A lock that is not given back within a minute, as by a
-      test that crashed, is free again.
+      GET /unlock/<name>?token=<token>, with the token that the answer gave. Requests get the lock in the order that
+      they arrived. Tests that change state of the whole browser take one, so that their copies run one at a time. A
+      lock that is not given back within 150 seconds, as by a test that crashed, is free again.
     - An echo response's body may contain $BODY, which the server replaces with the request's body.
     - An echo with status 200 answers a Range request with 206 and the requested part of its body, or with 416 if the
       range starts past its end. Its Content-Length header, if any, gives the length of the resource, even where the
@@ -84,6 +86,8 @@ class Echo:
     ignore_range: bool
     wait_for_unblock: Optional[str]
     not_modified_headers: Dict[str, str]
+    authorization: Optional[str]
+    challenge: str
 
     def __eq__(self, other):
         if not isinstance(other, Echo):
@@ -103,6 +107,8 @@ class Echo:
             and self.ignore_range == other.ignore_range
             and self.wait_for_unblock == other.wait_for_unblock
             and self.not_modified_headers == other.not_modified_headers
+            and self.authorization == other.authorization
+            and self.challenge == other.challenge
         )
 
 
@@ -126,6 +132,8 @@ unblock_events: Dict[str, threading.Event] = {}
 # The named locks that tests hold, with the time that each was taken and the token of its holder, see GET /lock/<name>.
 held_locks: Dict[str, tuple[float, str]] = {}
 held_locks_condition = threading.Condition()
+# The tokens of the requests that wait for each named lock, in the order that they arrived and get it in.
+lock_waiters: Dict[str, list[str]] = defaultdict(list)
 # NB: Longer than the longest per-test timeout that CI uses, so a lock stays held for as long as its test may run.
 LOCK_LEASE_SECONDS = 150
 stalled_tls_port = 0
@@ -583,6 +591,9 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         echo.ignore_range = data.get("ignore_range", False)
         echo.wait_for_unblock = data.get("wait_for_unblock", None)
         echo.not_modified_headers = data.get("not_modified_headers", {})
+        # A request without this Authorization header gets a 401 with the WWW-Authenticate header "challenge" instead.
+        echo.authorization = data.get("authorization", None)
+        echo.challenge = data.get("challenge", 'Basic realm="test"')
 
         is_invalid_echo_path = echo.path is None or not echo.path.startswith("/echo/")
 
@@ -642,13 +653,21 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def _serve_lock(self, name):
         token = secrets.token_hex(16)
         with held_locks_condition:
-            while name in held_locks and time.monotonic() - held_locks[name][0] < LOCK_LEASE_SECONDS:
+            waiters = lock_waiters[name]
+            waiters.append(token)
+            try:
+                while waiters[0] != token or (
+                    name in held_locks and time.monotonic() - held_locks[name][0] < LOCK_LEASE_SECONDS
+                ):
+                    if self._client_is_gone():
+                        return
+                    held_locks_condition.wait(timeout=1)
                 if self._client_is_gone():
                     return
-                held_locks_condition.wait(timeout=1)
-            if self._client_is_gone():
-                return
-            held_locks[name] = (time.monotonic(), token)
+                held_locks[name] = (time.monotonic(), token)
+            finally:
+                waiters.remove(token)
+                held_locks_condition.notify_all()
         body = token.encode("utf-8")
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -814,9 +833,20 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         response_status = echo.status
         response_reason_phrase = echo.reason_phrase
+        if echo.authorization is not None and self.headers.get("Authorization") != echo.authorization:
+            response_status = 401
+            response_reason_phrase = None
+            response_headers["WWW-Authenticate"] = echo.challenge
+            response_body_bytes = b"denied"
+            for header in list(response_headers):
+                if header.lower() == "content-length":
+                    response_headers[header] = str(len(response_body_bytes))
+            # A failed check stays a 401, whatever the request asks for.
+            send_not_modified = False
+            send_incomplete_response = False
         if (
             "Range" in self.headers
-            and echo.status == 200
+            and response_status == 200
             and not echo.ignore_range
             and not send_not_modified
             and not send_incomplete_response

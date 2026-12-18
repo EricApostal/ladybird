@@ -2,7 +2,6 @@ set(SOURCES
     AnimatedImage.cpp
     BackingStoreFactory.cpp
     BitmapExport.cpp
-    Canvas2DCommandPlayer.cpp
     CanvasHost.cpp
     ColorSpaceSkia.cpp
     CompositorState.cpp
@@ -74,10 +73,6 @@ if (ANDROID)
     target_link_options(Compositor PRIVATE "LINKER:--exclude-libs,libEGL_angle.a:libGLESv2_angle.a:ANGLE.a")
 endif()
 
-if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
-    target_link_options(compositorservice INTERFACE LINKER:--allow-multiple-definition)
-endif()
-
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
@@ -107,7 +102,7 @@ endif()
 
 if (WIN32)
     target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
-    ladybird_windows_bin(Compositor CONSOLE)
+    ladybird_windows_bin(Compositor CONSOLE MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird-gpu.manifest")
 endif()
 
 set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)

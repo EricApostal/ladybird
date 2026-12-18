@@ -23,12 +23,9 @@ use crate::html::decoded_image::{
 };
 use crate::layout::used_values::OptionalCssPixels;
 use crate::painting::host::{FfiImageContent, FfiImageContentKind, FfiNaturalSize};
+use crate::svg::svg_svg_element::active_view_box;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-mod svg_calls;
-
-use svg_calls::web_svg_image_has_active_view_box;
 
 /// The image of an element that shows the image of a shared resource request, which C++ embeds in SVGImageElement,
 /// HTMLObjectElement and HTMLEmbedElement, and at the start of the type specific state of HTMLInputElement.
@@ -91,7 +88,7 @@ fn image_provider_core(element: NodeRef) -> Option<Option<&'static ImageProvider
 /// # Safety
 ///
 /// `request` must be a live shared resource request.
-unsafe fn image_data_of_shared_resource_request(request: NonNull<c_void>) -> Option<NonNull<c_void>> {
+pub(crate) unsafe fn image_data_of_shared_resource_request(request: NonNull<c_void>) -> Option<NonNull<c_void>> {
     // SAFETY: Guaranteed by the caller. The facts of a shared resource request start with its image data.
     NonNull::new(unsafe {
         request
@@ -100,6 +97,31 @@ unsafe fn image_data_of_shared_resource_request(request: NonNull<c_void>) -> Opt
             .cast::<*mut c_void>()
             .read()
     })
+}
+
+/// The state of the C++ HTML::SharedResourceRequest at `request`.
+///
+/// # Safety
+///
+/// `request` must be a live shared resource request.
+unsafe fn state_of_shared_resource_request(request: NonNull<c_void>) -> u8 {
+    // SAFETY: Guaranteed by the caller. The facts of a shared resource request hold its state at the offset.
+    unsafe {
+        request
+            .cast::<u8>()
+            .add(SHARED_RESOURCE_REQUEST_FACTS_OFFSET + SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET)
+            .read()
+    }
+}
+
+/// Whether the C++ HTML::SharedResourceRequest at `request` is fetching.
+///
+/// # Safety
+///
+/// `request` must be a live shared resource request.
+pub(crate) unsafe fn shared_resource_request_is_fetching(request: NonNull<c_void>) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { state_of_shared_resource_request(request) == SHARED_RESOURCE_REQUEST_STATE_FETCHING }
 }
 
 /// The decoded image data that `element` shows in its image box, or none, and the pixel density it shows the image at:
@@ -125,13 +147,8 @@ pub(crate) fn shared_resource_request_is_pending(element: NodeRef) -> bool {
     else {
         return false;
     };
-    // SAFETY: The element traces its shared resource request, whose facts start at the offset and hold its state.
-    let state = unsafe {
-        request
-            .cast::<u8>()
-            .add(SHARED_RESOURCE_REQUEST_FACTS_OFFSET + SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET)
-            .read()
-    };
+    // SAFETY: The element traces its shared resource request.
+    let state = unsafe { state_of_shared_resource_request(request) };
     matches!(
         state,
         SHARED_RESOURCE_REQUEST_STATE_NEW | SHARED_RESOURCE_REQUEST_STATE_FETCHING
@@ -242,12 +259,11 @@ pub(crate) unsafe fn content_of_image_data(image_data: Option<NonNull<c_void>>) 
         DecodedImageKind::Vector => {
             content.kind = FfiImageContentKind::Vector;
             content.vector_content_identity = facts.vector_content_identity.get();
+            // SAFETY: Guaranteed by the caller.
+            let main_thread = unsafe { main_thread() };
             // SAFETY: The content of an SVG image is its root element, which the image data keeps alive.
-            content.vector_has_active_view_box = unsafe {
-                web_svg_image_has_active_view_box(
-                    NonNull::new(facts.content.cast_mut()).expect("an SVG image has a root"),
-                )
-            };
+            let root = unsafe { NodeRef::from_cell(&*facts.content.cast::<NodeCell>(), &main_thread) };
+            content.vector_has_active_view_box = active_view_box(&main_thread, root).is_some();
         }
         DecodedImageKind::Bitmap => {
             content.kind = FfiImageContentKind::Raster;

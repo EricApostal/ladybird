@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/ExtensionScheme.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
 
 namespace Web::HTML {
@@ -25,6 +26,11 @@ bool can_have_its_url_rewritten(URL::URL const& document_url, URL::URL const& ta
     //    (Differences in path, query, and fragment are allowed for http: and https: URLs.)
     // AD-HOC: So are they for the pages of browser extensions, as in Firefox.
     if (target_url.scheme() == "http"sv || target_url.scheme() == "https"sv || target_url.scheme() == "moz-extension"sv)
+        return true;
+
+    // INTEROP: The pages of a WebExtension may change their path and query as well, as in other browsers. Step 2 keeps
+    //          them within the extension's own host.
+    if (URL::is_extension_scheme(target_url.scheme()))
         return true;
 
     // 4. If targetURL's scheme is "file", then:

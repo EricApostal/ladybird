@@ -46,9 +46,13 @@ use libweb_html_tokenizer::parser::TreeConstruction;
 use libweb_html_tokenizer::parser::TreeHost;
 use libweb_html_tokenizer::tokenizer::HtmlTokenizer;
 use libweb_html_tokenizer::tokenizer::State;
+use smallvec::SmallVec;
 
 use crate::dom::adopt::adopt;
+use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::append_an_attribute_with_interned_name;
+use crate::dom::attributes::append_attributes_to_new_element;
+use crate::dom::attributes::can_batch_parser_attributes;
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
@@ -113,6 +117,7 @@ use crate::html::script;
 use crate::html::script::with_parser_changing_children;
 use crate::html::speculative_html_parser::SpeculativeHtmlParser;
 use crate::html::speculative_html_parser::document_base_url;
+use crate::html::style_element;
 use crate::html::template::set_template_contents;
 use crate::html::template::template_contents;
 use crate::html::the_end;
@@ -149,6 +154,8 @@ pub enum EncodingConfidence {
 }
 
 unsafe extern "C" {
+    /// The lists of attributes that the elements of `document` with the same attributes share.
+    pub(super) fn web_html_parser_shared_element_data_cache(document: &NodeCell) -> *mut c_void;
     /// Lets `document` know that its parser made progress.
     fn web_html_parser_did_run(document: &NodeCell);
     /// AD-HOC: Tells browser extensions that the parser gave `document` its root element. NB: Can run script.
@@ -406,7 +413,7 @@ unsafe extern "C" fn create_an_element_for_the_token(
     let parser_document = parser.document();
 
     // 15. If willExecuteScript is true:
-    if will_execute_script {
+    let queue = will_execute_script.then(|| {
         // 1. Increment document's throw-on-dynamic-markup-insertion counter.
         document
             .document_core()
@@ -426,8 +433,8 @@ unsafe extern "C" fn create_an_element_for_the_token(
 
         // 4. Push a new element queue onto document's relevant agent's custom element reactions stack.
         // NB: The relevant agent of every node is the agent of the main thread.
-        push_element_queue(&mut main_thread);
-    }
+        push_element_queue(&mut main_thread)
+    });
 
     // 16. Let element be the result of creating an element given document, localName, namespace, prefix, is,
     //     willExecuteScript, and creationRegistry.
@@ -442,13 +449,15 @@ unsafe extern "C" fn create_an_element_for_the_token(
     );
     release_qualified_name(&mut main_thread, name);
 
-    // NB: C++ sets up a link element, a style element and a media element.
+    // AD-HOC: Let style elements know which document they were originally parsed for.
+    //         This is used for the render-blocking logic.
     let class_id = element.class_id();
-    if class_id == NodeClassId::HTMLLinkElement
-        || class_id == NodeClassId::HTMLStyleElement
-        || class_id == NodeClassId::SVGStyleElement
-        || class_id.is_a(NodeClassId::HTMLMediaElement)
-    {
+    if style_element::is_style_element_class(class_id) {
+        style_element::set_parser_document(&mut main_thread, element, document);
+    }
+
+    // NB: C++ sets up a link element and a media element.
+    if class_id == NodeClassId::HTMLLinkElement || class_id.is_a(NodeClassId::HTMLMediaElement) {
         // SAFETY: The nodes are live.
         unsafe {
             web_html_parser_did_create_element(
@@ -471,7 +480,14 @@ unsafe extern "C" fn create_an_element_for_the_token(
     }
 
     // 18. For each attribute of token's attributes:
-    reserve_attributes(element, token_attributes.len());
+    // A custom element constructor can expose the element before its first attribute.
+    // Element-specific change steps can also read other attributes, so keep appending
+    // them one at a time in those cases.
+    let batch = !token_attributes.is_empty() && !has_definition && can_batch_parser_attributes(element);
+    let mut attributes = SmallVec::<[ParserAttribute; 4]>::new();
+    if !batch {
+        reserve_attributes(element, token_attributes.len());
+    }
     for attribute in token_attributes {
         // SAFETY: Tree construction passes attributes with live strings.
         let (attribute_local_name, value) = unsafe {
@@ -504,23 +520,48 @@ unsafe extern "C" fn create_an_element_for_the_token(
         // 2. Append attribute to element.
         // SAFETY: Tree construction lends the prefix for the call.
         let prefix = (attribute.prefix.length != 0).then(|| unsafe { fly_string_from_ffi(attribute.prefix) });
-        append_an_attribute_with_interned_name(
-            &mut main_thread,
-            element,
-            &attribute_local_name,
-            prefix.as_ref(),
-            attribute_namespace.as_ref(),
-            value,
-        );
+        if batch {
+            // SAFETY: The names are interned and live for the call.
+            let name = unsafe {
+                qualified_name::ensure(
+                    &mut main_thread,
+                    attribute_local_name.raw_identity(),
+                    raw_of(prefix.as_ref()),
+                    raw_of(attribute_namespace.as_ref()),
+                )
+            };
+            attributes.push(ParserAttribute { name, value });
+        } else {
+            append_an_attribute_with_interned_name(
+                &mut main_thread,
+                element,
+                &attribute_local_name,
+                prefix.as_ref(),
+                attribute_namespace.as_ref(),
+                value,
+            );
+        }
+    }
+
+    if !attributes.is_empty() {
+        // SAFETY: The element is new, detached and unobserved. Its steps cannot run
+        // script here. We hold the names across them. Only this call borrows the cache.
+        unsafe {
+            let shared_lists = web_html_parser_shared_element_data_cache(document.cell());
+            append_attributes_to_new_element(&mut main_thread, element, &attributes, shared_lists, None);
+        }
+        for attribute in attributes {
+            release_qualified_name(&mut main_thread, attribute.name);
+        }
     }
 
     // 19. If willExecuteScript is true:
-    if will_execute_script {
+    if let Some(queue) = queue {
         // 1. Let queue be the result of popping from document's relevant agent's custom element reactions stack.
         //    (This will be the same element queue as was pushed above.)
         // 2. Invoke custom element reactions in queue.
         // NB: This can run script.
-        pop_element_queue_and_invoke_reactions(&mut main_thread);
+        pop_element_queue_and_invoke_reactions(&mut main_thread, queue);
 
         // 3. If parserDocument is not document, then decrement parserDocument's throw-on-dynamic-markup-insertion
         //    counter.
@@ -686,7 +727,7 @@ unsafe extern "C" fn insert_text(parent: usize, offset: usize, text: RustFfiHtml
     // 5. Otherwise, create a new Text node whose data is data and whose node document is the same as that of the
     //    element in which the adjusted insertion location finds itself, and insert the newly created node at the
     //    adjusted insertion location.
-    let text = create_text(&mut main_thread, parent.document(), data);
+    let text = create_text(&mut main_thread, parent, data);
     let child = child_at_offset(parent, offset);
     insert_node_for_parser(&mut main_thread, parent, text, child);
 }
@@ -763,15 +804,12 @@ unsafe extern "C" fn insert_node(parent: usize, offset: usize, child: usize, que
         )
     };
     // NB: The relevant agent of every node is the agent of the main thread.
-    let has_element_queue = queue_custom_element_reactions && child.is_element();
-    if has_element_queue {
-        push_element_queue(&mut main_thread);
-    }
+    let queue = (queue_custom_element_reactions && child.is_element()).then(|| push_element_queue(&mut main_thread));
     let reference_child = child_at_offset(parent, offset);
     insert_node_for_parser(&mut main_thread, parent, child, reference_child);
-    if has_element_queue {
+    if let Some(queue) = queue {
         // NB: This can run script, which tree construction is ready for.
-        pop_element_queue_and_invoke_reactions(&mut main_thread);
+        pop_element_queue_and_invoke_reactions(&mut main_thread, queue);
     }
 }
 
@@ -1110,6 +1148,22 @@ unsafe extern "C" fn mark_script_already_started(_parser: *mut c_void, element: 
     }
 }
 
+unsafe extern "C" fn handle_element_popped(element: usize) {
+    // SAFETY: Tree construction calls this on the main thread with a live element.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: As above.
+    let node = unsafe { node_from_handle(element, &main_thread) };
+    // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
+    // When a style element is popped off the stack of open elements of an HTML parser or XML parser,
+    // the user agent must run the update a style block algorithm.
+    if style_element::is_style_element_class(node.class_id()) {
+        style_element::did_pop_off_parser_stack_of_open_elements(&mut main_thread, node);
+    }
+
+    // SAFETY: As above.
+    unsafe { ladybird_html_parser_handle_element_popped(element) };
+}
+
 unsafe extern "C" fn set_script_text_from_parser(element: usize) {
     // SAFETY: Tree construction calls this on the main thread with a live script element.
     let mut main_thread = unsafe { main_thread() };
@@ -1132,7 +1186,7 @@ static DOCUMENT_TREE_HOST: TreeHost = TreeHost {
     insert_text,
     add_missing_attribute,
     remove_node,
-    handle_element_popped: ladybird_html_parser_handle_element_popped,
+    handle_element_popped,
     set_script_source_line,
     mark_script_already_started,
     parent_node,
@@ -2109,6 +2163,11 @@ impl HtmlParser {
 
         // 2. Set the parser's aborted to true.
         self.aborted.set(true);
+        if update_readiness {
+            the_end::abort(self.document().cell());
+        } else {
+            script::discard_scripts_waiting_for_parsing(self.document());
+        }
 
         // 3. Throw away any pending content in the input stream, and discard any future content that would have been
         //    added to it.
@@ -2144,8 +2203,6 @@ impl HtmlParser {
         // NB: Run Job delays the service worker jobs of a document until it has dispatched DOMContentLoaded, which the
         //     document of an aborted parser does not do.
         the_end::release_service_worker_jobs(self.document().cell());
-
-        script::discard_scripts_waiting_for_parsing(self.document());
     }
 }
 
@@ -2183,7 +2240,8 @@ pub(crate) fn active_parser(document: NodeRef) -> Option<NonNull<HtmlParser>> {
     document.document_core().parser().filter(|parser| {
         // SAFETY: The document keeps its parser alive.
         let parser = unsafe { parser.as_ref() };
-        !parser.is_aborted() && !parser.is_stopped()
+        !parser.is_aborted()
+            && (!parser.is_stopped() || script::first_script_to_execute_when_parsing_has_finished(document).is_some())
     })
 }
 

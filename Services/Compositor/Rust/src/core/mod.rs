@@ -7,6 +7,7 @@
 //! Context lifecycle, frame scheduling, and input routing for the compositor.
 
 mod canvas_stillness;
+mod drag_images;
 mod input;
 pub mod messages;
 pub mod presenting;
@@ -24,12 +25,12 @@ use crate::host::{
 };
 use crate::overlays::UIOverlays;
 use crate::prepared_web_content::PreparedWebContentMessage;
-use crate::presenting::ContextPresenting;
+use crate::presenting::{ContextPresenting, RasterCachesOfContexts};
 use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
-use ak::time::MonotonicTime;
+use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
@@ -46,6 +47,7 @@ pub struct CompositorCore {
     host: Rc<Host>,
     raster: RasterHost,
     gpu: GpuBackend,
+    raster_caches_of_contexts: RasterCachesOfContexts,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
@@ -65,6 +67,7 @@ pub struct CompositorCore {
     webgl_contexts: RefCell<crate::webgl::WebGLContexts>,
     canvas_activity: RefCell<crate::canvas_activity::CanvasActivity>,
     canvases_coming_to_rest_timer_is_set: Cell<bool>,
+    snapshots: RefCell<HashMap<WebContentClientId, HashMap<u64, Rc<PaintingSurface>>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +135,6 @@ pub(crate) fn with_drawn_resources(
     let ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| summary.map_or(&[][..], ids_of);
     let previous_ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| previous_summary.map_or(&[][..], ids_of);
     let font_ids = union_of_drawn_ids(ids(|s| &s.font_ids), previous_ids(|s| &s.font_ids));
-    let vector_image_ids = union_of_drawn_ids(ids(|s| &s.vector_image_ids), previous_ids(|s| &s.vector_image_ids));
     image_frame_ids.extend_from_slice(previous_ids(|s| &s.image_frame_ids));
     retain(FfiDrawnResources {
         keep_described_fonts,
@@ -140,7 +142,6 @@ pub(crate) fn with_drawn_resources(
         image_frame_ids: ak::Span::new(&image_frame_ids),
         video_sink_handles: ak::Span::new(ids(|s| &s.video_sink_handles)),
         previous_video_sink_handles: ak::Span::new(previous_ids(|s| &s.video_sink_handles)),
-        vector_image_ids: ak::Span::new(&vector_image_ids),
         clip_path_identities: ak::Span::new(clip_path_identities),
         layer_filter_cache_keys: ak::Span::new(layer_filter_cache_keys),
     });
@@ -182,6 +183,7 @@ impl CompositorCore {
             host,
             raster,
             gpu,
+            raster_caches_of_contexts: RasterCachesOfContexts::default(),
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
@@ -200,6 +202,7 @@ impl CompositorCore {
             webgl_contexts: RefCell::default(),
             canvas_activity: RefCell::default(),
             canvases_coming_to_rest_timer_is_set: Cell::new(false),
+            snapshots: RefCell::default(),
         }
     }
 
@@ -280,6 +283,7 @@ impl CompositorCore {
         }
         self.contexts.remove(&context_id);
         self.presenting.remove(&context_id);
+        self.raster_caches_of_contexts.forget_context(context_id);
         self.remote_layers.borrow_mut().context_destroyed(context_id);
         self.host
             .destroy_timers(|timer| matches!(timer, Timer::Context(id, _) if *id == context_id));
@@ -832,6 +836,13 @@ impl CompositorCore {
             keep_described_fonts,
             |resources| self.raster.set_drawn_resources(context_id, &resources),
         );
+        self.raster_caches_of_contexts.forget_vector_images_other_than(
+            context_id,
+            &union_of_drawn_ids(
+                summary.map_or(&[][..], |summary| &summary.vector_image_ids[..]),
+                previous_summary.map_or(&[][..], |summary| &summary.vector_image_ids[..]),
+            ),
+        );
     }
 
     // Returns false for a tree that does not fit the installed display list, of which only the scroll state is taken.
@@ -1038,7 +1049,9 @@ impl CompositorCore {
                 let event = context.borrow_mut().take_scroll_fling_step(frame_time);
                 self.dispatch_scroll_fling_step(context_id, context, event, frame_time);
             }
-            let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(frame_time);
+            let (_, display_refresh_rate) = self.display_of(context_id);
+            let next_refresh_time = frame_time + Duration::from_seconds_f64(1.0 / display_refresh_rate);
+            let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(next_refresh_time);
             if animation_frame.is_some() {
                 present_with_this_tick(animation_frame);
             }

@@ -18,6 +18,7 @@ use crate::snapshot::KeyedFeedbackSnapshot;
 use crate::snapshot::keyed_feedback_bits;
 use ak::math;
 use libjs_runtime_macros::jit_abi;
+use std::cell::Cell;
 
 /// What the fake slow paths here produce.
 const MARKER: u64 = (value::UNDEFINED_TAG as u64) << 48 | 0xDEAD_BEEF;
@@ -93,6 +94,17 @@ extern "C" fn marker_comparison(vm: *mut u64, pc: u32, dst: *mut u64, _lhs: u64,
     continuation_after(vm, pc)
 }
 
+thread_local! {
+    static STRICT_EQUALITY_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts its calls, and finds any values strictly equal.
+#[jit_abi]
+extern "C" fn marker_strictly_equals(_lhs: u64, _rhs: u64) -> u64 {
+    STRICT_EQUALITY_CALLS.set(STRICT_EQUALITY_CALLS.get() + 1);
+    1
+}
+
 /// Counts its calls, and jumps to the true target.
 #[jit_abi]
 extern "C" fn marker_jump(vm: *mut u64, _pc: u32, _lhs: u64, _rhs: u64, if_true: u32, _if_false: u32) -> i64 {
@@ -138,10 +150,10 @@ extern "C" fn marker_throw(
     SlowPathResult { control: -1, value: 0 }
 }
 
-/// For reads of bindings, which only reach their slow paths where a binding
+/// For binding accesses, which only reach their slow paths where a binding
 /// is uninitialized: throws, and the interpreter is to take over.
 #[jit_abi]
-extern "C" fn throwing_binding_read(_vm: *mut u64, _pc: u32) -> SlowPathResult {
+extern "C" fn throwing_binding_access(_vm: *mut u64, _pc: u32) -> SlowPathResult {
     SlowPathResult { control: -1, value: 0 }
 }
 
@@ -216,7 +228,7 @@ fn set_marker_runtime(snapshot: &mut Snapshot) {
     let mut runtime = runtime();
     runtime.object_allocation.template = snapshot.add(&[PLAIN_OBJECT_CLASS]);
     let mut slow_paths = runtime.slow_paths.to_vec();
-    let mut set = |opcode: OpCode, address: u64| slow_paths[opcode as usize] = address;
+    let mut set = |opcode: OpCode, address: u64| slow_paths[opcode as usize] = fake_slow_path(address);
     for opcode in [
         O::Add,
         O::AddLhsInt32,
@@ -253,10 +265,6 @@ fn set_marker_runtime(snapshot: &mut Snapshot) {
         O::GreaterThanRhsInt32,
         O::GreaterThanEquals,
         O::GreaterThanEqualsRhsInt32,
-        O::StrictlyEquals,
-        O::StrictlyEqualsRhsInt32,
-        O::StrictlyInequals,
-        O::StrictlyInequalsRhsInt32,
         O::LooselyEquals,
         O::LooselyEqualsRhsInt32,
         O::LooselyInequals,
@@ -285,21 +293,16 @@ fn set_marker_runtime(snapshot: &mut Snapshot) {
     for opcode in [O::GetByValue, O::GetLength, O::GetGlobal, O::GetById, O::In] {
         set(opcode, marker_scalar as *const () as u64);
     }
-    for opcode in [
-        O::PutByValue,
-        O::SetLexicalBinding,
-        O::SetVariableBinding,
-        O::SetGlobal,
-        O::PutById,
-    ] {
+    for opcode in [O::PutByValue, O::SetGlobal, O::PutById] {
         set(opcode, marker_put as *const () as u64);
     }
-    for opcode in [O::GetBinding, O::GetInitializedBinding] {
-        set(opcode, throwing_binding_read as *const () as u64);
+    for opcode in [O::GetBinding, O::SetLexicalBinding] {
+        set(opcode, throwing_binding_access as *const () as u64);
     }
     runtime.jit_call = marker_call as *const () as u64;
+    runtime.strictly_equals = marker_strictly_equals as *const () as u64;
     runtime.float64_functions = crate::snapshot::Float64FunctionAddresses(fake_float64_function);
-    for opcode in [O::ObjectPropertyIteratorNext, O::ResolveThisBinding, O::CreateVariable] {
+    for opcode in [O::ObjectPropertyIteratorNext, O::ResolveThisBinding] {
         set(opcode, marker_put as *const () as u64);
     }
     for opcode in [O::ThrowIfTDZ, O::ThrowIfNotObject, O::ThrowIfNullish] {
@@ -362,7 +365,9 @@ fn run_compiled_program(
     machine.executable.resize(4, 0);
     machine.frame[4] = machine.executable.as_ptr() as u64;
     prepare(&mut machine);
+    STRICT_EQUALITY_CALLS.set(0);
     let result = machine.run(snapshot, compiled);
+    machine.vm[VM_SLOW_JUMPS_WORD] += STRICT_EQUALITY_CALLS.get();
     (result, machine)
 }
 
@@ -1147,27 +1152,30 @@ fn compare_jump_instruction(
             JumpStrictlyEqualsRhsInt32,
             JumpStrictlyEqualsLoopRhsInt32
         ),
-        Comparison::StrictlyInequals => pick!(
-            JumpStrictlyInequals,
-            JumpStrictlyInequalsLoop,
-            JumpStrictlyInequalsRhsInt32,
-            JumpStrictlyInequalsLoopRhsInt32
-        ),
+        Comparison::StrictlyInequals => {
+            compare_jump_instruction(Comparison::StrictlyEquals, lhs, rhs, is_loop, false_target, true_target)
+        }
         Comparison::LooselyEquals => pick!(
             JumpLooselyEquals,
             JumpLooselyEqualsLoop,
             JumpLooselyEqualsRhsInt32,
             JumpLooselyEqualsLoopRhsInt32
         ),
-        Comparison::LooselyInequals => pick!(
-            JumpLooselyInequals,
-            JumpLooselyInequalsLoop,
-            JumpLooselyInequalsRhsInt32,
-            JumpLooselyInequalsLoopRhsInt32
-        ),
+        Comparison::LooselyInequals => {
+            compare_jump_instruction(Comparison::LooselyEquals, lhs, rhs, is_loop, false_target, true_target)
+        }
         Comparison::Below | Comparison::BelowOrEqual | Comparison::Above | Comparison::AboveOrEqual => {
             unreachable!("JavaScript has no unsigned comparisons")
         }
+    }
+}
+
+/// Whether the out-of-line path of `comparison` is the strict equality helper.
+fn calls_strict_equality(comparison: Comparison, lhs: u64, rhs: u64) -> bool {
+    match comparison {
+        Comparison::StrictlyEquals | Comparison::StrictlyInequals => true,
+        Comparison::LooselyEquals | Comparison::LooselyInequals => tag(lhs) == STRING_TAG && tag(rhs) == STRING_TAG,
+        _ => false,
     }
 }
 
@@ -1183,12 +1191,18 @@ fn boolean(result: Option<bool>) -> u64 {
 #[test]
 fn comparisons() {
     let values = values();
-    let check =
-        |(result, slow_calls), instruction: &Instruction<'static>, lhs: u64, rhs: u64, expected: Option<bool>| {
-            let context = format!("{instruction:?} {lhs:#x} {rhs:#x}: got {result:#x}");
-            assert_eq!(result, boolean(expected), "{context}");
-            assert_eq!(slow_calls, u64::from(expected.is_none()), "{context}");
-        };
+    let check = |(result, slow_calls),
+                 instruction: &Instruction<'static>,
+                 lhs: u64,
+                 rhs: u64,
+                 expected: Option<bool>,
+                 comparison: Comparison| {
+        let context = format!("{instruction:?} {lhs:#x} {rhs:#x}: got {result:#x}");
+        let found_equal = calls_strict_equality(comparison, lhs, rhs)
+            && matches!(comparison, Comparison::StrictlyEquals | Comparison::LooselyEquals);
+        assert_eq!(result, boolean(expected.or(Some(found_equal))), "{context}");
+        assert_eq!(slow_calls, u64::from(expected.is_none()), "{context}");
+    };
     for comparison in COMPARISONS {
         let instruction = compare_instruction(comparison, r(5), argument(0), OperationInput::Operand(argument(1)));
         let run = compile_instruction(GENERAL_FEEDBACK, instruction.clone());
@@ -1200,6 +1214,7 @@ fn comparisons() {
                     *lhs,
                     *rhs,
                     self::comparison(comparison, *lhs, *rhs, false),
+                    comparison,
                 );
             }
         }
@@ -1209,7 +1224,7 @@ fn comparisons() {
             for lhs in &values {
                 let expected = self::comparison(comparison, *lhs, value::int32(immediate), true);
                 let actual = run(&[*lhs, value::UNDEFINED]);
-                check(actual, &instruction, *lhs, value::UNDEFINED, expected);
+                check(actual, &instruction, *lhs, value::UNDEFINED, expected, comparison);
             }
         }
     }
@@ -1255,7 +1270,11 @@ fn conditional_jumps() {
                             }
                             None => {
                                 assert_eq!(slow_jumps, 1, "{context}");
-                                assert_eq!(result, returned(true_value), "{context}");
+                                // NB: The fake jumps to true_target, the false branch of != and !==.
+                                let is_inequality =
+                                    matches!(comparison, Comparison::StrictlyInequals | Comparison::LooselyInequals);
+                                let value = if is_inequality { false_value } else { true_value };
+                                assert_eq!(result, returned(value), "{context}");
                             }
                         }
                         if matches!(rhs, OperationInput::Int32(_)) {
@@ -1335,6 +1354,8 @@ fn fake_object_layout() -> RuntimeLayout {
         primitive_string_inline_storage: 32,
         utf16_short_string_flag: 1,
         utf16_short_string_byte_count_shift: 2,
+        utf16_static_string_tag: 0x81,
+        utf16_static_string_data: 0,
         utf16_string_data_flags: 16,
         utf16_string_data_has_utf16_storage: 1,
         utf16_string_data_storage: 24,
@@ -1376,31 +1397,14 @@ fn fake_object_layout() -> RuntimeLayout {
         environment_outer: 16,
         native_function_realm: 16,
         realm_random_number_generator_state: 8,
-        environment_declarative: 13,
-        module_environment_class: MODULE_ENVIRONMENT_CLASS,
         array_iterator_class: 0,
         array_iterator_array: 0,
         array_iterator_index: 0,
         array_iterator_kind: 0,
         array_iterator_kind_value: 0,
-        generator_object_class: 0,
-        generator_object_pending_completion_value: 0,
-        generator_object_pending_completion_type: 0,
         proxy_object_class: 0,
-        declarative_environment_binding_values_size: 32,
-        declarative_environment_inline_binding_capacity: 40,
-        environment_shape_binding_names: 48,
-        environment_shape_has_unique_binding_names: 32,
-        declarative_environment_shape: 24,
         declarative_environment_binding_values: 48,
-        declarative_environment_rare_data: 56,
         declarative_environment_serial: 64,
-        rare_data_binding_flags: 40,
-        environment_shape_binding_flags_size: 40,
-        environment_shape_binding_flags: 56,
-        binding_flag_mutable: BINDING_MUTABLE,
-        binding_flag_strict: 1,
-        binding_flag_can_be_deleted: 4,
         realm_global_object: 24,
         realm_global_declarative_environment: 32,
         executable_global_variable_caches: 8,
@@ -2030,49 +2034,25 @@ fn property_iterator_next_reads_key_snapshots() {
     );
 }
 
-// Environments, laid out like this, in words: 2 the outer environment, 3
-// the shape (both compressed, in the low half), 6 the binding values, 7 the
-// rare data, 8 the serial number. Environments and their shapes are cells in
-// the fake heap region.
-// Rare data has its binding flags at word 5. Environment shapes have their
-// flag count at word 5 and their flags at word 7. Realms have the global
-// object at word 3 and the global declarative environment at word 4. The
-// frame has the variable environment at word 12, and the fake VM has the
-// current realm at word 7.
-
-const BINDING_MUTABLE: u8 = 2;
+// Environments have their outer environment at word 2, the binding values
+// at word 6 and the serial number at word 8. Realms
+// have the global object at word 3 and the global declarative environment
+// at word 4. The frame has the variable environment at word 12, and the
+// fake VM has the current realm at word 7.
 
 struct FakeEnvironment {
     words: &'static mut [u64],
     values: Vec<u64>,
-    rare_data: &'static mut [u64],
-    rare_flags: Vec<u8>,
-    shape: &'static mut [u64],
-    shape_flags: Vec<u8>,
 }
 
 impl FakeEnvironment {
-    /// An environment with `values`, whose first `shape_flags` flags are in
-    /// a shape (if any) and whose other flags are in its rare data.
-    fn new(values: &[u64], flags: &[u8], shape_flags: Option<usize>, outer: Option<&FakeEnvironment>) -> Box<Self> {
-        let in_shape = shape_flags.unwrap_or(0);
+    fn new(values: &[u64], outer: Option<&FakeEnvironment>) -> Box<Self> {
         let environment = Box::new(Self {
             words: super::fake_heap::cell(&[0; 10]),
             values: values.to_vec(),
-            rare_data: super::fake_heap::cell(&[0; 8]),
-            rare_flags: flags[in_shape..].to_vec(),
-            shape: super::fake_heap::cell(&[0; 8]),
-            shape_flags: flags[..in_shape].to_vec(),
         });
-        environment.rare_data[5] = environment.rare_flags.as_ptr() as u64;
-        environment.shape[5] = in_shape as u64;
-        environment.shape[7] = environment.shape_flags.as_ptr() as u64;
         environment.words[2] = outer.map_or(0, |outer| super::fake_heap::compressed(outer.address()));
-        if shape_flags.is_some() {
-            environment.words[3] = super::fake_heap::compressed(environment.shape.as_ptr() as u64);
-        }
         environment.words[6] = environment.values.as_ptr() as u64;
-        environment.words[7] = super::fake_heap::compressed(environment.rare_data.as_ptr() as u64);
         environment
     }
 
@@ -2081,8 +2061,7 @@ impl FakeEnvironment {
     }
 }
 
-/// Runs `instructions` with the lexical and variable environments set, and
-/// returns the result and how often a slow path that counts ran. `exits` are
+/// Runs `instructions` with the lexical and variable environments set. `exits` are
 /// the exits taken before, by the index of their instruction.
 fn run_with_environments(
     instructions: Vec<Instruction<'static>>,
@@ -2090,13 +2069,13 @@ fn run_with_environments(
     lexical: &FakeEnvironment,
     variable: &FakeEnvironment,
     exits: &[(usize, ExitKind)],
-) -> (JitResult, u64) {
+) -> JitResult {
     let program = assemble(|_| instructions.clone());
     let exit_sites = exits
         .iter()
         .map(|(index, kind)| (program.offsets[*index], *kind))
         .collect::<Vec<_>>();
-    let (result, machine) = run_program_with_snapshot(
+    let (result, _) = run_program_with_snapshot(
         &program,
         arguments,
         |snapshot| {
@@ -2108,7 +2087,7 @@ fn run_with_environments(
             machine.frame[12] = variable.address();
         },
     );
-    (result, machine.vm[VM_SLOW_PUTS_WORD])
+    result
 }
 
 fn coordinate(hops: u32, index: u32) -> EnvironmentCoordinate {
@@ -2117,15 +2096,9 @@ fn coordinate(hops: u32, index: u32) -> EnvironmentCoordinate {
 
 #[test]
 fn bindings() {
-    let flags = [BINDING_MUTABLE, 0, BINDING_MUTABLE, BINDING_MUTABLE];
-    let outer = FakeEnvironment::new(
-        &[value::int32(1), value::EMPTY, value::int32(3), value::int32(4)],
-        &flags,
-        Some(1),
-        None,
-    );
-    let middle = FakeEnvironment::new(&[value::int32(5)], &[0], None, Some(&outer));
-    let inner = FakeEnvironment::new(&[value::int32(9)], &[BINDING_MUTABLE], Some(1), Some(&middle));
+    let outer = FakeEnvironment::new(&[value::int32(1), value::EMPTY, value::int32(3), value::int32(4)], None);
+    let middle = FakeEnvironment::new(&[value::int32(5)], Some(&outer));
+    let inner = FakeEnvironment::new(&[value::int32(9)], Some(&middle));
     let get = |hops, index, initialized, exits: &[(usize, ExitKind)]| {
         let get = if initialized {
             Instruction::GetInitializedBinding {
@@ -2140,14 +2113,13 @@ fn bindings() {
                 cache: coordinate(hops, index),
             }
         };
-        let (result, _) = run_with_environments(
+        run_with_environments(
             vec![Instruction::Enter, get, Instruction::Return { value: r(5) }],
             &[],
             &inner,
             &outer,
             exits,
-        );
-        result
+        )
     };
     let uninitialized_exit = [(1, ExitKind::Uninitialized)];
     assert_eq!(get(0, 0, false, &[]), returned(value::int32(9)));
@@ -2162,18 +2134,11 @@ fn bindings() {
     // Initialized bindings are never checked; the returned empty value becomes undefined.
     assert_eq!(get(2, 1, true, &[]), returned(value::UNDEFINED));
 
-    // Sets of initialized mutable bindings, with their flags in the shape,
-    // after the shape's in the rare data, or in rare data only.
-    let set = |environment_kind: crate::ir::FrameField, hops, index| {
-        let set = match environment_kind {
-            crate::ir::FrameField::LexicalEnvironment => Instruction::SetLexicalBinding {
-                src: argument(0),
-                cache: coordinate(hops, index),
-            },
-            _ => Instruction::SetVariableBinding {
-                src: argument(0),
-                cache: coordinate(hops, index),
-            },
+    // A direct store needs only the slot value, even with no binding flags.
+    let set = |hops, index| {
+        let set = Instruction::SetLexicalBinding {
+            src: argument(0),
+            cache: coordinate(hops, index),
         };
         run_with_environments(
             vec![Instruction::Enter, set, Instruction::Return { value: c(0) }],
@@ -2182,123 +2147,33 @@ fn bindings() {
             &outer,
             &[],
         )
-        .1
     };
-    assert_eq!(set(crate::ir::FrameField::LexicalEnvironment, 0, 0), 0);
+    assert_eq!(set(0, 0), returned(value::int32(0)));
     assert_eq!(inner.values[0], value::int32(77));
-    assert_eq!(set(crate::ir::FrameField::VariableEnvironment, 0, 3), 0);
+    assert_eq!(set(2, 3), returned(value::int32(0)));
     assert_eq!(outer.values[3], value::int32(77));
-    assert_eq!(set(crate::ir::FrameField::LexicalEnvironment, 2, 0), 0);
+    assert_eq!(set(2, 0), returned(value::int32(0)));
     assert_eq!(outer.values[0], value::int32(77));
-    // Uninitialized and immutable bindings are slow.
-    assert_eq!(set(crate::ir::FrameField::VariableEnvironment, 0, 1), 1);
+    assert_eq!(set(2, 1).status, EXIT_INTERPRETER);
     assert_eq!(outer.values[1], value::EMPTY);
-    assert_eq!(set(crate::ir::FrameField::LexicalEnvironment, 1, 0), 1);
-    assert_eq!(middle.values[0], value::int32(5));
 
     // Initialization stores unconditionally.
-    let (result, _) = run_with_environments(
+    let result = run_with_environments(
         vec![
             Instruction::Enter,
-            Instruction::InitializeVariableBinding {
-                src: argument(0),
-                cache: coordinate(0, 1),
-            },
             Instruction::InitializeLexicalBinding {
-                src: argument(1),
+                src: argument(0),
                 cache: coordinate(1, 0),
             },
             Instruction::Return { value: c(0) },
         ],
-        &[value::int32(8), value::TRUE],
+        &[value::TRUE],
         &inner,
         &outer,
         &[],
     );
     assert_eq!(result, returned(value::int32(0)));
-    assert_eq!(outer.values[1], value::int32(8));
     assert_eq!(middle.values[0], value::TRUE);
-}
-
-/// Word 0 of fake module environments, like the class of real ones.
-const MODULE_ENVIRONMENT_CLASS: u64 = 0x7100;
-
-#[test]
-fn create_variable() {
-    // The identifiers, which the environment's shape names its two
-    // bindings, a mutable one and a strict immutable one.
-    const NAMES: [u64; 2] = [0x100, 0x200];
-    let flags = [BINDING_MUTABLE, 1];
-    let create = |environment: &FakeEnvironment, identifier: u32, mode: u8, is_immutable: bool, is_strict: bool| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::CreateVariable {
-                    identifier: crate::bytecode::IdentifierTableIndex(identifier),
-                    mode,
-                    is_immutable,
-                    is_strict,
-                },
-                Instruction::Return { value: c(0) },
-            ]
-        });
-        let (result, machine) = run_program_with_snapshot(
-            &program,
-            &[],
-            |snapshot| {
-                snapshot.executables[0].identifiers = snapshot.add(&NAMES);
-                super::fake_heap::use_in(&mut snapshot.runtime);
-            },
-            |machine| {
-                machine.frame[1] = environment.address();
-                machine.frame[12] = environment.address();
-            },
-        );
-        assert_eq!(result.status, RETURNED);
-        machine.vm[VM_SLOW_PUTS_WORD]
-    };
-    // A declarative environment with room for `capacity` values, `size` of
-    // them bindings already.
-    let environment = |size: u64, capacity: usize| {
-        let environment = FakeEnvironment::new(&vec![value::int32(7); capacity], &flags, Some(2), None);
-        environment.words[1] = 1 << 40;
-        environment.words[4] = size;
-        environment.words[5] = capacity as u64;
-        environment.shape[4] = 1;
-        environment.shape[6] = NAMES.as_ptr() as u64;
-        environment
-    };
-
-    // The bindings of the shape, in order.
-    let lexical = environment(0, 2);
-    assert_eq!(create(&lexical, 0, 0, false, false), 0);
-    assert_eq!((lexical.words[4], lexical.values[0]), (1, value::EMPTY));
-    assert_eq!(create(&lexical, 1, 1, true, true), 0);
-    assert_eq!((lexical.words[4], lexical.values[1]), (2, value::EMPTY));
-    // No more bindings in the shape.
-    assert_eq!(create(&lexical, 1, 1, true, true), 1);
-
-    // Other names, other flags, names the shape has twice, no room for the
-    // value, module environments and environments that are not declarative
-    // take the slow path.
-    let slow = |environment: Box<FakeEnvironment>, identifier, is_immutable, is_strict| {
-        let count = create(&environment, identifier, 0, is_immutable, is_strict);
-        assert_eq!((count, environment.words[4]), (1, environment.words[4]));
-        environment.words[4]
-    };
-    assert_eq!(slow(environment(0, 2), 1, true, true), 0);
-    assert_eq!(slow(environment(0, 2), 0, true, false), 0);
-    assert_eq!(slow(environment(0, 2), 0, false, true), 0);
-    let duplicates = environment(0, 2);
-    duplicates.shape[4] = 0;
-    assert_eq!(slow(duplicates, 0, false, false), 0);
-    assert_eq!(slow(environment(1, 1), 1, true, true), 1);
-    let module = environment(0, 2);
-    module.words[0] = MODULE_ENVIRONMENT_CLASS;
-    assert_eq!(slow(module, 0, false, false), 0);
-    let object_environment = environment(0, 2);
-    object_environment.words[1] = 0;
-    assert_eq!(slow(object_environment, 0, false, false), 0);
 }
 
 /// A realm with a global object and a global declarative environment, and
@@ -2320,12 +2195,7 @@ impl FakeGlobals {
             object: vec![0; 8],
             named_properties: vec![value::int32(10), u64::from(0xFFFC_u16) << 48 | 0x1000, value::int32(12)],
             shape: low_cell(&[0; 12]),
-            environment: FakeEnvironment::new(
-                &[value::int32(20), value::EMPTY, value::int32(22)],
-                &[BINDING_MUTABLE, BINDING_MUTABLE, 0],
-                None,
-                None,
-            ),
+            environment: FakeEnvironment::new(&[value::int32(20), value::EMPTY, value::int32(22)], None),
             executable: vec![0; 4],
             caches: vec![0; 16],
         });
@@ -2333,10 +2203,6 @@ impl FakeGlobals {
         globals.object[7] = globals.named_properties.as_ptr() as u64;
         globals.shape[10] = 7 << 32;
         globals.environment.words[8] = 99;
-        // NB: The code of these tests has a heap region base of 0, so compressed pointers name low fake cells.
-        let rare_data = low_cell(&[0; 8]);
-        rare_data[5] = globals.environment.rare_flags.as_ptr() as u64;
-        globals.environment.words[7] = compressed(rare_data);
         globals.realm[3] = globals.object.as_ptr() as u64;
         globals.realm[4] = globals.environment.address();
         globals.executable[1] = globals.caches.as_ptr() as u64;
@@ -2431,9 +2297,6 @@ fn global_variables() {
     globals.set_cache(false, 0, Some(1), true);
     assert_eq!(globals.get(), MARKER);
     assert_eq!(globals.set(value::NULL), 1);
-    globals.set_cache(false, 0, Some(2), true);
-    assert_eq!(globals.set(value::NULL), 1, "immutable");
-    assert_eq!(globals.environment.values[2], value::int32(22));
     globals.set_cache(false, 0, None, true);
     assert_eq!(globals.get(), MARKER);
 
@@ -2922,10 +2785,6 @@ fn every_fast_path_compiles_for_both_architectures() {
                 src,
                 cache: coordinate(1, 2),
             },
-            Instruction::InitializeVariableBinding {
-                src,
-                cache: coordinate(0, 3),
-            },
             Instruction::GetGlobal {
                 value_feedback: 0,
                 dst,
@@ -2961,11 +2820,6 @@ fn every_fast_path_compiles_for_both_architectures() {
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&program, layout());
     set_marker_runtime(&mut snapshot);
-    let mut slow_paths = snapshot.runtime.slow_paths.to_vec();
-    for opcode in [OpCode::InitializeVariableBinding, OpCode::SetLexicalBinding] {
-        slow_paths[opcode as usize] = marker_put as *const () as u64;
-    }
-    snapshot.runtime.slow_paths = slow_paths.leak();
     let compiled =
         compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
@@ -3235,12 +3089,17 @@ extern "C" fn fake_native_getter(_vm: u64) -> FakeNativeResult {
 
 #[test]
 fn get_by_id_reads_direct_getter_wrappers_inline() {
-    get_by_id_reads_direct_getter_wrappers_inline_from(false);
+    get_by_id_reads_direct_getter_wrappers_inline_from(false, false);
 }
 
 #[test]
 fn get_by_id_reads_direct_getter_wrappers_of_compressed_fields_inline() {
-    get_by_id_reads_direct_getter_wrappers_inline_from(true);
+    get_by_id_reads_direct_getter_wrappers_inline_from(true, false);
+}
+
+#[test]
+fn get_by_id_reads_direct_getter_wrappers_with_a_receiver_wrapper_inline() {
+    get_by_id_reads_direct_getter_wrappers_inline_from(true, true);
 }
 
 fn read_direct_getter(
@@ -3334,6 +3193,7 @@ fn direct_getters_check_the_receiver_even_when_the_lookup_is_megamorphic() {
         },
         field: DirectGetterField::immutable(2, FieldKind::Uint16),
         wrappers: Default::default(),
+        receiver_wrapper: None,
     };
     let get = |fake: &FakeCachedObject, kind| read_direct_getter(fake, &[(function, fields)], kind, None);
     // The cache has one recent entry, two tables of 16 entries each and a word of counters.
@@ -3443,6 +3303,7 @@ fn property_cache_uses_the_field_of_the_matching_getter() {
         },
         field: DirectGetterField::new(offset, FieldKind::Uint16),
         wrappers: Default::default(),
+        receiver_wrapper: None,
     };
     let read = || {
         read_direct_getter(
@@ -3468,20 +3329,15 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
     let getter = DirectIndexedGetter {
         classes: &[0x1234, 0x5678],
         wrapper_implementation: 80,
-        wrappers: Default::default(),
+        main_world_wrapper: 0,
+        item_wrappers: Default::default(),
         generation: 8,
         current_generation: core::ptr::from_ref(&GENERATION) as u64,
-        extra_state: 16,
-        fixed: Some(FixedIndexedStorage {
-            flags: 17,
-            mask: 8,
-            length: 24,
-            items: 40,
-        }),
+        fixed: Some(FixedIndexedStorage { flags: 17, mask: 8 }),
         length: 20,
         items: 32,
-        cached_item: 48,
-        cached_index: 52,
+        cached_item: 40,
+        cached_index: 44,
     };
     let program = assemble(|_| {
         vec![
@@ -3509,19 +3365,16 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
             }
         });
         let mut object = [0u64; 11];
-        let mut weak = [object.as_ptr() as u64];
         let result = [0u64; 2];
         let mut result_weak = [result.as_ptr() as u64];
         let target = low_cell(&[result_weak.as_ptr() as u64]);
         let items = [0, compressed(target) as u32];
-        let fixed_items = [target.as_ptr() as u64];
         let mut implementation = [
-            weak.as_ptr() as u64,
+            object.as_ptr() as u64,
             GENERATION,
             2 << 32,
-            1,
+            0,
             items.as_ptr() as u64,
-            fixed_items.as_ptr() as u64,
             0, // A single cached entry and its index
         ];
         object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
@@ -3540,19 +3393,16 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         object[9] += 1;
         assert_eq!(read(&object, 1), fallback);
         object[9] -= 1;
-        implementation[2] |= 1;
-        assert_eq!(read(&object, 1), fallback);
-        implementation[2] &= !1;
         implementation[1] = 0;
         assert_eq!(read(&object, 1), fallback);
         implementation[2] |= 8 << 8;
-        assert_eq!(read(&object, 0), object_value(&result));
+        assert_eq!(read(&object, 1), object_value(&result));
+        assert_eq!(read(&object, 2), fallback);
+        implementation[0] = 0;
         assert_eq!(read(&object, 1), fallback);
-        weak[0] = 0;
-        assert_eq!(read(&object, 0), fallback);
-        weak[0] = object.as_ptr() as u64;
+        implementation[0] = object.as_ptr() as u64;
         result_weak[0] = 0;
-        assert_eq!(read(&object, 0), fallback);
+        assert_eq!(read(&object, 1), fallback);
 
         // A live list with no known length or no cached items needs the ordinary getter.
         result_weak[0] = result.as_ptr() as u64;
@@ -3562,13 +3412,13 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         implementation[2] = 2 << 32;
         implementation[4] = 0;
         assert_eq!(read(&object, 1), fallback);
-        implementation[6] = compressed(target) | (1 << 32);
+        implementation[5] = compressed(target) | (1 << 32);
         assert_eq!(read(&object, 1), object_value(&result));
         assert_eq!(read(&object, 0), fallback);
-        assert_eq!(implementation[6], compressed(target) | (1 << 32));
+        assert_eq!(implementation[5], compressed(target) | (1 << 32));
         implementation[1] = 0;
         assert_eq!(read(&object, 1), fallback);
-        std::hint::black_box((&object, &weak, &implementation, &items, &fixed_items, &result_weak));
+        std::hint::black_box((&object, &implementation, &items, &result_weak));
     }
 }
 
@@ -3580,10 +3430,8 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
     #[repr(C)]
     struct Implementation {
         generation: u64,
-        cached: u32,
-        fixed: u32,
+        length: u32,
         flags: u8,
-        extra_state: u8,
     }
 
     let function = low_cell(&[0; 4]);
@@ -3594,27 +3442,20 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
     let generation = 1_u64 << 32;
     let mut implementation = Implementation {
         generation,
-        cached: 21,
-        fixed: 42,
+        length: 21,
         flags: 0,
-        extra_state: 0,
     };
     fake.object[10] = core::ptr::from_ref(&implementation) as u64;
-    let fixed = Some(FixedIndexedStorage {
-        flags: 16,
-        mask: 8,
-        length: 12,
-        items: 0,
-    });
+    let fixed = Some(FixedIndexedStorage { flags: 12, mask: 8 });
     fake.object[9] = 0x1234;
     let read = |fixed| {
         let storage = DirectIndexedGetter {
             classes: &[0x1234],
             wrapper_implementation: 80,
-            wrappers: Default::default(),
+            main_world_wrapper: 0,
+            item_wrappers: Default::default(),
             generation: 0,
             current_generation: core::ptr::from_ref(&generation) as u64,
-            extra_state: 17,
             fixed,
             length: 8,
             items: 0,
@@ -3630,6 +3471,7 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
             },
             field: DirectGetterField::new(8, FieldKind::IndexedLength),
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         instruction_result(run_direct_getter(
             &fake,
@@ -3641,16 +3483,13 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
         .0
     };
     assert_eq!(read(fixed), value::int32(21));
-    implementation.extra_state = 1;
-    assert_eq!(read(fixed), EXITED);
-    implementation.extra_state = 0;
     implementation.generation = 0;
     assert_eq!(read(fixed), EXITED);
     implementation.flags = 8;
-    assert_eq!(read(fixed), value::int32(42));
+    assert_eq!(read(fixed), value::int32(21));
     assert_eq!(read(None), EXITED);
     implementation.generation = generation;
-    implementation.cached = u32::MAX;
+    implementation.length = u32::MAX;
     assert_eq!(read(None), EXITED);
     std::hint::black_box((&accessor, &implementation, &generation));
 }
@@ -3679,6 +3518,7 @@ fn floating_point_getters_box_numbers_just_like_arithmetic() {
             },
             field: DirectGetterField::new(0, value),
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         fake.object[10] = core::ptr::from_ref(&bits) as u64;
         // Exercise both an unboxed load and the tagged result of the accessor call's inline path.
@@ -3716,6 +3556,7 @@ fn direct_getters_check_the_host_class_and_unsigned_range() {
             },
             field,
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         read_direct_getter(&fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
     };
@@ -3772,14 +3613,15 @@ fn direct_getters_check_the_host_class_and_unsigned_range() {
     std::hint::black_box((&accessor, &implementation, &parent_class, &host_class));
 }
 
-fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
+fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool, receiver_wrapper: bool) {
     use crate::snapshot::{DirectGetter, DirectGetterField, FieldKind, PropertyCacheKind, WrapperOffsets};
 
     // A wrapper whose implementation is in its word 10, with an accessor
     // property 1 whose getter reads the implementation's word 2 (or, as a
     // compressed pointer, the high half of it), and the main world wrapper
     // of that through the implementation's word 1 and the weak reference's
-    // word 1.
+    // word 1. With `receiver_wrapper`, the wrapper's own implementation holds
+    // it in word 1 directly.
     let function = low_cell(&[0; 4]);
     let mut accessor = vec![0u64; 3];
     accessor[1] = compressed(function);
@@ -3794,7 +3636,12 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
         result_implementation.as_ptr() as u64
     };
     let mut weak = vec![0, fake.object.as_ptr() as u64];
-    let mut implementation = vec![0, weak.as_ptr() as u64, result_implementation_field];
+    let wrapper_field = if receiver_wrapper {
+        fake.object.as_ptr() as u64
+    } else {
+        weak.as_ptr() as u64
+    };
+    let mut implementation = vec![0, wrapper_field, result_implementation_field];
     fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
     fake.object[9] = 0x1234;
     fake.object[10] = implementation.as_ptr() as u64;
@@ -3813,6 +3660,7 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
             main_world_wrapper: 8,
             weak_impl_value: 8,
         },
+        receiver_wrapper: receiver_wrapper.then_some(8),
     };
     let get = |fake: &FakeCachedObject, exit| {
         read_direct_getter(fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
@@ -3844,8 +3692,13 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
     result_weak[1] = 0;
     check(&fake, EXITED);
     result_weak[1] = result.as_ptr() as u64;
-    weak[1] = 0x8000;
+    if receiver_wrapper {
+        implementation[1] = 0x8000;
+    } else {
+        weak[1] = 0x8000;
+    }
     check(&fake, EXITED);
+    implementation[1] = wrapper_field;
     weak[1] = fake.object.as_ptr() as u64;
     fake.object[1] = 0;
     check(&fake, EXITED);
@@ -4142,6 +3995,41 @@ fn get_by_value_of_string_characters() {
     assert_eq!(get(wide, value::int32(2)), character(b'y'));
     // Characters beyond ASCII take the slow path.
     assert_eq!(get(wide, value::int32(1)), MARKER);
+    // Static strings have their data in the table of static strings, at the offset above their tag byte. Without the
+    // table, they take the slow path.
+    let units: Vec<u16> = "blockquote".encode_utf16().collect();
+    let table = fake_string_data(&units, false) - 3 * 8;
+    let static_string = with_length(fake_string_with_storage(3 << 8 | 0x81, false), units.len() as u32);
+    let get_static = |index: u64, table: u64| {
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::GetByValue {
+                    keyed_feedback: 0,
+                    dst: r(5),
+                    base: argument(0),
+                    property: argument(1),
+                    cache: 0,
+                },
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[static_string, index],
+            |snapshot| {
+                snapshot.runtime.layout.single_ascii_character_strings = characters.as_ptr() as u64;
+                snapshot.runtime.layout.utf16_static_string_data = table;
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    assert_eq!(get_static(value::int32(0), table), character(b'b'));
+    assert_eq!(get_static(value::int32(9), table), character(b'e'));
+    assert_eq!(get_static(value::int32(10), table), MARKER);
+    assert_eq!(get_static(value::int32(0), 0), MARKER);
     // So do strings without storage, deferred ones, and other keys.
     assert_eq!(
         get(with_length(fake_string_with_storage(0, false), 1), value::int32(0)),

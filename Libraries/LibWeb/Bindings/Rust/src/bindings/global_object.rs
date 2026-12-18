@@ -26,7 +26,7 @@ use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
 
 unsafe extern "C" {
     fn web_bindings_for_each_active_window(ctx: *mut c_void, on_window: unsafe extern "C" fn(*mut c_void, *mut c_void));
-    fn web_bindings_window_associated_document(window: *mut c_void) -> *mut c_void;
+    pub(crate) fn web_bindings_window_associated_document(window: *mut c_void) -> *mut c_void;
     fn web_bindings_window_page_id(window: *mut c_void) -> u64;
     fn web_bindings_window_pdf_viewer_supported(window: *mut c_void) -> bool;
     fn web_bindings_window_has_sticky_activation(window: *mut c_void) -> bool;
@@ -251,5 +251,12 @@ impl CppWorkerGlobalScope {
     pub(crate) fn is_closing(&self) -> bool {
         // SAFETY: The WorkerGlobalScope is live.
         unsafe { web_bindings_worker_global_scope_is_closing(self.0.as_ptr()) }
+    }
+
+    /// The WorkerGlobalScope as an EventTarget.
+    pub(crate) fn as_event_target(&self) -> CppEventTarget {
+        // SAFETY: The WorkerGlobalScope is live, and is an EventTarget whose cell starts where the WorkerGlobalScope's
+        //         does, as EventTarget is its primary base class.
+        unsafe { CppEventTarget::from_raw(self.0.as_ptr()) }
     }
 }

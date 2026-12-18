@@ -30,8 +30,6 @@
 #include <LibGC/Internals.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Color.h>
-#include <LibGfx/Font/Font.h>
-#include <LibGfx/FourCC.h>
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
 #include <LibUnicode/TimeZone.h>
@@ -42,7 +40,6 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/CookieStore/CookieStore.h>
@@ -1578,6 +1575,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
 
     if (request == "scripting") {
         page->page().set_is_scripting_enabled(argument == "on");
+        page->page().invalidate_style_for_preference_change();
         return;
     }
 
@@ -1724,6 +1722,11 @@ void ConnectionFromClient::storage_area_write_acknowledged(Web::StorageAPI::Stor
 void ConnectionFromClient::storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
 {
     Web::StorageAPI::storage_area_did_refuse_write(area_id, move(keys), move(values));
+}
+
+void ConnectionFromClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    Web::StorageAPI::storage_area_did_fail_write(area_id);
 }
 
 void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values)
@@ -2300,7 +2303,7 @@ void ConnectionFromClient::request_accessibility_tree(Web::PageId page_id)
     }
 }
 
-void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value)
+void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
     if (auto page = this->page(page_id); page.has_value()) {
         auto* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID(node_id));
@@ -2322,18 +2325,58 @@ void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64
         // mark it as the page's AT focus target — which is painted as a browser overlay (see outline_data_for_paint).
         // Keyboard activation and form state stay wherever the user last explicitly focused.
         auto show_accessibility_focus_ring = [&element]() {
-            Web::HTML::ScrollIntoViewOptions scroll_options;
-            scroll_options.block = Web::Bindings::ScrollLogicalPosition::Nearest;
-            scroll_options.inline_ = Web::Bindings::ScrollLogicalPosition::Nearest;
-            element.scroll_into_view(scroll_options, nullptr);
+            Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Auto, Web::Bindings::ScrollLogicalPosition::Nearest, Web::Bindings::ScrollLogicalPosition::Nearest);
             element.document().set_accessibility_focus_target(&element);
         };
 
         if (action == "set_value"sv) {
             auto* input = as_if<Web::HTML::HTMLInputElement>(element);
-            if (!input || walked_up_from_text || !value.has_value() || &input->document().page() != &page->page() || !input->document().is_fully_active())
+            auto* number = value.get_pointer<double>();
+            if (!input || walked_up_from_text || !number || &input->document().page() != &page->page() || !input->document().is_fully_active())
                 return;
-            input->set_slider_value_from_user(*value, Web::HTML::HTMLInputElement::CommitChange::Yes);
+            input->set_slider_value_from_user(*number, Web::HTML::HTMLInputElement::CommitChange::Yes);
+        } else if (action == "set_text_selection"sv || action == "set_text"sv || action == "replace_selected_text"sv) {
+            auto* control = as_if<Web::HTML::FormAssociatedTextControlElement>(element);
+            if (walked_up_from_text || !control)
+                return;
+            auto* range = value.get_pointer<WebView::AccessibilityTextRange>();
+            auto* text = value.get_pointer<Utf16String>();
+            if (action == "set_text_selection"sv ? !range : !text)
+                return;
+
+            auto can_perform_action = [&] {
+                return range ? control->can_select_accessible_text(page->page()) : control->can_edit_accessible_text(page->page());
+            };
+            if (!can_perform_action())
+                return;
+
+            element.document().set_accessibility_focus_target(nullptr);
+            element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
+            if (!element.is_focused() || !can_perform_action())
+                return;
+
+            if (range) {
+                if (range->start > range->end || range->end > control->relevant_value().length_in_code_units())
+                    return;
+                control->set_the_selection_range(range->start, range->end, Web::HTML::SelectionDirection::None, Web::HTML::SelectionSource::UI);
+            } else if (auto* navigable = as_if<Web::HTML::LocalNavigable>(element.document().navigable().ptr())) {
+                if (action == "set_text"sv) {
+                    auto start = control->selection_start();
+                    auto end = control->selection_end();
+                    auto direction = control->selection_direction_state();
+                    auto original_value = control->relevant_value();
+                    auto length = original_value.length_in_code_units();
+                    control->set_the_selection_range(0, length);
+                    (void)navigable->event_handler().insert_replacement_text(*text);
+                    if (control->relevant_value() == original_value
+                        && control->selection_start() == 0 && control->selection_end() == length
+                        && control->selection_direction_state() == Web::HTML::SelectionDirection::None)
+                        control->set_the_selection_range(start, end, direction);
+                } else {
+                    (void)navigable->event_handler().insert_replacement_text(*text);
+                }
+            }
+            update_input_method_state(page_id);
         } else if (action == "press"sv || action == "click"sv) {
             if (auto* html_element = as_if<Web::HTML::HTMLElement>(element))
                 html_element->click();
@@ -3146,6 +3189,8 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
                     builder.append(" selected"sv);
                 if (node->is_editable)
                     builder.append(" editable"sv);
+                if (auto const& range = node->details->text_control_selection_utf16; range.has_value() && range->start != range->end)
+                    builder.appendff(" selection={}-{}", range->start, range->end);
                 if (node->is_password)
                     builder.append(" password"sv);
                 if (node->is_multi_line)
@@ -3216,101 +3261,10 @@ void ConnectionFromClient::generate_text_fragment_url(Web::PageId page_id, u64 r
     async_did_generate_text_fragment_url(page_id, request_id, move(generated_url));
 }
 
-static WebView::DictionaryLookupTextStyle dictionary_lookup_text_style_from_layout_node(Web::Layout::Node const& layout_node, double scale)
-{
-    auto const& font = layout_node.first_available_font();
-    return {
-        .font_family = MUST(font.family().view().to_utf8()),
-        .ui_point_size = font.pixel_size() * static_cast<float>(scale),
-        .optical_size = font.variation_settings().axes.get(Gfx::FourCC("opsz")),
-        .weight = font.weight(),
-        .slope = font.slope(),
-    };
-}
-
-static Web::Layout::Node const* layout_node_for_dictionary_lookup(Web::DOM::Node const& node)
-{
-    Web::Layout::ForcedReadScope read { node.document() };
-    for (auto const* current = &node; current; current = current->parent_or_shadow_host_node()) {
-        auto const* layout_node = current->layout_node(read);
-        if (layout_node && layout_node->has_style_or_parent_with_style())
-            return layout_node;
-    }
-
-    return nullptr;
-}
-
-static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin_for_range(Web::DOM::Range& range, Web::Page& page, Web::Layout::Node const& layout_node)
-{
-    auto& document = range.start_container()->document();
-    auto navigable = document.navigable();
-    if (!navigable)
-        return {};
-
-    auto rect = range.bounding_client_rect();
-    if (rect.width() <= 0 || rect.height() <= 0)
-        return {};
-
-    auto const& font = layout_node.first_available_font();
-    Web::CSSPixelPoint baseline_origin {
-        Web::CSSPixels::nearest_value_for(rect.x()),
-        Web::CSSPixels::nearest_value_for(rect.y() + font.pixel_metrics().ascent),
-    };
-    return page.css_to_device_point(navigable->to_page_position(baseline_origin)).to_type<int>();
-}
-
-void ConnectionFromClient::get_selected_text_for_lookup(Web::PageId page_id, u64 request_id)
+void ConnectionFromClient::get_dictionary_lookup(Web::PageId page_id, u64 request_id, Optional<Web::DevicePixelPoint> position)
 {
     auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_did_get_selected_text_for_lookup(page_id, request_id, {});
-        return;
-    }
-
-    auto navigable = page->page().hosted_focused_navigable();
-    auto text = navigable ? navigable->selected_text() : Utf16String {};
-    if (text.is_empty()) {
-        async_did_get_selected_text_for_lookup(page_id, request_id, {});
-        return;
-    }
-
-    auto document = navigable->active_document();
-    auto range = document ? document->get_selection()->range() : nullptr;
-    auto const* layout_node = range ? layout_node_for_dictionary_lookup(range->start_container()) : nullptr;
-    if (!layout_node && document) {
-        if (auto active_element = document->active_element())
-            layout_node = layout_node_for_dictionary_lookup(*active_element);
-    }
-
-    Optional<WebView::DictionaryLookupTextStyle> style;
-    Optional<Gfx::IntPoint> baseline_origin;
-    if (layout_node) {
-        // The word is drawn over the page as the user sees it, which the local root's visual viewport may magnify.
-        auto scale = navigable->page().client().zoom_level();
-        if (auto local_root_document = navigable->local_root()->active_document())
-            scale *= local_root_document->visual_viewport()->scale();
-        style = dictionary_lookup_text_style_from_layout_node(*layout_node, scale);
-        if (range)
-            baseline_origin = dictionary_lookup_baseline_origin_for_range(*range, page->page(), *layout_node);
-    }
-
-    async_did_get_selected_text_for_lookup(page_id, request_id, WebView::DictionaryLookup {
-                                                                    .text = text.to_utf8(),
-                                                                    .style = move(style),
-                                                                    .baseline_origin = baseline_origin,
-                                                                });
-}
-
-void ConnectionFromClient::select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position)
-{
-    bool selected = false;
-#if defined(AK_OS_MACOS)
-    if (auto page = this->page(page_id); page.has_value())
-        selected = page->page().select_word_for_dictionary_lookup(position);
-#else
-    (void)position;
-#endif
-    async_did_select_word_for_dictionary_lookup(page_id, request_id, selected);
+    async_did_get_dictionary_lookup(page_id, request_id, page.has_value() ? page->page().dictionary_lookup(position) : Optional<WebView::DictionaryLookup> {});
 }
 
 void ConnectionFromClient::copy_selection(Web::PageId page_id)
@@ -4014,11 +3968,11 @@ void ConnectionFromClient::handle_file_return(Web::PageId, i32 error, Optional<I
     file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
-void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
+void ConnectionFromClient::request_extension_resource(Web::PageId page_id, URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
 {
     i32 const id = last_id++;
     m_requested_extension_resources.set(id, { page_id, move(on_complete) });
-    async_did_request_extension_resource(page_id, url, method, client_document_id, document_url, url_that_redirected, web_request_type, id);
+    async_did_request_extension_resource(page_id, url, method, client_document_id, has_origin_of_url_unlike_client, document_url, url_that_redirected, web_request_type, id);
 }
 
 // The reads that a page started end with it, so that what their callbacks hold does not outlive the page.
@@ -4256,7 +4210,7 @@ void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, u64 reque
         page->page().select_dropdown_closed(request_id, selected_item_id);
 }
 
-void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
+void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Optional<Vector<Web::Clipboard::SystemClipboardItem>> items)
 {
     if (auto page = this->page(page_id); page.has_value())
         page->page().retrieved_clipboard_entries(request_id, move(items));
@@ -4511,7 +4465,7 @@ void ConnectionFromClient::cookies_changed(Web::PageId page_id, Vector<HTTP::Coo
         if (!window)
             return;
 
-        window->cookie_store()->process_cookie_changes(cookies);
+        Web::CookieStore::process_cookie_changes(*window, cookies);
     }
 }
 

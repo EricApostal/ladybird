@@ -26,7 +26,7 @@ use crate::layout::value::*;
 use crate::layout::vm::*;
 use crate::layout_forward::Utf16StringDataHeader;
 use libjs_abi::direct_getter::{DirectGetter, FieldKind};
-use libjs_abi::{EnvironmentMode, PutKind, register, value as nan_box};
+use libjs_abi::{PutKind, register, value as nan_box};
 
 /// The imports the static assertions need to name the same types as the table.
 const STATIC_ASSERTIONS_PREAMBLE: &str = "\
@@ -51,7 +51,6 @@ use libjs_abi::direct_getter::DirectGetter;
 /// Build configuration that the layout depends on but Rust's own cfg cannot see.
 pub struct LayoutConfiguration {
     pub heap_region_offset_mask: u64,
-    pub primitive_storage_cage_offset_mask: u64,
     pub vm_stack_space_limit: u64,
 }
 
@@ -219,6 +218,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("PropertyLookupCache::Entry layout");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_TYPE", "PropertyLookupCache.entry_type", "u32", PropertyLookupCacheEntry, entry_type, 4, "nullable", "scalar");
+    w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY", PropertyLookupCacheEntryType::AddOwnProperty as u32);
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY", PropertyLookupCacheEntryType::GetMissingProperty as u32);
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_DICTIONARY_GENERATION", "PropertyLookupCache.shape_dictionary_generation", "u32", PropertyLookupCacheEntry, shape_dictionary_generation, 4, "nullable", "scalar", "cache_details");
@@ -343,10 +343,9 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "EXECUTION_CONTEXT_VARIABLE_ENVIRONMENT", "ExecutionContext.variable_environment", "Environment", ExecutionContext, variable_environment_in_frame, 8, "nullable", "cell", "environments");
     field!(w, "EXECUTION_CONTEXT_PRIVATE_ENVIRONMENT", "ExecutionContext.private_environment", "PrivateEnvironment", ExecutionContext, private_environment_in_frame, 8, "nullable", "cell");
     field!(w, "EXECUTION_CONTEXT_YIELD_CONTINUATION", "ExecutionContext.yield_continuation", "u32", ExecutionContext, yield_continuation, 4, "nullable", "scalar");
-    field!(w, "EXECUTION_CONTEXT_YIELD_IS_AWAIT", "ExecutionContext.yield_is_await", "bool", ExecutionContext, yield_is_await, 1, "nullable", "scalar");
-    field!(w, "EXECUTION_CONTEXT_YIELD_VALUE_IS_ITERATOR_RESULT", "ExecutionContext.yield_value_is_iterator_result", "bool", ExecutionContext, yield_value_is_iterator_result, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_CALLER_IS_CONSTRUCT", "ExecutionContext.caller_is_construct", "bool", ExecutionContext, caller_is_construct, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_FRAME_INITIALIZED", "ExecutionContext.frame_initialized", "bool", ExecutionContext, frame_initialized, 1, "nullable", "scalar");
+    field!(w, "EXECUTION_CONTEXT_SUSPEND_KIND", "ExecutionContext.suspend_kind", "u8", ExecutionContext, suspend_kind, 1, "nullable", "scalar");
     field!(w, "EXECUTION_CONTEXT_THIS_VALUE", "ExecutionContext.this_value", "Value", ExecutionContext, this_value, 8, "nullable", "scalar", "this_and_executable");
     field!(w, "EXECUTION_CONTEXT_EXECUTABLE", "ExecutionContext.executable", "Executable", ExecutionContext, executable, 8, "nullable", "cell", "this_and_executable");
     field!(w, "EXECUTION_CONTEXT_CALLER_FRAME", "ExecutionContext.caller_frame", "ExecutionContext", ExecutionContext, caller_frame, 8, "nullable", "scalar");
@@ -406,6 +405,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "VM_DISPATCH_TABLES", VmHead, dispatch_tables);
     w.line("field VM.dispatch_tables Sequence<u64> VM_DISPATCH_TABLES embedded scalar");
     field!(w, "VM_CURRENT_REALM", "VM.current_realm", "Realm", VmHead, current_realm, 8, "nullable", "cell");
+    field!(w, "VM_UTF16_STATIC_STRING_DATA", "VM.utf16_static_string_data", "u64", VmHead, utf16_static_string_data, 8, "nonnull", "scalar");
     w.constant("DISPATCH_TABLE_INDEX_MASK", DISPATCH_TABLE_INDEX_MASK);
     offset!(w, "VM_INTERPRETER_STACK_TOP", VmHead, interpreter_stack.top);
     offset!(w, "VM_INTERPRETER_STACK_LIMIT", VmHead, interpreter_stack.limit);
@@ -447,17 +447,9 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.line("field Executable.environment_coordinate_caches Sequence<EnvironmentCoordinateEntry> EXECUTABLE_ENVIRONMENT_COORDINATE_CACHES_DATA nullable scalar");
     field!(w, "EXECUTABLE_CALL_CACHES", "Executable.call_caches", "u64", ExecutableHead, call_caches, 8, "nullable", "scalar");
     field!(w, "EXECUTABLE_CALL_METADATA", "Executable.call_metadata", "u64", ExecutableHead, call_metadata, 8, "nullable", "scalar");
-    offset!(w, "EXECUTABLE_IDENTIFIER_TABLE", ExecutableHead, identifier_table);
-    w.line("field Executable.identifier_table Sequence<u64> EXECUTABLE_IDENTIFIER_TABLE nonnull scalar");
     w.section("ObjectShapeCache layout");
     offset!(w, "EXECUTABLE_OBJECT_SHAPE_CACHES", ExecutableHead, object_shape_caches.data);
-    w.line("field Executable.object_shape_caches u64 EXECUTABLE_OBJECT_SHAPE_CACHES nonnull scalar");
-    size!(w, "OBJECT_SHAPE_CACHE_SIZE", ObjectShapeCache);
-    field!(w, "OBJECT_SHAPE_CACHE_SHAPE", "ObjectShapeCache.shape", "Shape", ObjectShapeCache, shape, 8, "nullable", "cell");
-    offset!(w, "OBJECT_SHAPE_CACHE_OFFSETS", ObjectShapeCache, property_offsets.data);
-    offset!(w, "OBJECT_SHAPE_CACHE_OFFSET_COUNT", ObjectShapeCache, property_offsets.size);
-    w.line("field ObjectShapeCache.offsets Sequence<u32> OBJECT_SHAPE_CACHE_OFFSETS nullable scalar");
-    w.line("field ObjectShapeCache.offset_count u32 OBJECT_SHAPE_CACHE_OFFSET_COUNT nullable scalar");
+    w.line("field Executable.object_shape_caches Sequence<Shape> EXECUTABLE_OBJECT_SHAPE_CACHES nonnull scalar");
 
     w.section("CallCache layout");
     offset!(w, "CALL_CACHE_CALLEE", CallCache, callee);
@@ -480,7 +472,6 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "WATCHPOINT_SET_VALID", "WatchpointSet.valid", "bool", WatchpointSet, valid, 1, "nonnull", "scalar");
 
     w.section("DeclarativeEnvironment layout");
-    field!(w, "DECLARATIVE_ENVIRONMENT_RARE_DATA", "DeclarativeEnvironment.rare_data", "DeclarativeEnvironmentRareData", DeclarativeEnvironment, rare_data, 4, "nullable", "compressed");
     field!(w, "DECLARATIVE_ENVIRONMENT_SERIAL", "DeclarativeEnvironment.serial_number", "u64", GlobalDeclarativeEnvironment, serial_number, 8, "nullable", "scalar");
 
     w.section("GlobalVariableCache layout");
@@ -570,6 +561,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     // interpreter supports.
     w.section("Utf16String layout");
     w.constant("UTF16_SHORT_STRING_FLAG", 1);
+    // The tag byte of a static string has this flag too, which no short string has: its byte count is 7 at most.
+    w.constant("UTF16_STATIC_STRING_FLAG", 0x80);
+    // Above its tag byte, the word of a static string holds the offset of its data in the table of static strings,
+    // in 8-byte words (see ak::STATIC_STRING_OFFSET_SHIFT).
+    w.constant("UTF16_STATIC_STRING_OFFSET_SHIFT", 8);
     w.constant("UTF16_SHORT_STRING_BYTE_COUNT_SHIFT_COUNT", 2);
     w.constant("UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", 0);
     w.constant("UTF16_SHORT_STRING_STORAGE", 1);
@@ -596,33 +592,9 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "PRIVATE_ENVIRONMENT_OUTER", "PrivateEnvironment.outer", "PrivateEnvironment", PrivateEnvironment, outer, 4, "nullable", "compressed");
 
     w.section("DeclarativeEnvironment binding storage layout");
-    field!(w, "DECLARATIVE_ENVIRONMENT_SHAPE", "DeclarativeEnvironment.shape", "EnvironmentShape", Environment, shape, 4, "nullable", "compressed");
     offset!(w, "DECLARATIVE_ENVIRONMENT_BINDING_VALUES", DeclarativeEnvironment, binding_values);
-    offset!(w, "DECLARATIVE_ENVIRONMENT_RARE_DATA_BINDING_FLAGS", DeclarativeEnvironmentRareData, binding_flags);
-    offset!(w, "ENVIRONMENT_SHAPE_BINDING_FLAGS", EnvironmentShape, binding_flags);
-    w.constant("BINDING_FLAG_MUTABLE", BINDING_FLAG_MUTABLE);
     offset!(w, "BINDING_VALUES_DATA_PTR", DeclarativeEnvironment, binding_values);
     w.line("field DeclarativeEnvironment.binding_values BindingValues BINDING_VALUES_DATA_PTR nonnull scalar");
-    offset!(w, "BINDING_FLAGS_DATA_PTR", DeclarativeEnvironmentRareData, binding_flags.data);
-    w.line("field DeclarativeEnvironmentRareData.binding_flags BindingFlags BINDING_FLAGS_DATA_PTR nonnull scalar");
-    offset!(w, "ENVIRONMENT_SHAPE_BINDING_FLAGS_DATA_PTR", EnvironmentShape, binding_flags.data);
-    offset!(w, "ENVIRONMENT_SHAPE_BINDING_FLAGS_SIZE", EnvironmentShape, binding_flags.size);
-    w.line("field EnvironmentShape.binding_flags_size u32 ENVIRONMENT_SHAPE_BINDING_FLAGS_SIZE nullable scalar");
-    w.line("field EnvironmentShape.binding_flags BindingFlags ENVIRONMENT_SHAPE_BINDING_FLAGS_DATA_PTR nonnull scalar");
-
-    offset!(w, "DECLARATIVE_ENVIRONMENT_BINDING_COUNT", DeclarativeEnvironment, binding_count);
-    w.line("field DeclarativeEnvironment.binding_count u32 DECLARATIVE_ENVIRONMENT_BINDING_COUNT nullable scalar");
-    field!(w, "ENVIRONMENT_INLINE_BINDING_CAPACITY", "DeclarativeEnvironment.inline_binding_capacity", "u8", Environment, inline_binding_capacity, 1, "nullable", "scalar");
-    w.line("field DeclarativeEnvironment.binding_values_or_null BindingValues BINDING_VALUES_DATA_PTR nullable scalar");
-    // NB: Binding values outside of the cell are in value storage, like indexed elements.
-    w.line("field BindingValues.capacity u32 INDEXED_ELEMENTS_CAPACITY nullable scalar");
-    offset!(w, "ENVIRONMENT_SHAPE_BINDING_NAMES", EnvironmentShape, binding_names);
-    w.line("field EnvironmentShape.binding_names Sequence<u64> ENVIRONMENT_SHAPE_BINDING_NAMES nonnull scalar");
-    field!(w, "ENVIRONMENT_SHAPE_HAS_UNIQUE_BINDING_NAMES", "EnvironmentShape.has_unique_binding_names", "bool", EnvironmentShape, has_unique_binding_names, 1, "nullable", "scalar");
-    w.constant("BINDING_FLAG_STRICT", BINDING_FLAG_STRICT);
-    w.constant("BINDING_FLAG_CAN_BE_DELETED", BINDING_FLAG_CAN_BE_DELETED);
-    w.constant("ENVIRONMENT_MODE_LEXICAL", EnvironmentMode::Lexical as u8);
-    w.constant("WIDE_NAME_INDEX_MARK", WIDE_NAME_INDEX_MARK);
 
     w.section("EnvironmentCoordinate layout");
     offset!(w, "ENVIRONMENT_COORDINATE_HOPS", EnvironmentCoordinate, hops);
@@ -641,16 +613,6 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
     field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
     w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
-    w.hex_constant("PRIMITIVE_STORAGE_CAGE_OFFSET_MASK", configuration.primitive_storage_cage_offset_mask);
-    // NB: The offset mask is the low bits, which shifting the others out and back masks off.
-    assert_eq!(
-        configuration.primitive_storage_cage_offset_mask.leading_zeros() + configuration.primitive_storage_cage_offset_mask.trailing_ones(),
-        64
-    );
-    w.constant(
-        "PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT",
-        configuration.primitive_storage_cage_offset_mask.leading_zeros(),
-    );
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
 
     w.section("ByteLength layout");

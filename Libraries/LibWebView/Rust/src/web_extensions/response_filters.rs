@@ -20,29 +20,30 @@ use std::ffi::c_void;
 use crate::ffi_bytes::FfiBytes;
 use crate::rust_panic::abort_on_panic;
 
-/// The most body bytes that go to an extension in one message.
-pub const CHUNK_SIZE: usize = 64 * 1024;
 /// The most body bytes that an extension was sent and did not take yet, over all of its filters.
-pub const MAX_IN_FLIGHT_PER_EXTENSION: usize = 8 * 1024 * 1024;
+const MAX_IN_FLIGHT_PER_EXTENSION: usize = 8 * 1024 * 1024;
 /// The longest write.
-pub const MAX_WRITE_SIZE: usize = 32 * 1024 * 1024;
-pub const MAX_FILTERS_PER_EXTENSION: usize = 512;
-pub const MAX_FILTERS: usize = 4096;
+const MAX_WRITE_SIZE: usize = 32 * 1024 * 1024;
+const MAX_FILTERS_PER_EXTENSION: usize = 512;
+const MAX_FILTERS: usize = 4096;
 
 /// The error of a filter that could not start or that failed.
-pub const INVALID_REQUEST_ID: &str = "Invalid request ID";
+const INVALID_REQUEST_ID: &str = "Invalid request ID";
 /// The error of a filter whose response is a redirect.
-pub const CHANNEL_REDIRECTED: &str = "Channel redirected";
+const CHANNEL_REDIRECTED: &str = "Channel redirected";
 /// The error of a filter that kept as much of the body as it may without having written. The rest of the body goes on
 /// unfiltered.
-pub const RESPONSE_TOO_LARGE: &str = "Response body too large to filter";
+const RESPONSE_TOO_LARGE: &str = "Response body too large to filter";
+/// The error of a filter that wrote more than the page may be made to wait for, so the response failed.
+const OUTPUT_TOO_LARGE: &str = "Filtered response body too large";
 /// The error of a filter whose extension stopped responding. The rest of the body goes on unfiltered.
-pub const NOT_RESPONDING: &str = "The extension did not respond";
+const NOT_RESPONDING: &str = "The extension did not respond";
 
 /// Why RequestServer ended a filter without the whole body, as response_body_filter_failed() of
 /// RequestServerControlClient.ipc numbers it.
 const SERVER_FAILURE_REDIRECTED: u8 = 1;
 const SERVER_FAILURE_BODY_TOO_LARGE: u8 = 2;
+const SERVER_FAILURE_OUTPUT_TOO_LARGE: u8 = 3;
 
 /// A filter of RequestServer, which names a stream.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -53,7 +54,7 @@ struct StreamKey {
 
 /// What the Hub is to tell RequestServer of a filter, as RequestServerControl.ipc names it.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ServerCommand {
+enum ServerCommand {
     Write(Vec<u8>),
     Acknowledge(u32),
     Close,
@@ -61,7 +62,7 @@ pub enum ServerCommand {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Action {
+enum Action {
     /// More of the body, for the link's ondata.
     Deliver { link: u64, data: Vec<u8> },
     /// The link ends: onstop without an error, onerror with one.
@@ -77,7 +78,7 @@ pub enum Action {
 
 /// What a link asks for, as the renderer sends it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Command {
+enum Command {
     Write,
     Acknowledge,
     Close,
@@ -105,8 +106,8 @@ struct Usage {
 struct Link {
     id: u64,
     extension: String,
-    /// What RequestServer sent and waits to go to the extension. The Hub has not acknowledged it to RequestServer, which
-    /// passes it on itself if the link goes away.
+    /// What RequestServer sent and waits to go to the extension. The Hub has not acknowledged it to RequestServer,
+    /// which passes it on itself if the link goes away.
     input: VecDeque<Vec<u8>>,
     /// What was sent to the extension and it did not give to ondata yet, which goes on in its place if it goes away
     /// first. The renderer acknowledges a chunk as it gives it to ondata.
@@ -125,7 +126,7 @@ struct Stream {
 }
 
 #[derive(Default)]
-pub struct ResponseFilters {
+struct ResponseFilters {
     streams: HashMap<StreamKey, Stream>,
     links: HashMap<u64, StreamKey>,
     usage: HashMap<String, Usage>,
@@ -138,7 +139,7 @@ pub struct ResponseFilters {
 /// The outcome of an attach: the link, and the filter to ask RequestServer for with the decision of the event, if the
 /// link starts a stream.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Attached {
+struct Attached {
     pub link: u64,
     pub new_server_filter: Option<u64>,
 }
@@ -276,11 +277,15 @@ impl ResponseFilters {
     /// RequestServer ended the filter without the whole body, for the reason as it numbers them.
     pub fn server_failed(&mut self, server: u64, filter: u64, reason: u8) {
         let key = StreamKey { server, filter };
-        // NB: As in other browsers, the filter of a response that fails once its body started stops as if it were whole.
+        // NB: As in other browsers, the filter of a response that fails once its body started stops as if it were
+        //     whole.
         let error = if reason == SERVER_FAILURE_REDIRECTED {
             Some(CHANNEL_REDIRECTED)
         } else if reason == SERVER_FAILURE_BODY_TOO_LARGE {
             Some(RESPONSE_TOO_LARGE)
+        } else if reason == SERVER_FAILURE_OUTPUT_TOO_LARGE {
+            // NB: The filter may have had onstop already, and it must learn that its output was dropped.
+            Some(OUTPUT_TOO_LARGE)
         } else if self
             .streams
             .get(&key)
@@ -660,20 +665,33 @@ pub unsafe extern "C" fn web_extensions_response_filters_command(
     });
 }
 
-/// The link's extension, process or document went away, or, if `not_responding`, its process stopped responding, which
-/// then learns that the link failed.
+/// The links go away, for `reason`: 0 when their extension, process or document went away; 1 when their process
+/// stopped responding and 2 when their extension may no longer filter the responses, which the process then learns as
+/// the error.
 ///
 /// # Safety
-/// `sink` must be callable.
+/// `links` must point to `count` IDs, and `sink` must be callable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_extensions_response_filters_drop_link(
-    link: u64,
-    not_responding: bool,
+pub unsafe extern "C" fn web_extensions_response_filters_drop_links(
+    links: *const u64,
+    count: usize,
+    reason: u8,
     sink: &FfiResponseFilterSink,
 ) {
     abort_on_panic(|| {
+        let error = match reason {
+            0 => None,
+            1 => Some(NOT_RESPONDING),
+            _ => Some(INVALID_REQUEST_ID),
+        };
+        // SAFETY: The caller lends the IDs.
+        let links = unsafe { ak::slice_from_raw_parts(links, count) };
+        // NB: All go before the filters that stay are sent what the freed room lets them have, so that none that goes
+        //     is sent more.
         with_filters(sink, |filters| {
-            filters.drop_link(link, not_responding.then_some(NOT_RESPONDING));
+            for &link in links {
+                filters.drop_link(link, error);
+            }
         });
     });
 }
@@ -683,6 +701,8 @@ mod tests {
     use super::*;
 
     const SERVER: u64 = 1;
+    /// The most body bytes that RequestServer sends in one message.
+    const CHUNK_SIZE: usize = 64 * 1024;
 
     fn attach(filters: &mut ResponseFilters, request_id: u64, extension: &str) -> Attached {
         filters
@@ -959,6 +979,27 @@ mod tests {
             ));
             assert!(filters.is_empty());
         }
+    }
+
+    #[test]
+    fn a_filter_whose_output_overflows_ends_with_an_error_even_after_its_input_ended() {
+        let mut filters = ResponseFilters::default();
+        let only = attach(&mut filters, 7, "a");
+        let filter = only.new_server_filter.expect("a stream");
+        filters.server_data(SERVER, filter, b"abc".to_vec());
+        filters.server_finished(SERVER, filter);
+        filters.command(only.link, Command::Acknowledge, 3, Vec::new());
+        filters.command(only.link, Command::Write, 0, b"ABC".to_vec());
+        filters.take_actions();
+        filters.server_failed(SERVER, filter, SERVER_FAILURE_OUTPUT_TOO_LARGE);
+        assert!(has(
+            &filters.take_actions(),
+            &Action::End {
+                link: only.link,
+                error: Some(OUTPUT_TOO_LARGE)
+            }
+        ));
+        assert!(filters.is_empty());
     }
 
     #[test]

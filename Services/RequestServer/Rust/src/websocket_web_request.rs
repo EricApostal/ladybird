@@ -149,7 +149,10 @@ impl WebSocketWebRequest {
                 document_local_id,
                 status_code: SWITCHING_PROTOCOLS,
                 response_headers: to_wire_headers(headers),
+                status_line: ByteString::default(),
+                ip: ByteString::default(),
                 from_cache: false,
+                takes_supplied_credentials: false,
             }),
         };
         if !is_sent {
@@ -204,6 +207,8 @@ impl WebSocketWebRequest {
             network_error,
             was_stopped,
             awaited_web_request_id,
+            status_line: ByteString::default(),
+            ip: ByteString::default(),
             from_cache: false,
         });
     }

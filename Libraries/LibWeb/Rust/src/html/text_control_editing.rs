@@ -11,11 +11,11 @@
 //! the writing suggestions, and the cursor, see hooks::text_control_will_fire_user_edit_input_event() and
 //! hooks::text_control_did_fire_user_edit_input_event().
 //!
-//! The moves of the selection end of a text control that the user makes with the keyboard and the mouse live here too,
-//! but for the page that a move by a page goes, which C++ works out.
+//! The moves of the selection end of a text control that the user makes with the keyboard and the mouse live here too.
 
 use crate::css::css_pixels::CssPixels;
-use crate::dom::cssom_view::{self, host_of};
+use crate::dom::bindings::OnMainThreadByContract;
+use crate::dom::cssom_view::{self, LayoutMetric, ScrollBox, host_of};
 use crate::dom::dispatch;
 use crate::dom::hooks;
 use crate::dom::hooks::TextControlStep;
@@ -52,7 +52,10 @@ use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
 use crate::painting::ffi::{TextCaretMovement, text_caret_move};
 use crate::selection::caret_navigation::CachedSegmenter;
+use crate::selection::caret_navigation::SelectionAlteration;
+use crate::selection::caret_navigation::SelectionGranularity;
 use crate::selection::caret_navigation::grapheme_boundary;
+use crate::selection::caret_navigation::move_caret_for_editing;
 use crate::selection::caret_navigation::should_continue_beyond_word;
 use crate::selection::caret_navigation::{SelectionDirection, text_location_after_character_step};
 use crate::stage::MainThread;
@@ -170,19 +173,31 @@ pub(crate) fn handle_insert_of_units(
         user_typed_in_web_authentication_field(main_thread, control);
     }
 
-    let remaining_length = text_node
-        .text_max_length()
-        .map(|max_length| (max_length as usize).wrapping_sub(text_node.read(main_thread).data().units().len()));
-    let data_for_insertion = match data_string {
-        Some(data_string) if remaining_length.is_none_or(|remaining_length| remaining_length >= data.len()) => {
-            data_string.clone()
-        }
-        _ => ak::Utf16String::from_units_concatenation([units_slice(data, 0, remaining_length.unwrap_or(usize::MAX))]),
-    };
-
     let core = text_control_core(&control);
     let selection_start = core.selection_start();
     let selection_end = core.selection_end();
+    let mut insertion_length = data.len();
+    if let Some(max_length) = text_node.text_max_length() {
+        let length = text_node.read(main_thread).data().units().len();
+        let selected = (selection_end - selection_start) as usize;
+        let remaining = (max_length as usize).saturating_sub(length.saturating_sub(selected));
+        if remaining < insertion_length {
+            insertion_length = remaining;
+            if remaining > 0
+                && (0xd800..0xdc00).contains(&data.code_unit_at(remaining - 1))
+                && (0xdc00..0xe000).contains(&data.code_unit_at(remaining))
+            {
+                insertion_length -= 1;
+            }
+            if insertion_length == 0 {
+                return;
+            }
+        }
+    }
+    let data_for_insertion = match data_string {
+        Some(data_string) if insertion_length == data.len() => data_string.clone(),
+        _ => ak::Utf16String::from_units_concatenation([units_slice(data, 0, insertion_length)]),
+    };
 
     // Record the edit on the document's editing history so the user can undo it. Pastes never
     // coalesce with typing, like in the editing host path.
@@ -272,6 +287,32 @@ pub(crate) fn deletion_target_range(
                 if !should_continue_beyond_word(word) {
                     break;
                 }
+            }
+        } else if is_input_type("deleteSoftLineBackward") {
+            if start > 0 && text.read(main_thread).data().units().code_unit_at(start - 1) == u16::from(b'\n') {
+                start -= 1;
+            } else if control.class_id() == NodeClassId::HTMLInputElement {
+                start = 0;
+            } else {
+                let downstream = core.selection_end_affinity.get() == TEXT_AFFINITY_DOWNSTREAM;
+                let (node, offset, _) = move_caret_for_editing(
+                    main_thread,
+                    control.document(),
+                    (text, start, downstream),
+                    SelectionAlteration::Extend,
+                    SelectionDirection::Backward,
+                    SelectionGranularity::LineBoundary,
+                    None,
+                    0,
+                )?;
+                if node != text || offset > start {
+                    return None;
+                }
+                start = if offset == start {
+                    grapheme_boundary(main_thread, text, start, false).unwrap_or(start)
+                } else {
+                    offset
+                };
             }
         } else if is_input_type("deleteHardLineForward") {
             end = end_of_line(text.read(main_thread).data().units(), end);
@@ -707,12 +748,7 @@ pub(crate) fn move_cursor_for_user(
             return move_cursor_by_character(main_thread, control, SelectionDirection::Backward, collapse);
         }
         Movement::PreviousPage | Movement::NextPage => {
-            let step = if movement == Movement::NextPage {
-                TextControlStep::MoveCursorToNextPage
-            } else {
-                TextControlStep::MoveCursorToPreviousPage
-            };
-            return hooks::text_control_step(main_thread, control, step, collapse, SelectionSource::Ui);
+            return move_cursor_by_page(main_thread, control, movement == Movement::NextPage, collapse);
         }
         Movement::StartOfCurrentLine => on_lines(TextCaretMovement::LineStart),
         Movement::EndOfCurrentLine => on_lines(TextCaretMovement::LineEnd),
@@ -735,31 +771,50 @@ fn move_cursor_without_layout(
     }
 }
 
-/// Moves the selection end of `control` by a page of `page_distance` raw CSS pixels, forward where `forward` says so,
-/// and its start along with it where `collapse` says so, for C++, which works out the page and scrolls by it.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_move_cursor_by_page(
-    control: &NodeCell,
-    forward: bool,
-    collapse: bool,
-    page_distance: i32,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    let movement = if forward {
-        TextCaretMovement::NextPage
-    } else {
-        TextCaretMovement::PreviousPage
-    };
-    move_cursor_on_lines(
-        &mut main_thread,
-        control,
-        movement,
-        collapse,
-        CssPixels::from_raw(page_distance),
-    );
+/// Moves the selection end of `control` by a page, forward where `forward` says so, and its start along with it where
+/// `collapse` says so, as the user does.
+fn move_cursor_by_page(main_thread: &mut MainThread<'_>, control: NodeRef, forward: bool, collapse: bool) {
+    hooks::with_temporary_execution_context(main_thread, control, |main_thread| {
+        hooks::update_layout_for_caret_navigation(main_thread, control);
+        let document = control.document();
+        // SAFETY: The main thread token proves that this runs on the main thread.
+        let cx = unsafe { OnMainThreadByContract::new() };
+        let Some(layout_box) = ScrollBox::of_node(cx, document.cell(), control.cell()) else {
+            return;
+        };
+        let page_height = layout_box
+            .absolute_padding_box_rect()
+            .height
+            .to_int()
+            .min(hooks::window_inner_height(main_thread, document));
+        if page_height <= 0 {
+            return;
+        }
+        let mut distance = (f64::from(page_height) * 0.875) as i32;
+        if cfg!(target_os = "macos") {
+            distance = distance.max(page_height - 40);
+        }
+        let distance = distance.max(1);
+
+        // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in
+        //     the view. Extending the selection by a page only reveals its end, as any selection change does.
+        if collapse {
+            let scroll_top = cssom_view::scroll_position(main_thread, control, LayoutMetric::ScrollTop);
+            let step = f64::from(if forward { distance } else { -distance });
+            cssom_view::set_scroll_position(main_thread, control, LayoutMetric::ScrollTop, scroll_top + step);
+        }
+
+        let movement = if forward {
+            TextCaretMovement::NextPage
+        } else {
+            TextCaretMovement::PreviousPage
+        };
+        move_cursor_on_lines(
+            main_thread,
+            control,
+            movement,
+            collapse,
+            CssPixels::from_integer(i64::from(distance)),
+        );
+    });
 }

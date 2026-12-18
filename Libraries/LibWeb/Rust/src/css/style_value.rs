@@ -16,7 +16,7 @@ use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 
 use crate::css::css_tokenizer::{ParserSource, ParserTokenKind, SourcePosition, TokenizerInput};
-use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
+use crate::css::parser::arbitrary_substitution::{SubstitutionFunctionsPresence, may_substitute_an_attribute_value};
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
@@ -466,6 +466,18 @@ impl RetainedStyleValueData {
         }
     }
 
+    pub const fn none_static() -> Self {
+        Self {
+            pointer: std::ptr::null(),
+        }
+    }
+
+    pub const fn from_static(allocation: &'static crate::css::style_value_arc::StyleValueAllocation) -> Self {
+        Self {
+            pointer: std::ptr::from_ref(allocation.data_ref()).cast(),
+        }
+    }
+
     pub(crate) fn from_owned(data: StyleValueData) -> Self {
         Self::from_arc(shared_style_value(data))
     }
@@ -555,6 +567,21 @@ impl Drop for RetainedStyleValueData {
     }
 }
 
+/// Compile-time layout matching [`RetainedStyleValueDataList`]: a `usize` count immediately
+/// followed by `N` retained style values.
+#[repr(C)]
+pub struct StaticRetainedStyleValueDataList<const N: usize> {
+    #[allow(dead_code, reason = "read through the pointer to the values, which it precedes")]
+    length: usize,
+    values: [RetainedStyleValueData; N],
+}
+
+impl<const N: usize> StaticRetainedStyleValueDataList<N> {
+    pub const fn new(values: [RetainedStyleValueData; N]) -> Self {
+        Self { length: N, values }
+    }
+}
+
 /// A retained, Rust-owned array of shared style value data references, held by one pointer to its
 /// first element, with the element count in the word before it (null when empty). A list fits in
 /// the value holding it beside a few small fields.
@@ -565,6 +592,27 @@ pub struct RetainedStyleValueDataList {
 
 impl RetainedStyleValueDataList {
     const HEADER: usize = size_of::<usize>();
+
+    pub const fn empty_static() -> Self {
+        Self {
+            pointer: std::ptr::null_mut(),
+        }
+    }
+
+    /// Creates a list backed by static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// A non-empty returned list must never be dropped, as it would free `list` (e.g. it must live
+    /// inside a static that holds it for the lifetime of the process).
+    pub const unsafe fn from_static<const N: usize>(list: &'static StaticRetainedStyleValueDataList<N>) -> Self {
+        if N == 0 {
+            Self::empty_static()
+        } else {
+            Self {
+                pointer: std::ptr::from_ref(&list.values[0]).cast_mut(),
+            }
+        }
+    }
 
     fn layout(length: usize) -> std::alloc::Layout {
         const _: () = assert!(align_of::<RetainedStyleValueData>() <= size_of::<usize>());
@@ -707,6 +755,25 @@ macro_rules! retained_list {
     ($list:ident, $element:ty) => {
         #[allow(dead_code, reason = "not every list is both built and read on the Rust side")]
         impl $list {
+            /// Creates a list over static elements.
+            ///
+            /// # Safety
+            /// A non-empty returned list must never be dropped, as it would free `elements` (e.g.
+            /// it must live inside a static that holds it for the lifetime of the process).
+            pub const unsafe fn from_static(elements: &'static [$element]) -> Self {
+                if elements.is_empty() {
+                    Self {
+                        pointer: std::ptr::null_mut(),
+                        length: 0,
+                    }
+                } else {
+                    Self {
+                        pointer: elements.as_ptr().cast_mut(),
+                        length: elements.len(),
+                    }
+                }
+            }
+
             pub(crate) fn from_vec(elements: Vec<$element>) -> Self {
                 if elements.is_empty() {
                     return Self {
@@ -1028,9 +1095,9 @@ retained_list!(RetainedByteList, u8);
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct RetainedCounterDefinition {
-    name: CssString,
-    is_reversed: bool,
-    value: RetainedStyleValueData,
+    pub name: CssString,
+    pub is_reversed: bool,
+    pub value: RetainedStyleValueData,
 }
 
 impl RetainedCounterDefinition {
@@ -1480,9 +1547,9 @@ retained_list!(RetainedShapePointList, RetainedShapePoint);
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct RetainedNumericRangeByType {
-    value_type: u8,
-    min: f64,
-    max: f64,
+    pub value_type: u8,
+    pub min: f64,
+    pub max: f64,
 }
 
 impl RetainedNumericRangeByType {
@@ -1549,9 +1616,9 @@ impl PartialEq for RetainedGridTrackEntryList {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ColorBase {
-    pub(crate) has_color_type: bool,
-    pub(crate) color_type: u8,
-    pub(crate) color_syntax: u8,
+    pub has_color_type: bool,
+    pub color_type: u8,
+    pub color_syntax: u8,
 }
 
 /// Fetch context carried by a computed url() image. This is not part of the CSS value's
@@ -1677,6 +1744,18 @@ unsafe impl<T: Send> Send for StyleValueBox<T> {}
 unsafe impl<T: Sync> Sync for StyleValueBox<T> {}
 
 impl<T> StyleValueBox<T> {
+    /// Creates a box pointing to static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// The returned box must never be dropped, mutated or consumed by `into_inner`, as those free
+    /// or write `payload` (e.g. it must live inside a static that holds it for the lifetime of the
+    /// process). Cloning it makes an owned copy.
+    pub const unsafe fn from_static(payload: &'static T) -> Self {
+        Self {
+            pointer: std::ptr::NonNull::from_ref(payload),
+        }
+    }
+
     pub(crate) fn new(payload: T) -> Self {
         Self {
             pointer: std::ptr::NonNull::from(Box::leak(Box::new(payload))),
@@ -1787,19 +1866,19 @@ pub enum StyleValueData {
     Number { value: f64 },
     /// A CSS `<integer>`.
     Integer { value: i32 },
-    /// A CSS `<angle>`. The unit is the C++ `enum class AngleUnit : u8`, opaque to Rust.
+    /// A CSS `<angle>`. The unit is its index in the corresponding list in Units.json.
     Angle { unit: u8, value: f64 },
-    /// A CSS `<flex>`. The unit is the C++ `enum class FlexUnit : u8`, opaque to Rust.
+    /// A CSS `<flex>`. The unit is its index in the corresponding list in Units.json.
     Flex { unit: u8, value: f64 },
-    /// A CSS `<frequency>`. The unit is the C++ `enum class FrequencyUnit : u8`, opaque to Rust.
+    /// A CSS `<frequency>`. The unit is its index in the corresponding list in Units.json.
     Frequency { unit: u8, value: f64 },
-    /// A CSS `<length>`. The unit is the C++ `enum class LengthUnit : u8`, opaque to Rust.
+    /// A CSS `<length>`. The unit is its index in the corresponding list in Units.json.
     Length { unit: u8, value: f64 },
     /// A CSS `<percentage>`.
     Percentage { value: f64 },
-    /// A CSS `<resolution>`. The unit is the C++ `enum class ResolutionUnit : u8`, opaque to Rust.
+    /// A CSS `<resolution>`. The unit is its index in the corresponding list in Units.json.
     Resolution { unit: u8, value: f64 },
-    /// A CSS `<time>`. The unit is the C++ `enum class TimeUnit : u8`, opaque to Rust.
+    /// A CSS `<time>`. The unit is its index in the corresponding list in Units.json.
     Time { unit: u8, value: f64 },
     /// A basic shape. Kinds: inset (0), xywh (1) and rect (2) use five retained value slots;
     /// circle (3) and ellipse (4) use two; polygon (5) uses the fill rule and points; path (6)
@@ -2356,12 +2435,12 @@ pub struct ColorSchemePayload {
 }
 
 /// What an unresolved value's text holds, found once when the value is made from the components it
-/// tokenizes to: which substitution functions it uses (bits 0-5, in the order of
-/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 6), whether
-/// it calls a tree-counting function (bit 7), whether it references a custom property by name (bit
-/// 8), whether a reference names its property by anything but a plain identifier (bit 9), and
-/// whether the engine serialized the text from tokens, so that its comments only keep tokens apart
-/// (bit 10).
+/// tokenizes to: which substitution functions it uses (bits 0-7, in the order of
+/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 8), whether
+/// it calls a tree-counting function (bit 9), whether it references a custom property by name (bit
+/// 10), whether a reference names its property by anything but a plain identifier (bit 11), whether
+/// the engine serialized the text from tokens, so that its comments only keep tokens apart (bit 12),
+/// and whether an `attr()` may substitute what its attribute's value holds (bit 13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct UnresolvedFacts(u16);
@@ -2369,11 +2448,12 @@ pub struct UnresolvedFacts(u16);
 const _: () = assert!(size_of::<UnresolvedFacts>() == 2);
 
 impl UnresolvedFacts {
-    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 6;
-    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 7;
-    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 8;
-    const HIDES_A_REFERENCE: u16 = 1 << 9;
-    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 10;
+    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 8;
+    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 9;
+    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 10;
+    const HIDES_A_REFERENCE: u16 = 1 << 11;
+    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 12;
+    const SUBSTITUTES_AN_ATTRIBUTE_VALUE: u16 = 1 << 13;
 
     /// The facts of a value whose text tokenizes to `values` and uses the substitution functions
     /// `presence` says, beside those of the custom properties it references.
@@ -2382,8 +2462,10 @@ impl UnresolvedFacts {
             presence.attr,
             presence.dashed_function,
             presence.env,
+            presence.ident,
             presence.if_,
             presence.inherit,
+            presence.random_item,
             presence.var,
         ]
         .iter()
@@ -2395,6 +2477,9 @@ impl UnresolvedFacts {
         }
         if crate::css::parser::value_parser::contains_tree_counting_function(values) {
             bits |= Self::CALLS_TREE_COUNTING_FUNCTION;
+        }
+        if presence.attr && may_substitute_an_attribute_value(values) {
+            bits |= Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE;
         }
         Self(bits)
     }
@@ -2417,10 +2502,17 @@ impl UnresolvedFacts {
             attr: bit(0),
             dashed_function: bit(1),
             env: bit(2),
-            if_: bit(3),
-            inherit: bit(4),
-            var: bit(5),
+            ident: bit(3),
+            if_: bit(4),
+            inherit: bit(5),
+            random_item: bit(6),
+            var: bit(7),
         }
+    }
+
+    /// Whether the text may use substitution functions that the value of an attribute holds.
+    pub(crate) fn may_substitute_an_attribute_value(self) -> bool {
+        self.0 & Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE != 0
     }
 
     /// Whether the text is one CSS-wide keyword, beside whitespace.
@@ -2478,7 +2570,49 @@ pub struct UnresolvedPayload {
 
 const _: () = assert!(size_of::<UnresolvedPayload>() == 16);
 
+/// Compile-time layout matching [`UnresolvedPayload`] followed by `N` Latin-1 bytes,
+/// with no custom property references table.
+#[repr(C)]
+pub struct StaticUnresolvedLatin1<const N: usize> {
+    payload: UnresolvedPayload,
+    #[allow(dead_code, reason = "read through the payload, which the text follows")]
+    text: [u8; N],
+}
+
+impl<const N: usize> StaticUnresolvedLatin1<N> {
+    pub const fn new(
+        parsed_value: RetainedStyleValueData,
+        contains_attr_tainted_values: bool,
+        facts_bits: u16,
+        text: [u8; N],
+    ) -> Self {
+        assert!(N <= u32::MAX as usize);
+        assert!(
+            facts_bits & UnresolvedFacts::NAMES_CUSTOM_PROPERTIES == 0,
+            "a static unresolved value has no custom property references table"
+        );
+        Self {
+            payload: UnresolvedPayload {
+                parsed_value,
+                contains_attr_tainted_values,
+                units_are_latin1: true,
+                facts: UnresolvedFacts(facts_bits),
+                length: N as u32,
+            },
+            text,
+        }
+    }
+}
+
 impl UnresolvedPayload {
+    pub(crate) fn raw_facts_bits(&self) -> u16 {
+        self.facts.0
+    }
+
+    pub(crate) fn has_custom_property_references(&self) -> bool {
+        self.facts.names_custom_properties()
+    }
+
     /// The text the value was written as.
     pub(crate) fn source_text(&self) -> TokenizerInput<'_> {
         let length = self.length as usize;
@@ -2627,6 +2761,18 @@ struct UnresolvedTextShape {
 }
 
 impl UnresolvedBox {
+    /// Creates an `UnresolvedBox` pointing to static data inside an immortal [`StyleValueAllocation`].
+    ///
+    /// # Safety
+    /// The returned box must never be dropped or mutated, as those free or write `payload` (e.g.
+    /// it must live inside a static that holds it for the lifetime of the process). Cloning it
+    /// makes an owned copy.
+    pub const unsafe fn from_static<const N: usize>(payload: &'static StaticUnresolvedLatin1<N>) -> Self {
+        Self {
+            pointer: std::ptr::NonNull::from_ref(&payload.payload),
+        }
+    }
+
     /// The payload of a value written as `source_text`, which need not be well-formed UTF-16, and
     /// made of `components`, which uses the substitution functions `presence` says.
     pub(crate) fn new(
@@ -3798,19 +3944,16 @@ impl StyleValueData {
                     ..
                 } = unresolved_payload;
                 let source_text = unresolved_payload.source_text();
-                let presence_attr = &unresolved_payload.presence().attr;
-                let presence_dashed_function = &unresolved_payload.presence().dashed_function;
-                let presence_env = &unresolved_payload.presence().env;
-                let presence_if = &unresolved_payload.presence().if_;
-                let presence_inherit = &unresolved_payload.presence().inherit;
-                let presence_var = &unresolved_payload.presence().var;
+                let presence = unresolved_payload.presence();
                 source_text.hash(hasher);
-                write_bool(hasher, *presence_attr);
-                write_bool(hasher, *presence_dashed_function);
-                write_bool(hasher, *presence_env);
-                write_bool(hasher, *presence_if);
-                write_bool(hasher, *presence_inherit);
-                write_bool(hasher, *presence_var);
+                write_bool(hasher, presence.attr);
+                write_bool(hasher, presence.dashed_function);
+                write_bool(hasher, presence.env);
+                write_bool(hasher, presence.ident);
+                write_bool(hasher, presence.if_);
+                write_bool(hasher, presence.inherit);
+                write_bool(hasher, presence.random_item);
+                write_bool(hasher, presence.var);
                 write_bool(hasher, *contains_attr_tainted_values);
             }
             StyleValueData::Url(url_payload) => {
@@ -4511,18 +4654,6 @@ pub(crate) fn value_depends_on_color_scheme(value: &StyleValueData) -> bool {
     }
 }
 
-/// Whether a retained specified value may read font metrics while computing.
-pub(crate) fn value_may_depend_on_font_metrics(value: &StyleValueData) -> bool {
-    !crate::css::style_compute::value_is_computationally_independent(value)
-        .expect("font dependency requested for an unsupported value")
-}
-
-pub(crate) fn style_value_dependency_flags(value: &StyleValueData) -> u8 {
-    u8::from(value_depends_on_current_color(value))
-        | (u8::from(value_depends_on_color_scheme(value)) << 1)
-        | (u8::from(value_may_depend_on_font_metrics(value)) << 2)
-}
-
 pub(crate) fn retained_value_depends_on_current_color(value: &RetainedStyleValueData) -> bool {
-    style_value_dependency_flags(value.data()) & 1 != 0
+    value_depends_on_current_color(value.data())
 }

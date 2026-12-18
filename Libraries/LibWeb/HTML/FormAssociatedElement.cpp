@@ -6,8 +6,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/NeverDestroyed.h>
 #include <AK/Utf16StringBuilder.h>
+#include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/DOM/Document.h>
@@ -25,8 +25,6 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/EventHandler.h>
@@ -35,21 +33,6 @@
 #include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::HTML {
-
-FormAssociatedElement::FACERareData& FormAssociatedElement::ensure_face_rare_data()
-{
-    auto& face_rare_data = form_associated_element_to_html_element().ensure_form_associated_rare_data().face_rare_data;
-    if (!face_rare_data)
-        face_rare_data = make<FACERareData>();
-    return *face_rare_data;
-}
-
-FormAssociatedElement::FACERareData const& FormAssociatedElement::face_rare_data() const
-{
-    static NeverDestroyed<FACERareData> empty_data;
-    auto const* rare_data = form_associated_element_to_html_element().form_associated_rare_data();
-    return rare_data && rare_data->face_rare_data ? *rare_data->face_rare_data : *empty_data;
-}
 
 // NB: libweb_rust keeps the form owner, see Rust/src/html/form_owner.rs.
 HTMLFormElement* FormAssociatedElement::form()
@@ -60,11 +43,6 @@ HTMLFormElement* FormAssociatedElement::form()
 HTMLFormElement const* FormAssociatedElement::form() const
 {
     return static_cast<HTMLFormElement const*>(DOM::RustFFI::rust_html_form_owner(&form_associated_element_to_html_element()));
-}
-
-FormAssociatedElement::FACESubmissionValue const& FormAssociatedElement::face_submission_value() const
-{
-    return face_rare_data().submission_value;
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
@@ -121,19 +99,15 @@ bool FormAssociatedElement::is_mutable() const
 bool FormAssociatedElement::show_validation_message()
 {
     auto& element = form_associated_element_to_html_element();
-    auto validation_anchor = face_rare_data().validation_anchor.ptr();
-    auto& anchor = validation_anchor ? *validation_anchor : element;
+    auto* validation_anchor = const_cast<DOM::Node*>(DOM::RustFFI::rust_html_face_validation_anchor(&element));
+    auto& anchor = validation_anchor ? as<HTMLElement>(*validation_anchor) : element;
     if (!anchor.check_visibility({}))
         return false;
     DOM::RustFFI::rust_html_run_focusing_steps(&anchor, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
     // A focus handler can hide the anchor. Keep the focus decision, and omit the prompt for the hidden field.
     if (!anchor.check_visibility({}))
         return true;
-    DOM::Element::ScrollIntoViewOptions options;
-    options.block = DOM::Element::ScrollLogicalPosition::Nearest;
-    options.inline_ = DOM::Element::ScrollLogicalPosition::Nearest;
-    options.behavior = DOM::Element::ScrollBehavior::Instant;
-    anchor.scroll_into_view(options, nullptr);
+    DOM::web_dom_scroll_into_view(&anchor, nullptr, Bindings::ScrollBehavior::Instant, Bindings::ScrollLogicalPosition::Nearest, Bindings::ScrollLogicalPosition::Nearest);
 
     auto& document = anchor.document();
     auto navigable = document.navigable();
@@ -147,39 +121,6 @@ bool FormAssociatedElement::show_validation_message()
     auto position = navigable->to_page_position(CSSPixelPoint { rect.left(), rect.bottom() });
     document.page().client().page_did_show_validation_message(navigable->local_root()->id(), position, move(message));
     return true;
-}
-
-void FormAssociatedElement::set_face_validation_anchor(Badge<ElementInternals>, GC::Ptr<HTMLElement> value)
-{
-    ensure_face_rare_data().validation_anchor = value;
-}
-
-void FormAssociatedElement::set_face_submission_value(Badge<ElementInternals>, FACESubmissionValue const& value)
-{
-    ensure_face_rare_data().submission_value = value;
-}
-
-void FormAssociatedElement::set_face_state(Badge<ElementInternals>, FACESubmissionValue const& value)
-{
-    ensure_face_rare_data().state = value;
-}
-
-void FormAssociatedElement::RareData::visit_edges(GC::Cell::Visitor& visitor)
-{
-    if (!face_rare_data)
-        return;
-
-    face_rare_data->submission_value.visit(
-        [&visitor](GC::Ref<FileAPI::File> file) {
-            visitor.visit(file);
-        },
-        [](auto&) { });
-
-    face_rare_data->state.visit(
-        [&visitor](GC::Ref<FileAPI::File> file) {
-            visitor.visit(file);
-        },
-        [](auto&) { });
 }
 
 // NB: libweb_rust keeps the selection and runs the APIs of the selection, see Rust/src/html/text_control.rs.
@@ -206,6 +147,29 @@ bool FormAssociatedTextControlElement::selection_applies() const
 {
     auto const* input_element = as_if<HTMLInputElement>(text_control_to_html_element());
     return !input_element || input_element->selection_or_range_applies();
+}
+
+bool FormAssociatedTextControlElement::supports_accessible_text_ranges() const
+{
+    auto const* input = as_if<HTMLInputElement>(text_control_to_html_element());
+    if (!input || input->type_state() == HTMLInputElement::TypeAttributeState::Email)
+        return true;
+    return input->selection_or_range_applies() && input->type_state() != HTMLInputElement::TypeAttributeState::Password;
+}
+
+bool FormAssociatedTextControlElement::can_select_accessible_text(Page const& page) const
+{
+    auto const& element = text_control_to_html_element();
+    return &element.document().page() == &page && element.document().is_fully_active() && element.is_connected()
+        && supports_accessible_text_ranges() && !element.is_actually_disabled()
+        && element.get_attribute(ARIA::AttributeNames::aria_disabled).value_or({}) != "true"sv;
+}
+
+bool FormAssociatedTextControlElement::can_edit_accessible_text(Page const& page) const
+{
+    auto const& element = text_control_to_html_element();
+    return can_select_accessible_text(page) && element.is_mutable()
+        && element.get_attribute(ARIA::AttributeNames::aria_read_only).value_or({}) != "true"sv;
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setselectionrange
@@ -260,20 +224,11 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
 
         selection_was_changed(source);
         return;
-    case DOM::RustFFI::TextControlStep::FocusWithoutScrolling:
-        html_element.focus({ .prevent_scroll = true });
-        return;
     case DOM::RustFFI::TextControlStep::DidFocusWebAuthenticationField:
         html_element.document().page().client().page_did_focus_web_authentication_field(html_element.document().id());
         return;
     case DOM::RustFFI::TextControlStep::SelectionWasChangedBySource:
         selection_was_changed(source);
-        return;
-    case DOM::RustFFI::TextControlStep::MoveCursorToPreviousPage:
-        move_cursor_by_page(false, flag);
-        return;
-    case DOM::RustFFI::TextControlStep::MoveCursorToNextPage:
-        move_cursor_by_page(true, flag);
         return;
     }
     VERIFY_NOT_REACHED();
@@ -296,6 +251,8 @@ void FormAssociatedTextControlElement::did_fire_user_edit_input_event(DOM::Node*
     auto& html_element = as<HTMLElement>(*node);
     Editing::did_user_edit_text_control(html_element);
     html_element.fast_as<FormAssociatedTextControlElement>()->reveal_cursor_after_edit();
+    if (auto* input = as_if<HTMLInputElement>(html_element))
+        input->show_data_list_suggestions();
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-stringifier
@@ -316,12 +273,10 @@ static void reveal_cursor_in_scrolling_boxes(HTMLElement& element, DOM::Text* te
         return;
     if (!text_node || !text_node->is_connected())
         return;
-    auto& document = text_node->document();
-    Layout::ForcedReadScope read { document };
     auto offset = min<WebIDL::UnsignedLong>(selection_end, text_node->length());
     // OPTIMIZATION: A live range would stay registered with the document until it is garbage collected, and every change
     //               to the DOM would have to adjust it until then.
-    auto cursor = text_node->heap().allocate<DOM::StaticRange>(*text_node, offset, *text_node, offset);
+    auto cursor = DOM::StaticRange::create(*text_node, offset, *text_node, offset);
     // NB: A cursor on an empty line has no client rect to bring into view, and the text control already shows it.
     bool cursor_has_rect = false;
     DOM::RustFFI::rust_dom_range_client_rects(cursor.ptr(), &cursor_has_rect, [](void* has_rect, DOM::RustFFI::ClientRect) {
@@ -329,7 +284,7 @@ static void reveal_cursor_in_scrolling_boxes(HTMLElement& element, DOM::Text* te
     });
     if (!cursor_has_rect)
         return;
-    DOM::scroll_a_target_into_view(read, DOM::ScrollIntoViewTarget { static_cast<DOM::AbstractRange*>(cursor.ptr()) }, DOM::Element::ScrollBehavior::Instant, DOM::Element::ScrollLogicalPosition::Nearest, DOM::Element::ScrollLogicalPosition::Nearest);
+    DOM::web_dom_scroll_into_view(nullptr, cursor.ptr(), Bindings::ScrollBehavior::Instant, Bindings::ScrollLogicalPosition::Nearest, Bindings::ScrollLogicalPosition::Nearest);
 }
 
 void FormAssociatedTextControlElement::reveal_cursor_after_edit()
@@ -386,13 +341,15 @@ void FormAssociatedTextControlElement::selection_was_changed(SelectionSource sou
     auto& element = text_control_to_html_element();
     if (auto* input_element = as_if<HTMLInputElement>(element)) {
         schedule_a_selectionchange_event(*input_element, element.document());
+        if (source == SelectionSource::UI && input_element->is_open() && input_element->accepts_multiple_email_addresses())
+            input_element->show_data_list_suggestions();
     } else if (auto* text_area_element = as_if<HTMLTextAreaElement>(element)) {
         schedule_a_selectionchange_event(*text_area_element, element.document());
     } else {
         VERIFY_NOT_REACHED();
     }
 
-    if (element.document().page().accessibility_interested() && element.is_focused())
+    if (element.document().page().accessibility_interested())
         element.document().page().client().page_did_change_accessibility_tree();
 
     if (element.document().editing_follows_caret())
@@ -416,33 +373,6 @@ void FormAssociatedTextControlElement::selection_was_changed(SelectionSource sou
         if (navigable && !navigable->event_handler().is_handling_mouse_selection())
             scroll_cursor_into_view();
     }
-}
-
-void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, bool collapse)
-{
-    auto& element = text_control_to_html_element();
-    TemporaryExecutionContext temporary_execution_context { element.document().relevant_settings_object() };
-    Layout::ForcedReadScope read { element.document() };
-    element.document().update_layout_if_needed_for_node(element, DOM::UpdateLayoutReason::CursorLineNavigation);
-    auto* layout = element.layout_node(read);
-    auto window = element.document().window();
-    if (!layout || !window)
-        return;
-    auto page_height = min(Painting::absolute_padding_box_rect(*layout).height().to_int(), window->inner_height());
-    if (page_height <= 0)
-        return;
-    auto distance = static_cast<i32>(page_height * 0.875);
-#ifdef AK_OS_APPLE
-    distance = max(distance, page_height - 40);
-#endif
-    distance = max(distance, 1);
-
-    // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in the
-    //     view. Extending the selection by a page only reveals its end, as any selection change does.
-    if (collapse)
-        DOM::RustFFI::rust_dom_element_set_scroll_position(&element, DOM::RustFFI::LayoutMetric::ScrollTop, DOM::RustFFI::rust_dom_element_layout_metric(&element, DOM::RustFFI::LayoutMetric::ScrollTop) + (forward ? distance : -distance));
-
-    DOM::RustFFI::rust_html_text_control_move_cursor_by_page(&element, forward, collapse, CSSPixels(distance).raw_value());
 }
 
 GC::Ptr<DOM::Position> FormAssociatedTextControlElement::cursor_position() const
@@ -475,6 +405,8 @@ void set_associated_shadow_host_pseudo_element(DOM::Node* element, DOM::RustFFI:
             return CSS::PseudoElement::SliderThumb;
         case DOM::RustFFI::ShadowHostPseudoElement::FileSelectorButton:
             return CSS::PseudoElement::FileSelectorButton;
+        case DOM::RustFFI::ShadowHostPseudoElement::DetailsContent:
+            return CSS::PseudoElement::DetailsContent;
         }
         VERIFY_NOT_REACHED();
     }();

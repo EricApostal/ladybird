@@ -14,6 +14,7 @@
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <LibCompositing/Types.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 
@@ -101,11 +102,13 @@ public:
     // no page while the shown view has such an overlay.
     void overlays_of_view_may_have_changed(WebContentView&);
     void update_remote_layer_window_position();
+    void set_clip_page_window_to_widget(bool);
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     // The GPU that the hosts present on, when the window system says which one it presents on.
     static Optional<Gfx::GpuDeviceIdentity> presentation_gpu_device();
+    static Optional<Gfx::DrmRenderNode> presentation_render_node();
     static Vector<u64> presentation_drm_format_modifiers();
 
     // The part of the covered widget that the page's window covers, in device pixels. Qt paints the rest of the page of
@@ -196,6 +199,8 @@ private:
     void* m_remote_layer_window { nullptr };
     WId m_remote_layer_window_parent { 0 };
     Optional<QPoint> m_remote_layer_window_position;
+    bool m_clip_page_window_to_widget { false };
+    Optional<QSize> m_page_window_clip;
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW

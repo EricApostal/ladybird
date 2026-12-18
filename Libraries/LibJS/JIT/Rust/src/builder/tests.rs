@@ -272,10 +272,9 @@ fn if_else_merges_with_phis() {
     let program = assemble(|label| {
         vec![
             Instruction::Mov { dst: l(1), src: a(0) },
-            Instruction::JumpIf {
+            Instruction::JumpFalse {
                 condition: r(5),
-                true_target: label(2),
-                false_target: label(4),
+                target: label(4),
             },
             Instruction::Mov { dst: l(0), src: c(0) },
             Instruction::Jump { target: label(5) },
@@ -299,27 +298,27 @@ fn if_else_merges_with_phis() {
         [[B1]] (pc 0) <- [[B0]]:
           BranchTruthy ([[V2]]) -> [[B2]], [[B3]], fallback [[B4]]
         [[B2]] <- [[B1]]:
-          Jump [[B8]]
-        [[B3]] <- [[B1]]:
           Jump [[B7]]
+        [[B3]] <- [[B1]]:
+          Jump [[B8]]
         [[B4]] <- [[B1]]:
           [[V6]]:bool = ToBoolean ([[V2]])
           BranchBool ([[V6]]) -> [[B5]], [[B6]]
         [[B5]] <- [[B4]]:
-          Jump [[B8]]
-        [[B6]] <- [[B4]]:
           Jump [[B7]]
-        [[B7]] (pc 21) <- [[B3]], [[B6]]:
+        [[B6]] <- [[B4]]:
+          Jump [[B8]]
+        [[B7]] (pc 9) <- [[B2]], [[B5]]:
           Jump [[B9]]
-        [[B8]] (pc 13) <- [[B2]], [[B5]]:
+        [[B8]] (pc 17) <- [[B3]], [[B6]]:
           Jump [[B9]]
-        [[B9]] (pc 24) <- [[B7]], [[B8]]:
-          [[V14]] = Phi (#10, #0)
-          [[V15]] = CallSlowPath Exp @24 ([[V14]], [[V1]]) [[[FS0]]]
+        [[B9]] (pc 20) <- [[B7]], [[B8]]:
+          [[V14]] = Phi (#0, #10)
+          [[V15]] = CallSlowPath Exp @20 ([[V14]], [[V1]]) [[[FS0]]]
           [[V16]] = EmptyToUndefined ([[V15]])
           Return ([[V16]])
         frame states:
-          [[FS0]]: pc 24 after -> r6 {} frame [r6]
+          [[FS0]]: pc 20 after -> r6 {} frame [r6]
         ",
     );
 }
@@ -435,10 +434,9 @@ fn no_feedback_exit_covers_the_rest_of_its_block_only() {
         vec![
             add(0),
             add(1),
-            Instruction::JumpIf {
+            Instruction::JumpFalse {
                 condition: r(5),
-                true_target: label(3),
-                false_target: label(5),
+                target: label(5),
             },
             add(2),
             Instruction::Return { value: r(5) },
@@ -455,7 +453,7 @@ fn no_feedback_exit_covers_the_rest_of_its_block_only() {
         .filter_map(|node| match node.op {
             Op::Exit {
                 kind: crate::code::ExitKind::NoFeedback,
-            } => Some(node.pc),
+            } => node.frame_state.map(|state| graph.frame_state(state).pc),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -609,10 +607,9 @@ fn truthiness_fallback_calls_stay_in_loops() {
     let program = assemble(|label| {
         vec![
             Instruction::Mov { dst: l(0), src: c(0) },
-            Instruction::JumpIf {
+            Instruction::JumpTrueLoop {
                 condition: a(0),
-                true_target: label(1),
-                false_target: label(2),
+                target: label(1),
             },
             Instruction::Return { value: a(0) },
         ]
@@ -728,10 +725,9 @@ fn strict_equality_with_constants_compares_bits_and_feeds_branches_directly() {
                 lhs: l(1),
                 rhs: c(1),
             },
-            Instruction::JumpIf {
+            Instruction::JumpFalse {
                 condition: r(5),
-                true_target: label(4),
-                false_target: label(5),
+                target: label(5),
             },
             Instruction::Return { value: a(0) },
             Instruction::Return { value: l(1) },
@@ -769,7 +765,7 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
     let text = dump(&optimized_graph(&snapshot), &test_layout());
     assert!(text.contains("Float64StrictlyEquals"), "{text}");
     assert_eq!(text.matches("BranchIdentityComparable").count(), 1, "{text}");
-    assert!(text.contains("CallSlowPath StrictlyEquals"), "{text}");
+    assert!(text.contains(" = StrictlyEquals"), "{text}");
     assert!(!text.contains("CheckIdentityComparable"), "{text}");
 }
 
@@ -872,8 +868,8 @@ fn trivial_frame_operations_are_native() {
     let program = assemble(|_| {
         vec![
             Instruction::GetLexicalEnvironment { dst: r(5) },
-            Instruction::MovSrcUndefined { dst: r(6) },
-            Instruction::MovSrcUndefined { dst: r(3) },
+            Instruction::Mov { dst: r(6), src: c(0) },
+            Instruction::Mov { dst: r(3), src: c(0) },
             Instruction::IsCallable { dst: r(7), value: r(5) },
             Instruction::SetLexicalEnvironment { environment: r(5) },
             Instruction::LeavePrivateEnvironment,
@@ -883,8 +879,11 @@ fn trivial_frame_operations_are_native() {
             Instruction::Throw { src: l(0) },
         ]
     });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    let constants = snapshot.executables[0].constants;
+    snapshot[constants][0] = value::UNDEFINED;
     assert_dump(
-        &dump_of(&program),
+        &dump(&optimized_graph(&snapshot), &test_layout()),
         "
         [[B0]]:
           Jump [[B1]]
@@ -894,10 +893,10 @@ fn trivial_frame_operations_are_native() {
           [[V5]] = IsCallable ([[V2]])
           [[V6]]:pointer = SetLexicalEnvironment ([[V2]])
           LeavePrivateEnvironment
-          CallSlowPath Throw @21 ([[V5]]) [[[FS0]]]
+          CallSlowPath Throw @23 ([[V5]]) [[[FS0]]]
           Unreachable
         frame states:
-          [[FS0]]: pc 21 after {r3=#undefined}
+          [[FS0]]: pc 23 after {r3=#undefined}
         ",
     );
 }
@@ -1239,6 +1238,7 @@ pub(crate) mod property_access {
                             main_world_wrapper: 24,
                             weak_impl_value: 32,
                         },
+                        receiver_wrapper: None,
                     })
                 }),
             };
@@ -1387,10 +1387,9 @@ pub(crate) mod property_access {
             vec![
                 Instruction::Typeof { dst: r(5), src: a(0) },
                 Instruction::ToString { dst: r(7), value: a(0) },
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: a(0),
-                    true_target: label(3),
-                    false_target: label(4),
+                    target: label(4),
                 },
                 Instruction::Return { value: r(5) },
                 Instruction::Return { value: r(7) },
@@ -2248,26 +2247,18 @@ pub(crate) mod inlining {
               [[V15]] = Phi ([[V9]], [[V12]])
               EnsureFrameInitialized
               [[V16]] = CallSlowPath Add @16 ([[V6]], [[V15]]) [[[FS1]]]
-              BranchBindingMutable 2 ([[V5]]) -> [[B4]], [[B8]]
-            [[B4]] <- [[B3]]:
               [[V20]] = LoadEnvironmentBinding 2 ([[V5]])
-              BranchTaggedNotEquals ([[V20]], #empty) -> [[B5]], [[B9]]
-            [[B5]] <- [[B4]]:
+              BranchTaggedNotEquals ([[V20]], #empty) -> [[B4]], [[B6]]
+            [[B4]] <- [[B3]]:
               StoreEnvironmentBinding 2 ([[V5]], [[V16]])
-              Jump [[B6]]
-            [[B6]] <- [[B5]], [[B10]]:
               [[V29]] = EmptyToUndefined ([[V16]])
               Return ([[V29]])
             [[B7]] <- [[B1]] cold:
               [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
-            [[B8]] <- [[B3]] cold:
-              Jump [[B10]]
-            [[B9]] <- [[B4]] cold:
-              Jump [[B10]]
-            [[B10]] <- [[B8]], [[B9]] cold:
+            [[B6]] <- [[B3]] cold:
               CallSlowPath SetLexicalBinding @22 ([[V16]]) [[[FS2]]]
-              Jump [[B6]]
+              Unreachable
             frame states:
               [[FS0]]: pc 8 at {r5=[[V6]]}
               [[FS1]]: pc 16 after -> r7 {} frame [r7]
@@ -2295,29 +2286,21 @@ pub(crate) mod inlining {
               [[V20]] = Phi ([[V14]], [[V17]])
               PublishFrame
               [[V21]] = CallSlowPath Add @e1:16 ([[V11]], [[V20]]) [[[FS3]]]
-              BranchBindingMutable 2 ([[V10]]) -> [[B5]], [[B10]]
-            [[B5]] <- [[B4]]:
               [[V25]] = LoadEnvironmentBinding 2 ([[V10]])
-              BranchTaggedNotEquals ([[V25]], #empty) -> [[B6]], [[B11]]
-            [[B6]] <- [[B5]]:
+              BranchTaggedNotEquals ([[V25]], #empty) -> [[B5]], [[B10]]
+            [[B5]] <- [[B4]]:
               StoreEnvironmentBinding 2 ([[V10]], [[V21]])
-              Jump [[B7]]
-            [[B7]] <- [[B6]], [[B12]]:
               [[V34]] = EmptyToUndefined ([[V21]])
               Jump [[B8]]
-            [[B8]] <- [[B7]]:
+            [[B8]] <- [[B5]]:
               Return ([[V34]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
               [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
               Jump [[B4]]
             [[B10]] <- [[B4]] cold:
-              Jump [[B12]]
-            [[B11]] <- [[B5]] cold:
-              Jump [[B12]]
-            [[B12]] <- [[B10]], [[B11]] cold:
               CallSlowPath SetLexicalBinding @e1:22 ([[V21]]) [[[FS4]]]
-              Jump [[B7]]
+              Unreachable
             frame states:
               [[FS0]]: pc 1 at {} frame [a0]
               [[FS1]]: pc 1 after -> r5 {}
@@ -2393,14 +2376,10 @@ pub(crate) mod inlining {
             })
         };
         // An undefined `this` becomes the global this value.
-        let undefined_this = assemble(|_| {
-            vec![
-                Instruction::MovSrcUndefined { dst: r(6) },
-                call(r(5), a(0), r(6), vec![]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let dump = dump_inlined(&undefined_this, &callee, function(false, true));
+        let mut snapshot = snapshot_with_callee(&with_this(c(0)), &callee, function(false, true));
+        let constants = snapshot.executables[0].constants;
+        snapshot[constants][0] = value::UNDEFINED;
+        let dump = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(dump.contains("Return (#0xfff9000000006000)"), "{dump}");
         // Any other `this` must be an object.
         let dump = dump_inlined(&with_this(r(2)), &callee, function(false, true));
@@ -2417,10 +2396,9 @@ pub(crate) mod inlining {
         let callee = assemble(|label| {
             vec![
                 Instruction::Enter,
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: a(0),
-                    true_target: label(2),
-                    false_target: label(3),
+                    target: label(3),
                 },
                 Instruction::Jump { target: label(3) },
                 Instruction::Return { value: r(2) },
@@ -2554,7 +2532,7 @@ pub(crate) mod inlining {
         let creates_environment = assemble(|_| {
             vec![
                 Instruction::Enter,
-                Instruction::CreateVariableEnvironment { capacity: 1 },
+                Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
                 Instruction::Return { value: a(0) },
             ]
         });
@@ -2585,10 +2563,9 @@ pub(crate) mod inlining {
                     keys: r(5),
                     cursor: r(7),
                 },
-                Instruction::JumpIf {
+                Instruction::JumpFalseLoop {
                     condition: l(1),
-                    true_target: label(5),
-                    false_target: label(3),
+                    target: label(3),
                 },
                 Instruction::Return { value: l(0) },
             ]
@@ -2805,6 +2782,8 @@ pub(crate) mod inlining {
 }
 
 mod arguments {
+    use libjs_abi::ArgumentsKind;
+
     use super::*;
     use crate::builder::tests::inlining::call;
     use crate::builder::tests::property_access::add_caches;
@@ -2818,9 +2797,11 @@ mod arguments {
     fn create_arguments(mapped: bool) -> Instruction<'static> {
         Instruction::CreateArguments {
             dst: Some(l(0)),
-            kind: u8::from(!mapped),
-            is_immutable: false,
-            creates_parameter_bindings: false,
+            kind: if mapped {
+                ArgumentsKind::Mapped
+            } else {
+                ArgumentsKind::Unmapped
+            } as u8,
         }
     }
 
@@ -2962,6 +2943,7 @@ mod arguments {
             ]
         });
         assert!(build(&writes_argument, |_| {}).contains("Generic CreateArguments"));
+
         let reads_length = |mapped| {
             assemble(move |_| {
                 vec![

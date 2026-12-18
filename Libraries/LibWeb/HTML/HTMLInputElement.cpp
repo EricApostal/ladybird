@@ -231,40 +231,6 @@ bool HTMLInputElement::indeterminate() const
     return has_text_control_flag(DOM::RustFFI::INPUT_INDETERMINATE);
 }
 
-// https://html.spec.whatwg.org/multipage/input.html#compiled-pattern-regular-expression
-Optional<regex::ECMAScriptRegex> HTMLInputElement::compiled_pattern_regular_expression() const
-{
-    // 1. If the element does not have a pattern attribute specified, then return nothing. The element has no compiled pattern regular expression.
-    auto maybe_pattern = get_attribute(HTML::AttributeNames::pattern);
-    if (!maybe_pattern.has_value())
-        return {};
-
-    // 2. Let pattern be the value of the pattern attribute of the element.
-    auto pattern = maybe_pattern.release_value();
-
-    // 3. Let regexpCompletion be RegExpCreate(pattern, "v").
-    regex::ECMAScriptCompileFlags compile_flags {};
-    compile_flags.unicode_sets = true;
-    auto regexp_completion = regex::ECMAScriptRegex::compile(pattern.utf16_view(), compile_flags);
-
-    // 4. If regexpCompletion is an abrupt completion, then return nothing. The element has no compiled pattern regular expression.
-    if (regexp_completion.is_error())
-        return {};
-
-    // 5. Let anchoredPattern be the string "^(?:", followed by pattern, followed by ")$".
-    Utf16StringBuilder anchored_pattern_builder;
-    anchored_pattern_builder.append_ascii("^(?:"sv);
-    anchored_pattern_builder.append(pattern.utf16_view());
-    anchored_pattern_builder.append_ascii(")$"sv);
-    auto anchored_pattern = anchored_pattern_builder.to_string();
-
-    // 6. Return ! RegExpCreate(anchoredPattern, "v").
-    auto anchored = regex::ECMAScriptRegex::compile(anchored_pattern.utf16_view(), compile_flags);
-    if (anchored.is_error())
-        return {};
-    return anchored.release_value();
-}
-
 // NB: A file input elides the name of its one selected file, or the text that says no file is selected, in the middle
 //     of its line, which keeps the name's extension in view.
 bool HTMLInputElement::should_apply_middle_ellipsis() const
@@ -377,6 +343,9 @@ void HTMLInputElement::show_picker_of_supported_type()
             set_is_open(true);
             document().page().did_request_date_picker(weak_element, type().to_utf16_string(), value(),
                 get_attribute(AttributeNames::min).value_or({}), get_attribute(AttributeNames::max).value_or({}));
+        } else if (supports_data_list_suggestions()) {
+            DOM::RustFFI::rust_html_focus(this, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
+            show_data_list_suggestions();
         }
     }
 }
@@ -574,6 +543,14 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag, D
         //     only through the replaced-content facts; nothing else schedules a relayout.
         set_needs_layout_update(DOM::SetNeedsLayoutReason::DefaultPreferredSizeAttributeChange);
         return false;
+    case DOM::RustFFI::InputStep::ShowDataListSuggestions:
+        return show_data_list_suggestions();
+    case DOM::RustFFI::InputStep::MoveDataListHighlight:
+        return move_data_list_highlight(flag);
+    case DOM::RustFFI::InputStep::AcceptDataListSuggestion:
+        return accept_highlighted_suggestion();
+    case DOM::RustFFI::InputStep::CloseDataListSuggestions:
+        return close_data_list_suggestions();
     case DOM::RustFFI::InputStep::ClosePicker:
         set_is_open(false);
         return false;
@@ -669,6 +646,189 @@ void HTMLInputElement::set_slider_value_from_user(double number, CommitChange co
     DOM::RustFFI::rust_html_input_set_slider_value_from_user(this, number, commit == CommitChange::Yes);
 }
 
+bool HTMLInputElement::supports_data_list_suggestions() const
+{
+    return has_type_fact(DOM::RustFFI::INPUT_FACT_DATA_LIST_SUGGESTIONS) && has_attribute(AttributeNames::list);
+}
+
+struct EmailAddressAtCaret {
+    Utf16View before;
+    Utf16View address;
+    Utf16View after;
+};
+
+static Optional<EmailAddressAtCaret> email_address_at_caret(HTMLInputElement const& input, Utf16View value)
+{
+    if (!input.accepts_multiple_email_addresses())
+        return {};
+
+    auto editor_text = input.relevant_value();
+    auto comma = editor_text.utf16_view().find_last_code_point_offset(',', input.selection_focus_offset());
+    auto start = comma.has_value() ? *comma + 1 : 0;
+    if (start && editor_text.length_in_code_units() != value.length_in_code_units()) {
+        auto prefix = Utf16String::from_utf16(editor_text.utf16_view().substring_view(0, start));
+        start = DOM::RustFFI::rust_html_input_sanitized_prefix_length(&input, move(prefix).into_raw());
+    }
+    auto end = value.find_code_unit_offset(',', start).value_or(value.length_in_code_units());
+    return EmailAddressAtCaret { value.substring_view(0, start), value.substring_view(start, end - start), value.substring_view(end) };
+}
+
+static TraversalDecision for_each_matching_suggestion(HTMLInputElement& input, auto callback)
+{
+    if (!input.is_connected() || !input.document().is_fully_active() || input.document().focused_area().ptr() != &input || !input.is_mutable() || !input.is_focusable())
+        return TraversalDecision::Continue;
+
+    auto query = input.value();
+    if (auto entry = email_address_at_caret(input, query); entry.has_value())
+        query = Utf16String::from_utf16(entry->address);
+    query = query.to_casefold();
+    auto visit = [&](Utf16String value, Utf16String label) {
+        if (label == value)
+            label = {};
+        bool is_prefix = true;
+        if (!query.is_empty()) {
+            auto folded_value = value.to_casefold();
+            auto offset = folded_value.find_code_unit_offset(query.utf16_view());
+            if (!offset.has_value() && !label.to_casefold().contains(query.utf16_view()))
+                return TraversalDecision::Continue;
+            is_prefix = offset == 0uz;
+        }
+        return callback(move(value), move(label), is_prefix);
+    };
+    auto stopped = DOM::RustFFI::rust_html_input_data_list_suggestions(&input, &visit, [](void* context, size_t value, size_t label) {
+        return (*static_cast<decltype(visit)*>(context))(Utf16String::adopt_raw(value), Utf16String::adopt_raw(label)) == TraversalDecision::Break;
+    });
+    return stopped ? TraversalDecision::Break : TraversalDecision::Continue;
+}
+
+bool HTMLInputElement::show_data_list_suggestions()
+{
+    if (!supports_data_list_suggestions())
+        return false;
+
+    Vector<SelectItem> items;
+    Vector<SelectItem> other_matches;
+    for_each_matching_suggestion(*this, [&](Utf16String value, Utf16String label, bool is_prefix) {
+        auto id = ++ensure_type_specific_state().next_suggestion_id;
+        (is_prefix ? items : other_matches).append(DataListSuggestion { id, move(value), move(label) });
+        return TraversalDecision::Continue;
+    });
+    items.extend(move(other_matches));
+    if (items.is_empty()) {
+        close_data_list_suggestions();
+        return false;
+    }
+    if (!document().page().did_request_select_dropdown(*this, move(items)))
+        return false;
+    set_is_open(true);
+    return true;
+}
+
+bool HTMLInputElement::close_data_list_suggestions()
+{
+    if (!is_open() || has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER))
+        return false;
+    document().page().close_select_dropdown_of(*this);
+    set_is_open(false);
+    return true;
+}
+
+bool HTMLInputElement::move_data_list_highlight(bool down)
+{
+    if (!is_open())
+        return down && show_data_list_suggestions();
+    if (!supports_data_list_suggestions())
+        return false;
+
+    auto items = document().page().select_dropdown_items();
+    if (items.is_empty() || !items.first().has<DataListSuggestion>())
+        return false;
+    size_t next = down ? 0 : items.size() - 1;
+    for (size_t i = 0; i < items.size(); ++i) {
+        auto& suggestion = items[i].get<DataListSuggestion>();
+        if (suggestion.highlighted) {
+            suggestion.highlighted = false;
+            if (down)
+                next = AK::min(i + 1, items.size() - 1);
+            else
+                next = i > 0 ? i - 1 : 0;
+            break;
+        }
+    }
+    items[next].get<DataListSuggestion>().highlighted = true;
+    return document().page().did_request_select_dropdown(*this, move(items));
+}
+
+bool HTMLInputElement::accept_highlighted_suggestion()
+{
+    if (!is_open() || !supports_data_list_suggestions())
+        return false;
+    if (document().is_input_method_composing())
+        return true;
+
+    Optional<Utf16String> value;
+    for (auto const& item : document().page().select_dropdown_items()) {
+        if (item.has<DataListSuggestion>() && item.get<DataListSuggestion>().highlighted) {
+            value = item.get<DataListSuggestion>().value;
+            break;
+        }
+    }
+    close_data_list_suggestions();
+    if (!value.has_value())
+        return false;
+    did_choose_data_list_suggestion(*value);
+    return true;
+}
+
+void HTMLInputElement::did_choose_data_list_suggestion(Utf16String const& choice)
+{
+    auto choice_is_available = [&] {
+        if (!supports_data_list_suggestions() || document().is_input_method_composing())
+            return false;
+        return for_each_matching_suggestion(*this, [&](Utf16String const& value, auto const&, bool) {
+            return value == choice ? TraversalDecision::Break : TraversalDecision::Continue;
+        }) == TraversalDecision::Break;
+    };
+    if (!choice_is_available())
+        return;
+
+    auto previous_value = value();
+    auto previous_type = type_state();
+    auto previous_caret = selection_focus_offset();
+    auto replacement = choice;
+    auto caret = choice.length_in_code_units();
+    auto entry = email_address_at_caret(*this, previous_value);
+    if (entry.has_value()) {
+        Utf16StringBuilder builder;
+        builder.append(entry->before);
+        builder.append(choice);
+        caret = DOM::RustFFI::rust_html_input_sanitized_prefix_length(this, Utf16String::from_utf16(builder.view()).into_raw());
+        builder.append(entry->after);
+        replacement = builder.to_string();
+    }
+
+    UIEvents::InputEventOptions options;
+    options.input_type = UIEvents::InputTypes::insertReplacementText;
+    options.data = choice;
+    auto before_input = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, options, {}, HighResolutionTime::current_high_resolution_time(relevant_settings_object(*this)));
+    if (!dispatch_event(before_input))
+        return;
+    if (type_state() != previous_type || value() != previous_value || !choice_is_available())
+        return;
+    if (accepts_multiple_email_addresses() != entry.has_value())
+        return;
+    if (entry.has_value() && selection_focus_offset() != previous_caret)
+        return;
+
+    MUST(set_value(replacement.utf16_view()));
+    bool value_changed = value() != previous_value;
+    DOM::RustFFI::rust_html_input_did_choose_data_list_suggestion(this, caret, value_changed);
+    will_fire_user_edit_input_event(this, value_changed);
+    dispatch_event(UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::input, options, {}, HighResolutionTime::current_high_resolution_time(relevant_settings_object(*this))));
+    reveal_cursor_after_edit();
+    DOM::RustFFI::rust_html_input_commit_pending_changes(this);
+}
+
 void HTMLInputElement::did_receive_focus()
 {
     auto focus_trigger = document().last_focus_trigger();
@@ -695,6 +855,7 @@ void HTMLInputElement::did_receive_focus()
 
 void HTMLInputElement::did_lose_focus()
 {
+    close_data_list_suggestions();
     reveal_cursor_in_control_if_pending();
 
     if (has_date_picker())
@@ -718,6 +879,7 @@ bool HTMLInputElement::has_selectable_text() const
 // NB: libweb_rust runs the other type change steps, see Rust/src/html/input_attributes.rs.
 bool HTMLInputElement::input_type_changed(TypeAttributeState new_state)
 {
+    close_data_list_suggestions();
     auto old_state = type_state();
 
     // NB: A focused input changing type can change whether it is sensitive, such as a password field.
@@ -950,6 +1112,7 @@ void HTMLInputElement::inserted()
 
 void HTMLInputElement::removed_from(IsSubtreeRoot is_subtree_root, DOM::Node* old_ancestor, DOM::Node& old_root)
 {
+    close_data_list_suggestions();
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
     update_radio_button_group_registration();
 }
@@ -960,23 +1123,11 @@ void HTMLInputElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::No
     update_radio_button_group_registration();
 }
 
-void HTMLInputElement::form_owner_changed()
-{
-    update_radio_button_group_registration();
-}
-
 GC::Ptr<DecodedImageData> HTMLInputElement::image_data() const
 {
     if (auto const* state = m_type_specific_state.ptr(); state && state->resource_request())
         return state->resource_request()->image_data();
     return nullptr;
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
-i32 HTMLInputElement::default_tab_index_value() const
-{
-    // See the base function for the spec comments.
-    return 0;
 }
 
 //  https://html.spec.whatwg.org/multipage/input.html#dom-input-maxlength
@@ -1088,50 +1239,6 @@ bool HTMLInputElement::is_focusable() const
     return type_state() != TypeAttributeState::Hidden
         && enabled()
         && meets_focusable_area_rendering_requirements();
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
-// NB: libweb_rust works out whether the element is suffering from being missing in the other states, see
-//     Rust/src/html/input_state.rs.
-// https://html.spec.whatwg.org/multipage/input.html#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
-bool HTMLInputElement::suffering_from_a_pattern_mismatch() const
-{
-    // If the element's value is not the empty string, and either the element's multiple attribute is not specified or
-    // it does not apply to the input element given its type attribute's current state, and the element has a compiled
-    // pattern regular expression but that regular expression does not match the element's value, then the element is
-    // suffering from a pattern mismatch.
-
-    // If the element's value is not the empty string, and the element's multiple attribute is specified and applies to
-    // the input element, and the element has a compiled pattern regular expression but that regular expression does not
-    // match each of the element's values, then the element is suffering from a pattern mismatch.
-
-    if (!pattern_applies())
-        return false;
-
-    auto value = this->value();
-    if (value.is_empty())
-        return false;
-
-    auto regexp_object = compiled_pattern_regular_expression();
-    if (!regexp_object.has_value())
-        return false;
-
-    if (has_attribute(HTML::AttributeNames::multiple) && multiple_applies()) {
-        VERIFY(type_state() == HTMLInputElement::TypeAttributeState::Email);
-        bool valid = true;
-
-        value.for_each_split_view(',', SplitBehavior::Nothing, [&](auto const& value) {
-            if (regexp_object->exec(value, 0) == regex::MatchResult::Match)
-                return IterationDecision::Continue;
-
-            valid = false;
-            return IterationDecision::Break;
-        });
-
-        return !valid;
-    }
-
-    return regexp_object->exec(value.utf16_view(), 0) != regex::MatchResult::Match;
 }
 
 void HTMLInputElement::did_pick_date(Optional<Utf16String> picked_value)

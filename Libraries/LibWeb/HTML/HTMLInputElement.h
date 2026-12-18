@@ -10,7 +10,6 @@
 #pragma once
 
 #include <AK/Utf16View.h>
-#include <LibRegex/ECMAScriptRegex.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Export.h>
@@ -107,6 +106,10 @@ public:
 
     bool can_have_text_editing_cursor() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR); }
 
+    bool accepts_multiple_email_addresses() const { return type_state() == TypeAttributeState::Email && has_attribute(AttributeNames::multiple); }
+    bool show_data_list_suggestions();
+    void did_choose_data_list_suggestion(Utf16String const&);
+
     void did_pick_color(Optional<Color> picked_color, ColorPickerUpdateState state);
     void did_dismiss_color_picker(Optional<Utf16String> value_before_picker);
     void did_pick_date(Optional<Utf16String> picked_value);
@@ -164,17 +167,6 @@ public:
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
 
-    // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
-    void form_owner_changed();
-
-    // NB: The fragment parser sets this while it appends the attributes of an element it made, and runs the reset
-    //     algorithm right after it clears it, see Rust/src/html/input_attributes.rs.
-    enum class ParserIsAppendingAttributes : bool {
-        No,
-        Yes,
-    };
-    void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { set_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES, state == ParserIsAppendingAttributes::Yes); }
-
     // NB: libweb_rust runs this as step 4 of the type change steps, see Rust/src/html/input_attributes.rs. Answers
     //     whether the element needs its shadow tree made again, which libweb_rust does.
     bool input_type_changed(TypeAttributeState new_state);
@@ -188,23 +180,18 @@ public:
     bool has_type_fact(u32 fact) const { return has_type_fact(type_state(), fact); }
 
     bool selection_or_range_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SELECTION_APPLIES); }
-    bool pattern_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_PATTERN_APPLIES); }
-    bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
     bool required_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_REQUIRED_APPLIES); }
     bool checked_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHECKED_APPLIES); }
     // NB: Out of line, since WebContent asks it too, and the LibWeb DLL on Windows does not export the type facts.
     bool has_selectable_text() const;
 
-    bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER); }
+    bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER) || supports_data_list_suggestions(); }
     bool is_open() const { return has_text_control_flag(DOM::RustFFI::INPUT_PICKER_IS_OPEN); }
     void set_is_open(bool);
 
     // ^FormAssociatedTextControlElement
     virtual HTMLElement& text_control_to_html_element() override { return *this; }
-    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_text_input_parts ? static_cast<DOM::Element*>(m_text_input_parts->parts.inner_text_element.ptr()) : nullptr; }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
-    bool suffering_from_a_pattern_mismatch() const;
+    virtual GC::Ptr<DOM::Element const> text_control_scroll_container() const override { return m_text_input_parts ? static_cast<DOM::Element*>(m_text_input_parts->parts.inner_text_element.ptr()) : nullptr; }
 
     virtual bool is_mutable() const override;
 
@@ -224,9 +211,6 @@ private:
     // ^DOM::EventTarget
     virtual void did_lose_focus() override;
     virtual void did_receive_focus() override;
-
-    // ^DOM::Element
-    virtual i32 default_tab_index_value() const override;
 
     // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):dimension-attributes
     virtual bool supports_dimension_attributes() const override { return type_state() == TypeAttributeState::ImageButton; }
@@ -273,13 +257,18 @@ private:
         // The selected files of a file input.
         // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
         GC::Ptr<FileAPI::FileList> selected_files;
+
+        u32 next_suggestion_id { 0 };
     };
     TypeSpecificState& ensure_type_specific_state();
     OwnPtr<TypeSpecificState> m_type_specific_state;
 
-    GC::Ptr<DecodedImageData> image_data() const;
+    bool supports_data_list_suggestions() const;
+    bool close_data_list_suggestions();
+    bool move_data_list_highlight(bool down);
+    bool accept_highlighted_suggestion();
 
-    Optional<regex::ECMAScriptRegex> compiled_pattern_regular_expression() const;
+    GC::Ptr<DecodedImageData> image_data() const;
 };
 
 }

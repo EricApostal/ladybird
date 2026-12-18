@@ -1005,7 +1005,7 @@ fn parse_opacity_value(value: &ComponentValue) -> Option<StyleValueData> {
 
 pub(crate) fn is_arbitrary_substitution_function(name: &[u16]) -> bool {
     (name.len() >= 2 && name[0] == u16::from(b'-') && name[1] == u16::from(b'-'))
-        || ["attr", "env", "if", "inherit", "var"]
+        || ["attr", "env", "ident", "if", "inherit", "random-item", "var"]
             .iter()
             .any(|function| equals_ascii_case_insensitive(name, function.as_bytes()))
 }
@@ -5029,16 +5029,13 @@ fn parse_white_space_shorthand(context: &ParseContext, values: &[ComponentValue]
     )))
 }
 
-fn parse_overflow_clip_margin_shorthand(
-    context: &ParseContext,
-    property: u16,
-    values: &[ComponentValue],
-) -> ParseOutcome {
+fn parse_common_value_shorthand(context: &ParseContext, property: u16, values: &[ComponentValue]) -> ParseOutcome {
     if !matches!(
         property,
         property_id::OVERFLOW_CLIP_MARGIN
             | property_id::OVERFLOW_CLIP_MARGIN_BLOCK
             | property_id::OVERFLOW_CLIP_MARGIN_INLINE
+            | property_id::MARKER
     ) {
         return ParseOutcome::NotHandled;
     }
@@ -6468,7 +6465,7 @@ fn parse_css_value_after_substitution_scan(
         if property_id == property_id::WHITE_SPACE {
             return parse_white_space_shorthand(context, values);
         }
-        let outcome = parse_overflow_clip_margin_shorthand(context, property_id, values);
+        let outcome = parse_common_value_shorthand(context, property_id, values);
         if !matches!(outcome, ParseOutcome::NotHandled) {
             return outcome;
         }

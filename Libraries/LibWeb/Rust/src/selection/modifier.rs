@@ -6,20 +6,26 @@
 
 //! Moving and extending the selection of a document as the user asks for it, by a character, a word, a line and so on.
 
+use crate::css::css_enums::keyword;
 use crate::css::css_pixels::CssPixels;
+use crate::css::property_metadata::property_id;
 use crate::dom::editability::{editing_host, is_editable_or_editing_host};
 use crate::dom::hooks;
-use crate::dom::node::NodeCell;
+use crate::dom::hooks::{DIRECTIONALITY_LTR, DIRECTIONALITY_RTL};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RelativeBoundaryPointPosition, position_of_boundary_point};
-use crate::editing::algorithms::BoundaryPoint;
+use crate::editing::algorithms::{BoundaryPoint, resolved_keyword};
 use crate::editing::deletion::backspace_start_point;
 use crate::editing::visible_position::VisiblePosition;
+use crate::html::directionality::{directionality, text_node_directionality};
 use crate::html::key_input::InputEventsTargetMovement;
-use crate::selection::caret_navigation::{SelectionAlteration, SelectionDirection, SelectionGranularity};
-use crate::selection::core::{get_selection, selection_object_of};
-use crate::stage::MainThread;
+use crate::selection::caret_navigation::{
+    CharacterArrowStep, SelectionAlteration, SelectionDirection, SelectionGranularity, character_arrow_origin,
+    character_arrow_step, selection_runs_opposite,
+};
+use crate::selection::core::{SelectionCore, get_selection, selection_focus_is_downstream, selection_object_of};
+use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -32,6 +38,64 @@ fn affinity_of(position: &VisiblePosition) -> u8 {
 
 fn offset_usize(offset: u32) -> usize {
     offset as usize
+}
+
+pub fn modify_character_visually(
+    cx: impl OnMainThread,
+    selection: &SelectionCore,
+    alteration: SelectionAlteration,
+    left: bool,
+) {
+    let mut main_thread = MainThread::of(cx);
+    let Some((focus, offset)) = selection.focus_point(&main_thread) else {
+        return;
+    };
+    let downstream = selection.focus_affinity() == DOWNSTREAM;
+    let mut caret = (focus, offset_usize(offset), downstream);
+    let move_caret = alteration == SelectionAlteration::Move && selection.is_collapsed_steps(&main_thread);
+    if move_caret {
+        caret = character_arrow_origin(&mut main_thread, caret);
+    }
+    let base = if caret.0.is_element() {
+        focus
+    } else {
+        editing_host(&main_thread, caret.0).unwrap_or(caret.0)
+    };
+    let rtl = resolved_keyword(&mut main_thread, base, property_id::DIRECTION) == Some(keyword::RTL);
+    let forward = left == rtl;
+    let step = if move_caret {
+        character_arrow_step(&mut main_thread, caret, rtl, forward)
+    } else if alteration == SelectionAlteration::Move
+        && let Some((start, end)) = selection.points(&main_thread)
+        && selection_runs_opposite(&mut main_thread, start, end, rtl, false)
+    {
+        Some(CharacterArrowStep::Reverse)
+    } else {
+        None
+    };
+    let forward = match step {
+        Some(CharacterArrowStep::Position { node, offset, upstream }) => {
+            if selection.collapse(&mut main_thread, Some(node), offset).is_ok() {
+                selection.set_focus_affinity(if upstream { UPSTREAM } else { DOWNSTREAM });
+                hooks::selection_moved_by_user(&mut main_thread, selection.document(), true);
+            }
+            return;
+        }
+        Some(CharacterArrowStep::Reverse) => !forward,
+        None => forward,
+    };
+    let direction = if forward {
+        SelectionDirection::Forward
+    } else {
+        SelectionDirection::Backward
+    };
+    modify(
+        &mut main_thread,
+        selection.document(),
+        alteration,
+        direction,
+        SelectionGranularity::Character,
+    );
 }
 
 // INTEROP: The web editing specifications do not define caret navigation in enough detail to implement it directly.
@@ -263,7 +327,9 @@ pub(crate) fn collapsed_deletion_target(
     direction: SelectionDirection,
     granularity: SelectionGranularity,
 ) -> Option<(BoundaryPoint, BoundaryPoint)> {
-    let origin = VisiblePosition::create_in_document(main_thread, document, (start.0, offset_usize(start.1), true));
+    let downstream = granularity != SelectionGranularity::LineBoundary || selection_focus_is_downstream(document);
+    let origin =
+        VisiblePosition::create_in_document(main_thread, document, (start.0, offset_usize(start.1), downstream));
     let is_equal_to_origin = |main_thread: &MainThread<'_>, destination: &VisiblePosition| {
         let (node, offset) = destination.deep_equivalent();
         let (origin_node, origin_offset) = origin.deep_equivalent();
@@ -273,11 +339,12 @@ pub(crate) fn collapsed_deletion_target(
         ) == RelativeBoundaryPointPosition::Equal
     };
     let mut destination = origin.move_(main_thread, SelectionAlteration::Extend, direction, granularity, None);
-    // NB: Only deleting a hard line forward deletes by a paragraph boundary.
-    if granularity == SelectionGranularity::ParagraphBoundary
-        && destination
-            .as_ref()
-            .is_none_or(|destination| is_equal_to_origin(main_thread, destination))
+    if matches!(
+        granularity,
+        SelectionGranularity::ParagraphBoundary | SelectionGranularity::LineBoundary
+    ) && destination
+        .as_ref()
+        .is_none_or(|destination| is_equal_to_origin(main_thread, destination))
     {
         destination = origin.move_(
             main_thread,
@@ -286,6 +353,12 @@ pub(crate) fn collapsed_deletion_target(
             SelectionGranularity::Character,
             None,
         );
+        if let Some(step) = &destination
+            && step.boundary() == start
+            && step.is_downstream() != origin.is_downstream()
+        {
+            destination = step.move_by_character(main_thread, direction);
+        }
     }
     let destination = destination?;
     if is_equal_to_origin(main_thread, &destination) {
@@ -309,19 +382,67 @@ pub(crate) fn collapsed_deletion_target(
     (position == RelativeBoundaryPointPosition::Before).then_some((target_start, target_end))
 }
 
-/// Moves the selection of `document`, or extends it, as `alteration` says, by `granularity` in `direction`.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_selection_modify(
-    document: &NodeCell,
-    alteration: SelectionAlteration,
-    direction: SelectionDirection,
-    granularity: SelectionGranularity,
+/// https://w3c.github.io/selection-api/#dom-selection-modify
+/// NB: Steps 1 to 4 ran in the bindings, which pass the index of the direction among "forward", "backward", "left" and
+///     "right", and that of the granularity among "character", "word", "line" and "lineboundary".
+pub fn modify_by_granularity(
+    cx: impl OnMainThread,
+    selection: &SelectionCore,
+    move_selection: bool,
+    direction: u8,
+    granularity: u8,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    modify(&mut main_thread, document, alteration, direction, granularity);
+    let mut main_thread = MainThread::of(cx);
+    let (focus, _) = selection.focus_point(&main_thread).expect("the selection is not empty");
+
+    // 5. Let effectiveDirection be backwards.
+    let mut effective_direction = SelectionDirection::Backward;
+
+    // 6. If direction is ASCII case-insensitive match with "forward", set effectiveDirection to forwards.
+    if direction == 0 {
+        effective_direction = SelectionDirection::Forward;
+    }
+
+    // Inline base direction of this selection's focus.
+    let focus_directionality = if focus.class_id().is_a(NodeClassId::Text) {
+        text_node_directionality(&mut main_thread, focus).unwrap_or(DIRECTIONALITY_LTR)
+    } else if focus.is_element() {
+        directionality(&mut main_thread, focus)
+    } else {
+        DIRECTIONALITY_LTR
+    };
+
+    // 7. If direction is ASCII case-insensitive match with "right" and inline base direction of this selection's focus is ltr, set effectiveDirection to forwards.
+    if direction == 3 && focus_directionality == DIRECTIONALITY_LTR {
+        effective_direction = SelectionDirection::Forward;
+    }
+
+    // 8. If direction is ASCII case-insensitive match with "left" and inline base direction of this selection's focus is rtl, set effectiveDirection to forwards.
+    if direction == 2 && focus_directionality == DIRECTIONALITY_RTL {
+        effective_direction = SelectionDirection::Forward;
+    }
+
+    // 9. Set this selection's direction to effectiveDirection.
+    // NOTE: This is handled by calls to move_offset_to_* later on
+
+    // 10. If alter is ASCII case-insensitive match with "extend", set this selection's focus to the location as if the user had requested to extend selection by granularity.
+    // 11. Otherwise, set this selection's focus and anchor to the location as if the user had requested to move selection by granularity.
+    let alteration = if move_selection {
+        SelectionAlteration::Move
+    } else {
+        SelectionAlteration::Extend
+    };
+    let granularity = [
+        SelectionGranularity::Character,
+        SelectionGranularity::Word,
+        SelectionGranularity::Line,
+        SelectionGranularity::LineBoundary,
+    ][usize::from(granularity)];
+    modify(
+        &mut main_thread,
+        selection.document(),
+        alteration,
+        effective_direction,
+        granularity,
+    );
 }

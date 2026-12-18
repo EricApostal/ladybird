@@ -10,8 +10,6 @@
 //!
 //! Working out where on a slider the pointer is stays in C++, which the steps here reach through hooks::input_step().
 
-use std::sync::LazyLock;
-
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event, fire_input_event};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
@@ -30,6 +28,7 @@ use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::editing::history::forget_steps_for;
 use crate::html::form::blocks_implicit_submission;
 use crate::html::form::implicitly_submit_form;
 use crate::html::form_owner::default_button;
@@ -43,8 +42,12 @@ use crate::html::input_shadow_tree;
 use crate::html::input_state;
 use crate::html::input_state::type_state;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
+use crate::html::text_control::SELECTION_DIRECTION_NONE;
+use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
+use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::set_the_selection_range;
 use crate::html::text_control::set_user_validity;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control_editing::handle_insert;
@@ -64,8 +67,8 @@ fn set_has_uncommitted_changes(input: NodeRef, value: bool) {
     text_control_core(&input).set(INPUT_HAS_UNCOMMITTED_CHANGES, value);
 }
 
-/// The interned string "insertText", which is too long to be a short string. Only the main thread reads it.
-static INSERT_TEXT: LazyLock<ak::Utf16FlyString> = LazyLock::new(|| ak::Utf16FlyString::from_utf8("insertText"));
+/// The raw word of the interned string "insertText".
+const INSERT_TEXT: usize = ak::fly_string_raw!("insertText");
 
 /// How the user changed the value of an input element, see [`user_interaction_did_change_input_value`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,8 +98,7 @@ pub(crate) fn user_interaction_did_change_input_value(
     match how {
         UserInputValue::Typed => {
             let value = input_state::value(main_thread, input);
-            // NB: The static keeps the input type alive.
-            fire_input_event(main_thread, input, INSERT_TEXT.raw_identity(), Some(&value));
+            fire_input_event(main_thread, input, INSERT_TEXT, Some(&value));
         }
         UserInputValue::NotTyped => {
             let empty = ak::utf16_short_string_raw("").expect("the empty string is a short string");
@@ -151,16 +153,14 @@ fn clear_search_value(main_thread: &mut MainThread<'_>, input: NodeRef) {
 /// Clears the search field whose shadow tree holds `button`, where `button` is the cancel button of a search field,
 /// and answers whether it is one.
 pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'_>, button: NodeRef) -> bool {
-    if !hooks::is_search_cancel_button(main_thread, button) {
+    let root = button.root();
+    let Some(input) = root.is_shadow_root().then(|| root.host()).flatten() else {
+        return false;
+    };
+    if input.class_id() != NodeClassId::HTMLInputElement || !input_shadow_tree::is_search_clear_button(input, button) {
         return false;
     }
-    let root = button.root();
-    if root.is_shadow_root()
-        && let Some(input) = root.host()
-    {
-        assert!(input.class_id() == NodeClassId::HTMLInputElement);
-        clear_search_value(main_thread, input);
-    }
+    clear_search_value(main_thread, input);
     true
 }
 
@@ -308,6 +308,29 @@ pub unsafe extern "C" fn rust_html_input_insert_from_user_agent(input: &NodeCell
     let input_type = ak::Utf16FlyString::from_utf8("insertReplacementText");
     handle_insert(&mut main_thread, input, &input_type, &value);
     commit_pending_changes(&mut main_thread, input);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_did_choose_data_list_suggestion(
+    input: &NodeCell,
+    caret: u32,
+    value_changed: bool,
+) {
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+    if value_changed {
+        forget_steps_for(&mut main_thread, input);
+    }
+    set_the_selection_range(
+        &mut main_thread,
+        input,
+        Some(caret),
+        Some(caret),
+        SELECTION_DIRECTION_NONE,
+        SelectionSource::Ui,
+    );
+    text_control_core(&input).set(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT, true);
+    set_has_uncommitted_changes(input, true);
+    set_user_validity(&mut main_thread, input, true);
 }
 
 /// See [`commit_pending_changes`], for C++.

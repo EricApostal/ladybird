@@ -1542,7 +1542,7 @@ void CanonicalTraversable::continue_history_navigation_population(Web::HTML::Cro
         changing_navigable->populated_document = move(document);
 
     auto population = loader->take_population();
-    ExtensionContentScripts::add_to_population(*host, changing_navigable->populated_document.ptr(), population);
+    ExtensionContentScripts::add_to_population(*host, *loader, changing_navigable->populated_document.ptr(), population);
     host->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
     if (host == &job_page) {
         host->async_continue_history_navigation_population(operation_id, move(population));
@@ -2675,6 +2675,11 @@ void CanonicalTraversable::finalize_a_cross_document_navigation(HistoryOperation
     // NB: The document populated for historyEntry waits in its document state until historyEntry is activated.
     auto document = history_entry->document_state->populated_document;
     if (!document) {
+        // NB: A navigation that ends without a document, as one to a 204 response does, ends with an error for
+        //     extensions, as other browsers do, under the URL that it was redirected to.
+        auto loader = navigation->loader();
+        auto response_url = loader ? loader->response_url() : Optional<URL::URL> {};
+        ExtensionWebNavigation::navigation_did_fail(*navigable, response_url.value_or(history_entry->url));
         navigable->did_cancel_navigation(parameters.navigation_id);
         finish_history_operation(operation.operation_id);
         return;

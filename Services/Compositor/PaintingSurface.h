@@ -40,6 +40,7 @@ class D3DSharedTexture;
 #endif
 
 class SkCanvas;
+class SkPaint;
 class SkSurface;
 
 namespace Gfx {
@@ -93,6 +94,8 @@ public:
     void read_into_bitmap(Bitmap&, IntPoint source_position = {}, ColorSpace const& = {}) const;
     void write_from_bitmap(Bitmap const&, IntPoint destination_position = {}, ColorSpace const& = {});
     void copy_from_surface(PaintingSurface&);
+    // A filtered tile draw samples the border of neighbouring pixels outside the source rect.
+    bool draw_into(SkCanvas&, IntRect const& source_rect, IntRect const& target_rect, bool filtered, SkPaint const&) const;
 
     void notify_content_will_change();
 

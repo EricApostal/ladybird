@@ -117,12 +117,18 @@ NetworkLoader::NetworkLoader(ClientProvider client_provider, ContentBlocking con
 {
 }
 
-NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
+NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client)
 {
-    return [weak_session = session.make_weak_ptr(), performance_owner, frame](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
+    return [weak_session = session.make_weak_ptr(), performance_owner, frame, previous_client = move(previous_client)](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
         auto session = weak_session.strong_ref();
         if (!session)
             return Error::from_string_literal("The browsing session has ended");
+        if (previous_client && sites.has_value() && previous_client->sites() == sites && previous_client->client().is_open()) {
+            auto id = previous_client->client_id();
+            auto instance = RequestServerManager::the().instance_for_client(id);
+            if (instance && &instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
+                return NonnullRefPtr { *previous_client };
+        }
         return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
     };
 }
@@ -133,9 +139,10 @@ void NetworkLoader::requester_did_close()
     ExtensionWebRequests::requester_did_close(m_resource_requester_id);
 }
 
-bool NetworkLoader::content_blocking_applies_to(Web::Fetch::Engine::NetworkLoadRequest const& request) const
+bool NetworkLoader::content_blocking_enabled_for_url(Optional<URL::URL> const& top_level_creation_url) const
 {
-    auto const& top_level_creation_url = request.top_level_creation_url();
+    if (m_content_blocking == ContentBlocking::Disabled)
+        return false;
     if (!top_level_creation_url.has_value())
         return true;
     auto site = Web::content_blocking_site(*top_level_creation_url);
@@ -147,9 +154,9 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load(Web::Fetc
     auto const& url = request.url().value();
     request.start_timer();
 
-    if (m_content_blocking == ContentBlocking::Enabled && content_blocking_applies_to(request)) {
+    if (!url.scheme().is_one_of("http"sv, "https"sv) && content_blocking_enabled_for_url(request.top_level_creation_url())) {
         auto source_url = request.source_url().value_or(url);
-        if (Web::ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
+        if (Web::ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method())) {
             on_complete(false, {}, "Request was blocked"sv, {});
             return nullptr;
         }
@@ -213,7 +220,13 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
         headers_for_testing->set({ HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv });
         headers = headers_for_testing;
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id());
+    if (m_silent_auth_cookie_status.has_value()) {
+        request.set_web_request_type({});
+        if (auto const& previous = request.url_that_redirected(); previous.has_value() && !previous->origin().is_same_site(request.url()->origin()))
+            m_silent_auth_cookie_status = HTTP::Cookie::SameSiteStatus::CrossSite;
+        request.set_same_site_context({ .status = *m_silent_auth_cookie_status, .is_top_level_navigation = false, .is_safe_method = request.same_site_context().is_safe_method });
+    }
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication());
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -228,7 +241,9 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
     auto protocol_data_received = [on_data_received = move(on_data_received), network_transport](auto data) {
         on_data_received(network_transport.ptr(), move(data));
     };
-    auto protocol_complete = [on_complete = move(on_complete), network_transport, client](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
+    auto protocol_complete = [self = NonnullRefPtr { *this }, on_complete = move(on_complete), network_transport, client](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
+        if (network_error == Requests::NetworkError::CanceledByEmbedder)
+            self->m_canceled_a_load = true;
         NetworkRequestEnd network_request_end {
             .request_id = network_transport->request_id(),
             .transport_id = network_transport->id(),
@@ -295,7 +310,7 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
     }
 
     Optional<ExtensionResourceAccess> access;
-    if (extension) {
+    if (extension && extension->may_run_in(m_extension_access.is_private)) {
         switch (m_extension_access.scope) {
         case ExtensionNavigationAccess::Scope::None:
             break;
@@ -330,8 +345,10 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
         return;
     }
 
-    auto load = [extension = extension.release_nonnull(), path = url.serialize_path(), access = *access, requester, on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](bool may_load) mutable {
+    auto load = [self = NonnullRefPtr { *this }, extension = extension.release_nonnull(), path = url.serialize_path(), access = *access, requester, on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](bool may_load) mutable {
         if (!may_load) {
+            // NB: Only a listener refuses the load, which the page sees fail as a missing file does.
+            self->m_canceled_a_load = true;
             on_complete(false, {}, "The extension has no such file"sv, {});
             return;
         }
@@ -355,6 +372,7 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
     }
     auto const& frame = m_extension_access.frame;
     ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = request.web_request_document_url(), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
+    web_request.is_private = m_extension_access.is_private == IsPrivate::Yes;
     ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, move(load));
 }
 
@@ -542,7 +560,7 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
                 token = blob->token;
         }
         auto url_string = Utf16String::from_utf8(url.serialize(URL::ExcludeFragment::Yes));
-        fetch_params->set_blob_url_entry(session.blob_url_store->resolve(url_string, token));
+        fetch_params->set_blob_url_entry(session.blob_url_store->resolve(url_string, token, &controller->m_blob_content_script_precursor));
     }
 
     // 17. Run main fetch given fetchParams.

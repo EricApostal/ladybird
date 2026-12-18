@@ -48,8 +48,7 @@ use crate::media_source_extensions::media_source::{
     web_media_source_media_element_has_error, web_media_source_media_element_metadata_available,
     web_media_source_media_element_update_ready_state, web_media_source_queue_media_element_track_event,
 };
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 
 /// The parts of the state that the media server publishes for a SourceBuffer which it reads.
 #[derive(Clone, Copy)]
@@ -302,11 +301,7 @@ impl SourceBufferEngine {
             if state.capacity_bytes == 0 {
                 return false;
             }
-            state
-                .buffered_bytes
-                .wrapping_sub(remote_source_buffer.evictable_bytes_lower_bound())
-                .wrapping_add(new_data_size as u64)
-                > state.capacity_bytes
+            remote_source_buffer.buffered_bytes_upper_bound_after_append(new_data_size) > state.capacity_bytes
         };
         if must_wait_for_eviction() {
             ak::dbgln!(
@@ -829,15 +824,8 @@ impl SourceBuffer {
 
         // 7. If the [[buffer full flag]] equals true, then throw a QuotaExceededError exception and abort these steps.
         if self.published_state().buffer_full {
-            let fields = QuotaExceededErrorFields {
-                dom_exception: DOMExceptionFields {
-                    name: Utf16String::from_ascii(b"QuotaExceededError"),
-                    message: Utf16String::from_ascii(b"Buffer is full"),
-                },
-                quota: None,
-                requested: None,
-            };
-            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), &fields))).into());
+            let message = Utf16String::from_ascii(b"Buffer is full");
+            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), message))).into());
         }
 
         Ok(())

@@ -40,6 +40,7 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionBridge.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
@@ -351,7 +352,7 @@ void WebContentClient::set_hosted_extension_uuid(String uuid)
     //     gets processes of its own.
     m_hosted_extension = Application::extension_registry().find_by_uuid(*m_hosted_extension_uuid);
     if (m_hosted_extension)
-        async_set_hosted_extension(*m_hosted_extension_uuid, m_hosted_extension->api_bootstrap_json());
+        async_set_hosted_extension(*m_hosted_extension_uuid, m_hosted_extension->api_bootstrap_json(is_private()));
 }
 
 RefPtr<Extension> WebContentClient::hosted_extension() const
@@ -1159,6 +1160,10 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
+        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
+            answer(ExtensionPlaces::play_ui_for_testing(action, argument));
+            return;
+        }
         if (action == "restart-at-start"sv) {
             auto result = Application::the().restart_extension_as_at_browser_start_for_testing(argument);
             answer(result.is_error() ? result.release_error() : String {});
@@ -1198,6 +1203,11 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             });
             return;
         }
+        if (action.is_one_of("permission-allow"sv, "permission-deny"sv, "permission-hold"sv)) {
+            Application::the().answer_next_extension_permission_prompt_for_testing(argument, action.bytes_as_string_view().substring_view("permission-"sv.length()));
+            answer(String {});
+            return;
+        }
         if (action == "uninstall-url"sv) {
             auto extension = Application::extension_registry().find_by_id(argument);
             answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
@@ -1205,6 +1215,11 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
         }
         if (action == "unload"sv) {
             auto result = Application::the().unload_extension(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action.is_one_of("allow-private"sv, "deny-private"sv)) {
+            auto result = Application::the().set_extension_private_browsing_allowed(argument, action == "allow-private"sv);
             answer(result.is_error() ? result.release_error() : String {});
             return;
         }
@@ -1253,6 +1268,8 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(loaded.serialized());
             return;
         }
+        if (view_id.has_value())
+            ExtensionTabs::register_extension_for_testing(*view_id, extension.value()->uuid());
         background_page->when_loaded_for_testing([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
             answer(error.has_value() ? error.release_value() : loaded);
         });
@@ -1423,6 +1440,11 @@ void WebContentClient::storage_area_write_refused(Web::StorageAPI::StorageAreaId
     Vector<Utf16String> values;
     split_items(items, keys, values);
     async_storage_area_write_refused(area_id, move(keys), move(values));
+}
+
+void WebContentClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    async_storage_area_write_failed(area_id);
 }
 
 void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<StorageItem> items)

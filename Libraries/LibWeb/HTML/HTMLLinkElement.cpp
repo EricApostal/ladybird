@@ -25,7 +25,6 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -433,14 +432,14 @@ void HTMLLinkElement::process_icon_resource(bool success, URL::URL const& reques
                 return;
 
             element.m_loaded_icon = make<LoadedFavicon>(favicon.bitmap, request_url, favicon.svg_image.ptr(), favicon.color_scheme);
-            element.document().check_favicon_after_loading_link_resource();
+            element.document().update_favicon(FaviconChangeCause::Page);
         }))
         .when_rejected(GC::weak_callback(*this, [generation](HTMLLinkElement& element, Error&) {
             if (element.m_link_core.current_fetch_generation != generation || !element.document().is_fully_active())
                 return;
 
             element.m_loaded_icon.clear();
-            element.document().check_favicon_after_loading_link_resource();
+            element.document().update_favicon(FaviconChangeCause::Page);
         }));
 }
 
@@ -669,12 +668,12 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
         return;
     if (!document->url().scheme().is_one_of("http"sv, "https"sv))
         return;
-    auto icon_link_elements = DOM::HTMLCollection::create(*document, DOM::HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](DOM::Element const& element) {
-        if (!is<HTMLLinkElement>(element))
-            return false;
-
-        return static_cast<HTMLLinkElement const&>(element).has_icon_keyword(); }), DOM::HTMLCollection::AttributeInvalidationType::None);
-    if (icon_link_elements->length() != 0)
+    bool has_icon_link = false;
+    document->for_each_in_subtree_of_type<HTMLLinkElement>([&](HTMLLinkElement const& link) {
+        has_icon_link = link.has_icon_keyword();
+        return has_icon_link ? TraversalDecision::Break : TraversalDecision::Continue;
+    });
+    if (has_icon_link)
         return;
 
     // AD-HOC: Don't load fallback favicon for auxiliary browsing contexts (popup windows).
@@ -714,7 +713,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
                     if (document.has_active_favicon())
                         return;
                     if (favicon.svg_image)
-                        document.set_fallback_svg_favicon(*favicon.svg_image, icon_url, favicon.color_scheme);
+                        document.set_fallback_svg_favicon(*favicon.svg_image, favicon.bitmap, icon_url, favicon.color_scheme);
                     else
                         document.clear_fallback_svg_favicon();
                     navigable->page().client().page_did_change_favicon(document.id(), icon_url, *favicon.bitmap, FaviconChangeCause::Page);

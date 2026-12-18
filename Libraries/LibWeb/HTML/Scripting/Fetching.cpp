@@ -77,21 +77,6 @@ static RawFetchClient raw_fetch_client(FetchClient const& fetch_client)
         [](NonnullRefPtr<RemoteEnvironmentSettings const> const& settings) { return RawFetchClient { nullptr, settings.ptr() }; });
 }
 
-ScriptFetchOptions default_script_fetch_options()
-{
-    // The default script fetch options are a script fetch options whose cryptographic nonce is the empty string,
-    // integrity metadata is the empty string, parser metadata is "not-parser-inserted", credentials mode is "same-origin",
-    // referrer policy is the empty string, and fetch priority is "auto".
-    return ScriptFetchOptions {
-        .cryptographic_nonce = {},
-        .integrity_metadata = {},
-        .parser_metadata = Fetch::Infrastructure::Request::ParserMetadata::NotParserInserted,
-        .credentials_mode = Fetch::Infrastructure::Request::CredentialsMode::SameOrigin,
-        .referrer_policy = {},
-        .fetch_priority = Fetch::Infrastructure::Request::Priority::Auto
-    };
-}
-
 ScriptFetchOptions ScriptFetchOptions::from_raw(RawScriptFetchOptions const& options)
 {
     return {
@@ -279,12 +264,6 @@ WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_scri
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-worker-script-tree
 void fetch_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
-{
-    fetch_worklet_module_worker_script_graph(url, fetch_client, destination, settings_object, perform_fetch, on_complete, credentials_mode);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
-void fetch_worklet_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
 {
     web_html_fetch_a_worklet_module_worker_script_graph(url.to_rust(), raw_fetch_client(fetch_client), static_cast<u8>(destination), static_cast<u8>(credentials_mode), settings_object, perform_fetch.ptr(), on_complete);
 }

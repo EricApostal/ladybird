@@ -29,6 +29,7 @@
 #    include <LibThreading/Thread.h>
 
 #    include <AK/Windows.h>
+#    include <dcomp.h>
 #    include <dxgi.h>
 #    include <wrl/client.h>
 #elif defined(AK_OS_ANDROID)
@@ -70,33 +71,46 @@ public:
 
         auto refresh_rate_changed = m_refresh_rate != refresh_rate;
         m_refresh_rate = refresh_rate;
-        auto now = MonotonicTime::now();
-        if (!m_next_tick_time.has_value() || refresh_rate_changed)
-            m_next_tick_time = now + frame_interval();
-        else
-            advance_next_tick_time_past(now);
-
-        if (m_timer->is_active() && !refresh_rate_changed)
+        if (m_next_tick_time.has_value() && !refresh_rate_changed)
             return;
 
-        arm_timer(now);
+        auto now = MonotonicTime::now();
+        if (!m_refresh_time.has_value() || refresh_rate_changed)
+            m_refresh_time = now;
+
+        // NB: Ticks stay on the refreshes of the display, so that request and update latency does not shift later ticks.
+        m_next_tick_time = refresh_at_or_before(now) + frame_interval();
+        arm_timer();
     }
 
     virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) override
     {
-        if (!m_next_tick_time.has_value() || m_refresh_rate != refresh_rate)
+        if (!m_refresh_time.has_value() || m_refresh_rate != refresh_rate)
             return {};
+        return refresh_at_or_before(now);
+    }
 
-        advance_next_tick_time_past(now);
-        return *m_next_tick_time - frame_interval();
+    virtual void did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval) override
+    {
+        // NB: The window can have moved to a display with another refresh rate since.
+        auto difference = (refresh_interval - frame_interval()).to_nanoseconds();
+        if (AK::abs(difference) > frame_interval().to_nanoseconds() / 100)
+            return;
+
+        m_refresh_time = refresh_time;
+        if (!m_next_tick_time.has_value())
+            return;
+
+        // The tick moves to the refresh nearest to it, so that no refresh goes without a tick or gets two.
+        m_next_tick_time = refresh_at_or_before(*m_next_tick_time + AK::Duration::from_nanoseconds(frame_interval().to_nanoseconds() / 2));
+        arm_timer();
     }
 
 private:
     void fire()
     {
-        auto now = MonotonicTime::now();
-        advance_next_tick_time_past(now);
-        auto frame_time = *m_next_tick_time - frame_interval();
+        auto frame_time = refresh_at_or_before(max(MonotonicTime::now(), *m_next_tick_time));
+        m_next_tick_time.clear();
         m_tick_callback(frame_time);
     }
 
@@ -105,31 +119,25 @@ private:
         return AK::Duration::from_nanoseconds(static_cast<i64>((1'000'000'000.0 / m_refresh_rate) + 0.5));
     }
 
-    void advance_next_tick_time_past(MonotonicTime now)
+    MonotonicTime refresh_at_or_before(MonotonicTime time) const
     {
-        VERIFY(m_next_tick_time.has_value());
-        if (*m_next_tick_time > now)
-            return;
-
-        auto interval = frame_interval();
-        auto intervals_to_advance = (now - *m_next_tick_time).to_nanoseconds() / interval.to_nanoseconds() + 1;
-        *m_next_tick_time += AK::Duration::from_nanoseconds(intervals_to_advance * interval.to_nanoseconds());
+        auto interval = frame_interval().to_nanoseconds();
+        auto nanoseconds_since_refresh = (time - *m_refresh_time).to_nanoseconds() % interval;
+        if (nanoseconds_since_refresh < 0)
+            nanoseconds_since_refresh += interval;
+        return time - AK::Duration::from_nanoseconds(nanoseconds_since_refresh);
     }
 
-    void arm_timer(MonotonicTime now)
+    void arm_timer()
     {
-        VERIFY(m_next_tick_time.has_value());
-        advance_next_tick_time_past(now);
-        VERIFY(*m_next_tick_time > now);
-
-        // NB: The timer is armed against a fixed display grid. Advancing by whole intervals keeps request and update
-        //     latency from shifting later ticks.
-        m_timer->restart(*m_next_tick_time - now);
+        m_timer->restart(max(*m_next_tick_time - MonotonicTime::now(), AK::Duration::zero()));
     }
 
     Function<void(MonotonicTime)> m_tick_callback;
     double m_refresh_rate { 60.0 };
     RefPtr<Core::Timer> m_timer;
+    // When the display started one of its refreshes, as far as is known. The others are whole intervals away from it.
+    Optional<MonotonicTime> m_refresh_time;
     Optional<MonotonicTime> m_next_tick_time;
 };
 
@@ -537,6 +545,56 @@ static i64 frame_interval_nanoseconds(double refresh_rate)
     return static_cast<i64>((1'000'000'000.0 / refresh_rate) + 0.5);
 }
 
+class CompositorClock {
+public:
+    static CompositorClock const* the()
+    {
+        static CompositorClock const clock;
+        return clock.m_wait ? &clock : nullptr;
+    }
+
+    Optional<AK::Duration> frame_interval() const
+    {
+        COMPOSITION_FRAME_ID frame_id = 0;
+        COMPOSITION_FRAME_STATS statistics {};
+        if (FAILED(m_get_frame_id(COMPOSITION_FRAME_ID_CONFIRMED, &frame_id))
+            || FAILED(m_get_statistics(frame_id, &statistics, 0, nullptr, nullptr))
+            || statistics.framePeriod == 0)
+            return {};
+
+        static i64 const ticks_per_second = [] {
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            return frequency.QuadPart;
+        }();
+        return AK::Duration::from_nanoseconds(static_cast<i64>(statistics.framePeriod) * 1'000'000'000 / ticks_per_second);
+    }
+
+    void wait_for_frame_start(HANDLE stop_event, AK::Duration timeout) const
+    {
+        m_wait(1, &stop_event, static_cast<DWORD>(timeout.to_milliseconds()));
+    }
+
+private:
+    CompositorClock()
+    {
+        auto* dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dcomp)
+            return;
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
+        m_get_frame_id = reinterpret_cast<decltype(m_get_frame_id)>(GetProcAddress(dcomp, "DCompositionGetFrameId"));
+        m_get_statistics = reinterpret_cast<decltype(m_get_statistics)>(GetProcAddress(dcomp, "DCompositionGetStatistics"));
+        if (m_get_frame_id && m_get_statistics)
+            m_wait = reinterpret_cast<decltype(m_wait)>(GetProcAddress(dcomp, "DCompositionWaitForCompositorClock"));
+#    pragma clang diagnostic pop
+    }
+
+    decltype(&DCompositionGetFrameId) m_get_frame_id { nullptr };
+    decltype(&DCompositionGetStatistics) m_get_statistics { nullptr };
+    decltype(&DCompositionWaitForCompositorClock) m_wait { nullptr };
+};
+
 class VSyncThreadState final : public AtomicRefCounted<VSyncThreadState> {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -597,6 +655,7 @@ public:
     {
         int consecutive_early_returns = 0;
         Optional<MonotonicTime> fallback_tick_time;
+        Optional<MonotonicTime> last_vertical_blank;
         while (!m_invalidated.load()) {
             if (!park_while_idle())
                 break;
@@ -604,7 +663,9 @@ public:
             auto wait_began = MonotonicTime::now();
             auto reached_vertical_blank = wait_for_vertical_blank_of_monitor();
             auto frame_time = MonotonicTime::now();
-            auto returned_early = frame_time - wait_began < shortest_vsync_wait;
+            auto is_a_refresh_after_last_vertical_blank = last_vertical_blank.has_value()
+                && (frame_time - *last_vertical_blank).to_nanoseconds() > m_frame_interval_nanoseconds.load() / 2;
+            auto returned_early = frame_time - wait_began < shortest_vsync_wait && !is_a_refresh_after_last_vertical_blank;
             consecutive_early_returns = returned_early ? consecutive_early_returns + 1 : 0;
             if (!reached_vertical_blank || consecutive_early_returns > 1) {
                 auto interval = AK::Duration::from_nanoseconds(m_frame_interval_nanoseconds.load());
@@ -617,8 +678,11 @@ public:
                 if (!sleep_until(*fallback_tick_time))
                     break;
                 frame_time = *fallback_tick_time;
+                last_vertical_blank = {};
             } else {
                 fallback_tick_time = {};
+                last_vertical_blank = frame_time;
+                wait_for_compositor_frame_start_if_display_is_slower();
             }
 
             tick(frame_time);
@@ -665,6 +729,19 @@ private:
             dbgln("Compositor: Unable to wait for the vertical blank of monitor {:p}, so its vsync follows the refresh interval while that lasts", m_monitor);
         }
         return false;
+    }
+
+    void wait_for_compositor_frame_start_if_display_is_slower()
+    {
+        auto const* compositor_clock = CompositorClock::the();
+        if (!compositor_clock)
+            return;
+        auto compositor_frame_interval = compositor_clock->frame_interval();
+        if (!compositor_frame_interval.has_value())
+            return;
+        auto display_is_slower = compositor_frame_interval->to_nanoseconds() < m_frame_interval_nanoseconds.load() / 100 * 95;
+        if (display_is_slower)
+            compositor_clock->wait_for_frame_start(m_stop_event, AK::Duration::from_nanoseconds(m_frame_interval_nanoseconds.load()));
     }
 
     void find_output_of_monitor()

@@ -463,6 +463,8 @@ void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastru
                 .source_document = document(),
                 .history_handling = NavigationHistoryBehavior::Replace,
             }));
+        } else if (response.url().has_value()) {
+            content_navigable_completely_finished_loading();
         }
 
         // The object element represents its content navigable.
@@ -596,13 +598,6 @@ void HTMLObjectElement::update_layout_and_child_objects(Representation represent
     // NB: The parent is a shadow root for an object at the top of a shadow tree, so it's not always an element.
     if (auto parent = this->parent())
         parent->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLObjectElementUpdateLayoutAndChildObjects);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
-i32 HTMLObjectElement::default_tab_index_value() const
-{
-    // See the base function for the spec comments.
-    return 0;
 }
 
 void HTMLObjectElement::set_natural_size_of_content_document(CSS::SizeWithAspectRatio const& natural_size)

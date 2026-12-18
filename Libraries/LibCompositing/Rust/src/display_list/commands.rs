@@ -195,7 +195,6 @@ pub enum LayerColorFilter {
 pub struct ReplayLayer {
     pub opacity: f32,
     pub blend_mode: CompositingAndBlendingOperator,
-    pub can_draw_directly_for_lcd_text: bool,
     pub filter_bytes: *const u8,
     pub filter_bytes_size: usize,
     pub backdrop_filter_bytes: *const u8,
@@ -216,6 +215,40 @@ pub struct ReplayLayer {
     /// Whether a layer that masks this one is composited into it before it is popped, which takes away from all that
     /// it holds, its backdrop included.
     pub is_masked: bool,
+    pub draws_content_onto_canvas_below: bool,
+    /// The layer only filters one source-over image sampled without interpolation. A painter that can
+    /// apply the filter to the image directly can draw it without an intermediate surface.
+    pub filters_single_image: bool,
+    /// Where it has a color, the layer draws only the shadow of what it holds, offset and blurred in its coordinates.
+    pub shadow_color: OptionalColor,
+    pub shadow_offset: FloatPoint,
+    pub shadow_sigma: f32,
+}
+
+impl Default for ReplayLayer {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            blend_mode: CompositingAndBlendingOperator::Normal,
+            filter_bytes: std::ptr::null(),
+            filter_bytes_size: 0,
+            backdrop_filter_bytes: std::ptr::null(),
+            backdrop_filter_bytes_size: 0,
+            backdrop_region: IntRect::default(),
+            backdrop_corner_radii: CornerRadii::default(),
+            backdrop_base_color: Color::TRANSPARENT,
+            backdrop_blur_edge: OptionalFloatRect::none(),
+            filter_cache_key: 0,
+            content_bounds: OptionalFloatRect::none(),
+            color_filter: LayerColorFilter::None,
+            is_masked: false,
+            draws_content_onto_canvas_below: false,
+            filters_single_image: false,
+            shadow_color: OptionalColor::none(),
+            shadow_offset: FloatPoint::default(),
+            shadow_sigma: 0.0,
+        }
+    }
 }
 
 impl ContextRef {
@@ -865,7 +898,7 @@ impl DisplayListCommand for DrawVideoFrame {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct PaintLinearGradient {
-    pub gradient_rect: IntRect,
+    pub gradient_rect: FloatRect,
     pub gradient_angle: f32,
     pub color_stops: DisplayListGradientColorStops,
     pub first_stop_position: f32,
@@ -888,7 +921,7 @@ display_list_record_fields!(PaintLinearGradient {
 impl DisplayListCommand for PaintLinearGradient {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintLinearGradient;
     fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.gradient_rect)
+        Some(enclosing_int_rect(self.gradient_rect))
     }
 }
 
@@ -1304,15 +1337,19 @@ impl DisplayListCommand for DrawRect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct PaintRadialGradient {
+    pub start_radius: f32,
+    pub end_radius: f32,
     pub rect: IntRect,
     pub color_stops: DisplayListGradientColorStops,
     pub interpolation_method: GradientInterpolationMethod,
-    pub center: IntPoint,
-    pub size: IntSize,
+    pub center: FloatPoint,
+    pub size: FloatSize,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
     pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintRadialGradient {
+    start_radius,
+    end_radius,
     rect,
     color_stops,
     interpolation_method,
@@ -1338,7 +1375,7 @@ pub struct PaintConicGradient {
     pub first_stop_position: f32,
     pub repeat_length: f32,
     pub interpolation_method: GradientInterpolationMethod,
-    pub position: IntPoint,
+    pub position: FloatPoint,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
     pub isolated_backdrop_color: OptionalColor,
 }

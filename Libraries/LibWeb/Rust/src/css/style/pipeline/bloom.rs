@@ -299,14 +299,20 @@ impl AncestorPath {
     }
 }
 
+pub(super) type AncestorBits = [u64; SLOT_COUNT / 64];
+
 /// A counting Bloom filter of the keys of the current element's ancestors.
 pub(super) struct AncestorFilter {
     /// One bit per slot (512 bytes, 8 cache lines), kept in sync with `counters` so probes stay in L1.
-    bits: [u64; SLOT_COUNT / 64],
+    bits: AncestorBits,
     counters: Box<[u8; SLOT_COUNT]>,
 }
 
 impl AncestorFilter {
+    pub(super) fn bits(&self) -> &AncestorBits {
+        &self.bits
+    }
+
     /// The bytes the filter holds on the heap.
     pub(super) fn heap_size(&self) -> usize {
         size_of_val(&*self.counters)
@@ -325,10 +331,8 @@ impl AncestorFilter {
     }
 
     #[inline(always)]
-    fn might_contain_hash(&self, hash: u32) -> bool {
-        let (first, second) = Self::slots(hash);
-        (self.bits[first >> 6] & (1_u64 << (first & 63))) != 0
-            && (self.bits[second >> 6] & (1_u64 << (second & 63))) != 0
+    fn has_bit(&self, slot: usize) -> bool {
+        self.bits[slot >> 6] & (1_u64 << (slot & 63)) != 0
     }
 
     /// Hold every key, rejecting nothing.
@@ -370,25 +374,34 @@ impl AncestorFilter {
         if first == 0 {
             return true;
         }
-        if !self.might_contain_hash(first) {
+        let (first_primary, first_secondary) = Self::slots(first);
+        if !self.has_bit(first_primary) {
             return false;
         }
         let second = second_word & HASH_MASK;
         if second == 0 {
-            return true;
+            return self.has_bit(first_secondary);
         }
-        if !self.might_contain_hash(second) {
+        let (second_primary, second_secondary) = Self::slots(second);
+        if !self.has_bit(second_primary) {
             return false;
         }
         let third = third_word & HASH_MASK;
         if third == 0 {
-            return true;
+            return self.has_bit(first_secondary) && self.has_bit(second_secondary);
         }
-        if !self.might_contain_hash(third) {
+        let (third_primary, third_secondary) = Self::slots(third);
+        if !self.has_bit(third_primary) {
             return false;
         }
         let fourth = (first_word >> HASH_BITS) | (second_word >> HASH_BITS) << 8 | (third_word >> HASH_BITS) << 16;
-        fourth == 0 || self.might_contain_hash(fourth)
+        if fourth != 0 {
+            let (primary, secondary) = Self::slots(fourth);
+            if !self.has_bit(primary) || !self.has_bit(secondary) {
+                return false;
+            }
+        }
+        self.has_bit(first_secondary) && self.has_bit(second_secondary) && self.has_bit(third_secondary)
     }
 }
 
@@ -424,15 +437,62 @@ impl SiblingFilter {
     }
 }
 
-/// The filter hash of a key every element the compound left of the subject of `selector` matches carries, where the
-/// subject is right of `~`: what the filter of an element's earlier siblings rejects the selector on. Only names
-/// written in ASCII lowercase count, which every document carries as written.
-pub(super) fn earlier_sibling_key(selector: crate::css::selector::Selector<'_>) -> Option<u32> {
-    use crate::css::selector::{NamespaceType, SimpleSelector};
-    let (combinator, left) = selector.left()?;
-    if combinator != crate::css::selector::Combinator::SubsequentSibling || left.is_relative_anchor() {
-        return None;
+/// What an element matching the subject needs from its siblings. A general sibling
+/// selector tests one hash against the filter of all earlier siblings. An adjacent
+/// sibling selector can use every required key of the compound just to the left.
+pub(super) enum SiblingKey {
+    Earlier(u32),
+    Previous(u32),
+}
+
+impl SiblingKey {
+    // The filter hash leaves the high bit of the bucket word free to distinguish the two.
+    const PREVIOUS_FLAG: u32 = 1 << 31;
+
+    pub(super) fn required_left_of(subject: crate::css::selector::Selector<'_>) -> Option<Self> {
+        use crate::css::selector::Combinator;
+        let (combinator, left) = subject.left()?;
+        if left.is_relative_anchor() {
+            return None;
+        }
+        match combinator {
+            Combinator::NextSibling => {
+                let bits = Self::previous_bits(left.required_dispatch_bloom());
+                (bits != 0).then_some(Self::Previous(bits))
+            }
+            Combinator::SubsequentSibling => earlier_sibling_hash(left).map(Self::Earlier),
+            _ => None,
+        }
     }
+
+    /// Fold the two halves together to fit the bucket word. Collisions only admit extra candidates.
+    #[inline]
+    pub(super) fn previous_bits(bloom: u64) -> u32 {
+        (bloom | (bloom >> 32)) as u32 & !Self::PREVIOUS_FLAG
+    }
+
+    pub(super) fn packed(self) -> u32 {
+        const { assert!(HASH_MASK & Self::PREVIOUS_FLAG == 0) };
+        match self {
+            Self::Previous(bits) => bits | Self::PREVIOUS_FLAG,
+            Self::Earlier(hash) => hash,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_packed(word: u32) -> Self {
+        if word & Self::PREVIOUS_FLAG == 0 {
+            Self::Earlier(word)
+        } else {
+            Self::Previous(word & !Self::PREVIOUS_FLAG)
+        }
+    }
+}
+
+/// A filter hash a matching earlier sibling must carry. Use only names written in ASCII
+/// lowercase, which every document carries as written.
+fn earlier_sibling_hash(left: crate::css::selector::Selector<'_>) -> Option<u32> {
+    use crate::css::selector::{NamespaceType, SimpleSelector};
     let mut id = None;
     for name in left.ids_and_classes() {
         match name {
@@ -468,6 +528,34 @@ pub(super) fn earlier_sibling_key(selector: crate::css::selector::Selector<'_>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_required_ancestor_needs_both_bits() {
+        let keys = [0x123001, 0x456002, 0x789003, 0xabc004];
+        for count in 0..=keys.len() {
+            let fourth = if count == 4 { keys[3] } else { 0 };
+            let hashes = AncestorHashes {
+                packed: std::array::from_fn(|i| {
+                    let key = if i < count { keys[i] } else { 0 };
+                    key | ((fourth >> (8 * i)) & 0xff) << HASH_BITS
+                }),
+            };
+            let mut filter = AncestorFilter::new();
+            for &key in &keys[..count] {
+                filter.insert(key);
+            }
+            assert!(filter.might_contain_all(&hashes));
+            for &key in &keys[..count] {
+                let (first, second) = AncestorFilter::slots(key);
+                for slot in [first, second] {
+                    let mask = 1_u64 << (slot & 63);
+                    filter.bits[slot >> 6] &= !mask;
+                    assert!(!filter.might_contain_all(&hashes));
+                    filter.bits[slot >> 6] |= mask;
+                }
+            }
+        }
+    }
 
     fn required_hash_count(text: &str) -> usize {
         let parsed = crate::css::selector_parser::parse_selector_list(

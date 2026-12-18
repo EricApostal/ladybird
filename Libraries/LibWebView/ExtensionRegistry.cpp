@@ -9,8 +9,11 @@
 #include <AK/JsonValue.h>
 #include <AK/Time.h>
 #include <LibURL/ExtensionScheme.h>
+#include <LibURL/Parser.h>
 #include <LibURL/URL.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/Settings.h>
 #include <RustFFI.h>
 
 namespace WebView {
@@ -28,6 +31,11 @@ static void set_error(void* context, FFI::FfiBytes message)
 ExtensionRegistry::ExtensionRegistry(Optional<ByteString> uuids_path, StringView ui_locale)
     : m_registry(FFI::web_extensions_registry_create(bytes_of(uuids_path.value_or({})), bytes_of(ui_locale)))
 {
+}
+
+void ExtensionRegistry::set_allow_unsigned(bool allow)
+{
+    FFI::web_extensions_registry_allow_unsigned(m_registry, allow);
 }
 
 ExtensionRegistry::~ExtensionRegistry()
@@ -181,14 +189,14 @@ static Vector<ExtensionPermissionGroup> permission_groups_of(JsonObject const& o
     return groups;
 }
 
-ErrorOr<ExtensionInstallPrompt, ExtensionError> ExtensionRegistry::begin_install(StringView path)
+ErrorOr<ExtensionInstallPrompt, ExtensionError> ExtensionRegistry::begin_install(StringView source, bool is_reapproval)
 {
     struct Answer {
         ExtensionError error;
         Optional<String> prompt;
     } answer;
     FFI::web_extensions_registry_begin_install(
-        m_registry, bytes_of(path), &answer,
+        m_registry, bytes_of(source), is_reapproval, &answer,
         [](void* context, FFI::FfiBytes prompt) {
             String text;
             set_error(&text, prompt);
@@ -213,8 +221,42 @@ ErrorOr<ExtensionInstallPrompt, ExtensionError> ExtensionRegistry::begin_install
         prompt.kept_intro = *kept_intro;
     prompt.kept_groups = permission_groups_of(object, "keptGroups"sv);
     prompt.notice = object.get_string("notice"sv).value_or({});
+    prompt.is_signed = object.get_bool("signed"sv).value_or(false);
+    prompt.is_reapproval = object.get_bool("isReapproval"sv).value_or(false);
     prompt.replaces_folder_copy = object.get_bool("replacesFolderCopy"sv).value_or(false);
     return prompt;
+}
+
+bool ExtensionRegistry::permission_prompt(Extension const& extension, StringView permissions_json, Optional<ExtensionPermissionPrompt>& prompt) const
+{
+    Optional<String> prompt_json;
+    auto is_valid = FFI::web_extensions_registry_permission_prompt(m_registry, extension.ffi_extension({}), bytes_of(permissions_json), &prompt_json, [](void* context, FFI::FfiBytes json) {
+        String text;
+        set_error(&text, json);
+        *static_cast<Optional<String>*>(context) = move(text);
+    });
+    if (!is_valid || !prompt_json.has_value())
+        return is_valid;
+    // NB: The crate made the JSON, so it has every key.
+    auto json = MUST(JsonValue::from_string(*prompt_json));
+    auto const& object = json.as_object();
+    prompt = ExtensionPermissionPrompt {
+        .title = object.get_string("title"sv).value_or({}),
+        .intro = object.get_string("intro"sv).value_or({}),
+        .groups = permission_groups_of(object, "groups"sv),
+    };
+    return true;
+}
+
+ErrorOr<String> ExtensionRegistry::change_granted_permissions(Extension& extension, StringView permissions_json, bool is_grant)
+{
+    if (!extension.is_loaded())
+        return Error::from_string_literal("The extension is not loaded");
+    String changed;
+    if (!FFI::web_extensions_registry_change_granted_permissions(m_registry, extension.ffi_extension({}), bytes_of(permissions_json), is_grant, &changed, set_error))
+        return Error::from_string_literal("The permissions could not be changed");
+    extension.permissions_did_change({});
+    return changed;
 }
 
 ErrorOr<Vector<ExtensionPermissionGroup>, String> ExtensionRegistry::installed_permissions(StringView id) const
@@ -254,6 +296,8 @@ static ErrorOr<InstalledExtensionChange, String> change_of(FFI::FfiInstalledChan
         return InstalledExtensionChange::UnloadNow;
     case FFI::FfiInstalledChange::ReloadNow:
         return InstalledExtensionChange::ReloadNow;
+    case FFI::FfiInstalledChange::ReplacementBlocked:
+        return InstalledExtensionChange::ReplacementBlocked;
     case FFI::FfiInstalledChange::Done:
         return InstalledExtensionChange::Done;
     }
@@ -310,12 +354,24 @@ Vector<InstalledExtension> ExtensionRegistry::installed() const
             .version = object.get_string("version"sv).value_or({}),
             .enabled = object.get_bool("enabled"sv).value_or(false),
             .is_loaded = object.get_bool("loaded"sv).value_or(false),
+            .load_error = object.get_string("loadError"sv).copy(),
+            .can_review = object.get_bool("canReview"sv).value_or(false),
+            .install_time = object.get_u64("installTime"sv).value_or(0),
             .is_update_pending = object.get_bool("updatePending"sv).value_or(false),
             .removed = object.get_bool("removed"sv).value_or(false),
             .is_removal_pending = object.get_bool("removalPending"sv).value_or(false),
+            .private_browsing_allowed = object.get_bool("privateBrowsingAllowed"sv).value_or(false),
+            .private_browsing_refused = object.get_bool("privateBrowsingRefused"sv).value_or(false),
         });
     });
     return extensions;
+}
+
+ErrorOr<InstalledExtensionChange, String> ExtensionRegistry::set_private_browsing_allowed(StringView id, bool allowed)
+{
+    String error;
+    auto change = FFI::web_extensions_registry_set_private_browsing_allowed(m_registry, bytes_of(id), allowed, &error, set_error);
+    return change_of(change, move(error));
 }
 
 ErrorOr<InstalledExtensionChange, String> ExtensionRegistry::set_installed_enabled(StringView id, bool enabled)
@@ -383,6 +439,19 @@ void ExtensionRegistry::record_blocking_web_request_listeners(Extension const& e
         warnln("Could not keep the webRequest listeners of the extension {} for its next start", extension.id());
 }
 
+URL::URL ExtensionRegistry::new_tab_page_url(IsPrivate is_private, URL::URL const& configured_url) const
+{
+    if (is_private == IsPrivate::Yes || configured_url != Settings::default_new_tab_page_url())
+        return configured_url;
+    auto page = FFI::web_extensions_registry_new_tab_page(m_registry);
+    if (page.length == 0)
+        return configured_url;
+    auto url = URL::Parser::basic_parse(StringView { reinterpret_cast<char const*>(page.data), page.length });
+    if (!url.has_value() || !extension_for_url(*url))
+        return configured_url;
+    return url.release_value();
+}
+
 RefPtr<Extension> ExtensionRegistry::find_by_id(StringView id) const
 {
     for (auto const& extension : m_extensions) {
@@ -413,12 +482,14 @@ RefPtr<Extension> ExtensionRegistry::extension_for_url(URL::URL const& url) cons
     return extension;
 }
 
-Vector<String> ExtensionRegistry::take_changed_settings()
+Vector<String> ExtensionRegistry::take_changed_settings(URL::URL const& configured_new_tab_page)
 {
+    auto page = new_tab_page_url(IsPrivate::No, configured_new_tab_page);
+    auto owner = page == configured_new_tab_page ? nullptr : extension_for_url(page);
+    auto url = page.serialize();
+    auto owner_id = owner ? owner->id().bytes_as_string_view() : StringView {};
     Vector<String> settings;
-    FFI::web_extensions_take_changed_settings(&settings, [](void* context, FFI::FfiBytes setting) {
-        static_cast<Vector<String>*>(context)->append(String::from_utf8_with_replacement_character({ reinterpret_cast<char const*>(setting.data), setting.length }));
-    });
+    FFI::web_extensions_take_changed_settings(bytes_of(url), bytes_of(owner_id), &settings, append_string);
     return settings;
 }
 
