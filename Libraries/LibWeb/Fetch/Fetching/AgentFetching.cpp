@@ -55,7 +55,6 @@
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -156,12 +155,6 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
 
     // 1. Assert: request’s mode is "navigate" or processEarlyHintsResponse is null.
     VERIFY(request.mode() == Infrastructure::Request::Mode::Navigate || !algorithms.process_early_hints_response());
-
-    // AD-HOC: Which code is asking is only known now, while it runs.
-    if (request.current_url().scheme() == "moz-extension"sv) {
-        if (auto extension = HTML::ExtensionHooks::content_script_extension_running(); extension.has_value())
-            request.set_content_script_extension(move(extension));
-    }
 
     // 2. Let taskDestination be null.
     Infrastructure::TaskDestination task_destination;

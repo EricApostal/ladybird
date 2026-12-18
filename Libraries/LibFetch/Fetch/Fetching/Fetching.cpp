@@ -19,9 +19,7 @@
 #include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
 #include <LibFetch/ContentSecurityPolicy/RequestViolation.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibFetch/Fetch/Engine/ExtensionInterception.h>
 #include <LibFetch/Fetch/Engine/FetchByteChannel.h>
-#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibFetch/Fetch/Engine/WholeBodyRead.h>
@@ -67,35 +65,6 @@
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::Fetch::Fetching {
-
-// AD-HOC: The fetch's loader, which is what reaches browser extensions, while main fetch runs, and null once it has
-//         ended. A fetch lets its loader go as it ends, which it can while a request of it waits for an extension, as
-//         when its page moves on. So the loader is asked for again after every wait.
-static RefPtr<Engine::NetworkLoader> network_loader_while_main_fetch_runs(Infrastructure::FetchParams const& fetch_params)
-{
-    auto* engine_record = fetch_params.engine_record();
-    if (!engine_record || engine_record->main_fetch_has_ended())
-        return nullptr;
-    return engine_record->network_loader();
-}
-
-// AD-HOC: Whether the fetch was stopped, or has ended, while it waited for an extension. Stopping is not cancelling. A
-//         request sent for a stopped fetch ends it at once, and nothing may be loaded for one that has ended.
-static bool fetch_was_stopped_while_waiting(Infrastructure::FetchParams const& fetch_params)
-{
-    return fetch_params.control_block().is_stopped()
-        || fetch_params.engine_record()->is_stopped()
-        || !network_loader_while_main_fetch_runs(fetch_params);
-}
-
-// AD-HOC: Whether `request` is a content script reading a file of its own extension, which it may whether or not the file
-//         is web accessible.
-static bool is_content_script_reading_its_own_extension(Infrastructure::Request const& request)
-{
-    auto const& extension = request.content_script_extension();
-    auto const& url = request.current_url();
-    return extension.has_value() && url.scheme() == "moz-extension"sv && url.serialized_host() == extension->bytes_as_string_view();
-}
 
 static Atomic<bool, AK::MemoryOrder::memory_order_relaxed> g_http_memory_cache_enabled { false };
 
@@ -517,14 +486,6 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
         && request->current_url().scheme() == "file"sv
         && request->destination() == Infrastructure::Request::Destination::Font;
 
-    // AD-HOC: A browser extension's own pages read from the hosts the extension was granted as if they were of the
-    //         same origin, without CORS, as in Firefox.
-    auto is_permitted_extension_request = false;
-    if (origin && !origin->is_opaque() && origin->scheme() == "moz-extension"sv) {
-        auto loader = network_loader_while_main_fetch_runs(fetch_params);
-        is_permitted_extension_request = loader && loader->allows_cross_origin_extension_request(*origin, request->current_url());
-    }
-
     // AD-HOC: A bundled resource is same origin to the browser's own pages.
     auto is_bundled_resource_load = request->current_url().scheme() == "resource"sv && is_part_of_the_browser(request);
 
@@ -535,8 +496,6 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
 
     if (
         (origin && request->current_url().origin().is_same_origin(*origin) && request->response_tainting() == Infrastructure::Request::ResponseTainting::Basic)
-        || is_permitted_extension_request
-        || is_content_script_reading_its_own_extension(*request)
         || origin_may_read_current_url
         || is_file_to_file_font_load
         || is_bundled_resource_load
@@ -663,10 +622,7 @@ MainFetchPreparation prepare_main_fetch(Infrastructure::FetchParams const& fetch
     //    returns blocked, then set response to a network error.
     if (Infrastructure::block_bad_port(request) == Infrastructure::RequestOrResponseBlocking::Blocked
         || MixedContent::should_fetching_request_be_blocked_as_mixed_content(request) == Infrastructure::RequestOrResponseBlocking::Blocked
-        // AD-HOC: A page's policy does not stand in the way of an extension's files, as in Firefox. What may load them
-        //         is decided by what the extension made web accessible.
-        || (request->current_url().scheme() != "moz-extension"sv
-            && ContentSecurityPolicy::should_request_be_blocked_by_content_security_policy(request, report_violation) == ContentSecurityPolicy::Directives::Directive::Result::Blocked)
+        || ContentSecurityPolicy::should_request_be_blocked_by_content_security_policy(request, report_violation) == ContentSecurityPolicy::Directives::Directive::Result::Blocked
         || SRI::should_request_be_blocked_by_integrity_policy(request) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
         response = Infrastructure::Response::network_error("Request was blocked"_string);
     }
@@ -846,7 +802,7 @@ void run_main_fetch_parallel_steps(Engine::MainFetchInput input, NonnullRefPtr<E
                 // - should internalResponse to request be blocked as mixed content
                 MixedContent::should_response_to_request_be_blocked_as_mixed_content(request, internal_response) == Infrastructure::RequestOrResponseBlocking::Blocked
                 // - should internalResponse to request be blocked by Content Security Policy
-                || (request->current_url().scheme() != "moz-extension"sv && ContentSecurityPolicy::should_response_to_request_be_blocked_by_content_security_policy(*internal_response, request, report_violation) == ContentSecurityPolicy::Directives::Directive::Result::Blocked)
+                || ContentSecurityPolicy::should_response_to_request_be_blocked_by_content_security_policy(*internal_response, request, report_violation) == ContentSecurityPolicy::Directives::Directive::Result::Blocked
                 // - should internalResponse to request be blocked due to its MIME type
                 || Infrastructure::should_response_to_request_be_blocked_due_to_its_mime_type(internal_response, request) == Infrastructure::RequestOrResponseBlocking::Blocked
                 // - should internalResponse to request be blocked due to nosniff
@@ -1304,24 +1260,9 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
 
         return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
     }
-    // -> "moz-extension"
-    // AD-HOC: The files of a browser extension.
-    else if (request->current_url().scheme() == "moz-extension"sv) {
-        auto error = PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Request with 'moz-extension:' URL blocked"_string));
-
-        // A navigation of the browser's own, such as opening an extension's page, is allowed. Anything else is allowed
-        // for the extension's own documents, and for what the extension made available to web pages.
-        bool browser_initiated_navigation = !request->client_snapshot() && request->mode() == Infrastructure::Request::Mode::Navigate;
-        if (!browser_initiated_navigation) {
-            auto const* origin = request->origin().get_pointer<URL::Origin>();
-            auto is_own_file = is_content_script_reading_its_own_extension(*request);
-            auto loader = network_loader_while_main_fetch_runs(fetch_params);
-            if (!is_own_file && !(loader && loader->allows_extension_resource(request->current_url(), origin))) {
-                dbgln("Fetch: a request for {} was not allowed (mode {}, origin {})", request->current_url(), to_underlying(request->mode()), origin ? origin->serialize() : "not an origin"_string);
-                return error;
-            }
-        }
-
+    // AD-HOC: The Hub process serves the files of WebExtensions, and decides which of them the requesting process may
+    //         load. It fails a request for one it may not load as it fails one for a file that does not exist.
+    else if (URL::is_extension_scheme(request->current_url().scheme())) {
         return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
     }
     // -> HTTP(S) scheme
@@ -2158,79 +2099,6 @@ static void process_http_network_or_cache_response(Infrastructure::FetchParams c
     });
 }
 
-// AD-HOC: What a browser extension's `webRequest` listener is shown of a request. The loader fills in the page and the
-//         kind of request.
-static Engine::ExtensionInterceptedRequest extension_intercepted_request(Infrastructure::Request const& request)
-{
-    auto document_url = request.current_url();
-    if (auto const& client = request.client_snapshot())
-        document_url = client->content_blocker_source_url;
-
-    Engine::ExtensionInterceptedRequest intercepted;
-    intercepted.request_id = MUST(String::formatted("{}", reinterpret_cast<uintptr_t>(&request)));
-    intercepted.url = request.current_url();
-    intercepted.method = request.method();
-    intercepted.document_url = move(document_url);
-    intercepted.is_top_level = request.destination() == Infrastructure::Request::Destination::Document;
-    return intercepted;
-}
-
-// AD-HOC: A browser extension sees the headers of a response as they arrive, and can change them, block the response or
-//         send the request elsewhere.
-static NonnullRefPtr<PendingResponse> let_extensions_see_response(Infrastructure::FetchParams const& fetch_params, NonnullRefPtr<Infrastructure::FetchParams const> http_fetch_params, NonnullRefPtr<PendingResponse> pending_response)
-{
-    if (auto loader = network_loader_while_main_fetch_runs(fetch_params); !loader || !loader->wants_extension_response_interception())
-        return pending_response;
-
-    auto returned_pending_response = PendingResponse::create(fetch_params);
-    pending_response->when_loaded([fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) {
-        auto http_request = http_fetch_params->request();
-        auto loader = network_loader_while_main_fetch_runs(*fetch_params);
-        if (!loader || response->is_network_error() || fetch_params->is_canceled()
-            || !http_request->current_url().scheme().is_one_of("http"sv, "https"sv)) {
-            returned_pending_response->resolve(response);
-            return;
-        }
-
-        auto intercepted = extension_intercepted_request(*http_request);
-        intercepted.status_code = static_cast<u32>(response->status());
-        for (auto const& header : *response->header_list())
-            intercepted.response_headers.append(header);
-
-        // NB: The extensions answer from another process, and the continuation holds what it needs until they do.
-        loader->intercept_for_extensions(*http_request, move(intercepted), [fetch_params, response, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
-            if (fetch_params->is_canceled()) {
-                returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
-                return;
-            }
-            // NB: A redirect the extensions asked for would be followed with a request of its own.
-            if (fetch_was_stopped_while_waiting(*fetch_params)) {
-                returned_pending_response->resolve(Infrastructure::Response::network_error("The fetch was stopped while extensions decided about its response"_string));
-                return;
-            }
-            if (verdict.cancel) {
-                returned_pending_response->resolve(Infrastructure::Response::network_error("The response was blocked by an extension"_string));
-                return;
-            }
-            // NB: The list is replaced rather than changed, as the cache may hold the one the response came with.
-            if (verdict.response_headers.has_value())
-                response->set_header_list(HTTP::HeaderList::create(move(*verdict.response_headers)));
-            if (verdict.redirect_url.has_value()) {
-                auto headers = HTTP::HeaderList::create();
-                for (auto const& header : *response->header_list())
-                    headers->append(header);
-                headers->set({ "Location"sv, verdict.redirect_url->serialize().to_byte_string() });
-                response->set_header_list(move(headers));
-                response->set_status(302);
-            }
-            returned_pending_response->resolve(response);
-        });
-    });
-    return returned_pending_response;
-}
-
-static NonnullRefPtr<PendingResponse> send_http_network_or_cache_request(Infrastructure::FetchParams const&, NonnullRefPtr<Infrastructure::FetchParams const> http_fetch_params, RefPtr<Infrastructure::Response> response, RefPtr<Infrastructure::Response> stored_response, Optional<Utf16String> http_cache, IsAuthenticationFetch, IsNewConnectionFetch, HTTP::Cookie::IncludeCredentials);
-
 static NonnullRefPtr<PendingResponse> continue_http_network_or_cache_fetch(Infrastructure::FetchParams const&, NonnullRefPtr<Infrastructure::FetchParams const> http_fetch_params, RefPtr<Infrastructure::Response> response, RefPtr<Infrastructure::Response> stored_response, Optional<Utf16String> http_cache, IsAuthenticationFetch, IsNewConnectionFetch, HTTP::Cookie::IncludeCredentials);
 
 // https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch
@@ -2496,77 +2364,31 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
         // NOTE: This intentionally does not depend on httpRequest’s credentials mode.
 
         apply_generated_header_overrides(*http_request);
-    }
 
-    // AD-HOC: A browser extension can block a request before it is sent, send it somewhere else, or change its headers.
-    if (auto loader = network_loader_while_main_fetch_runs(fetch_params);
-        loader && loader->wants_extension_request_interception()
-        && is_authentication_fetch == IsAuthenticationFetch::No && http_request->current_url().scheme().is_one_of("http"sv, "https"sv)) {
-        auto returned_pending_response = PendingResponse::create(fetch_params);
-
-        // NB: The extensions answer from another process, and the continuation holds what it needs until they do.
-        loader->intercept_for_extensions(*http_request, extension_intercepted_request(*http_request), [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::ExtensionInterceptVerdict verdict) {
-            // The fetch can be canceled while its request waits for the extensions.
-            if (fetch_params->is_canceled()) {
-                returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
-                return;
-            }
-            if (fetch_was_stopped_while_waiting(*fetch_params)) {
-                returned_pending_response->resolve(Infrastructure::Response::network_error("The fetch was stopped while extensions decided about its request"_string));
-                return;
-            }
-            if (verdict.cancel) {
-                returned_pending_response->resolve(Infrastructure::Response::network_error("The request was blocked by an extension"_string));
-                return;
-            }
-
-            auto http_request = http_fetch_params->request();
-            if (verdict.redirect_url.has_value())
-                http_request->url_list().last() = *verdict.redirect_url;
-            for (auto const& header : verdict.request_headers)
-                http_request->header_list()->set(header);
-
-            auto pending_response = send_http_network_or_cache_request(*fetch_params, *http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
-            pending_response = let_extensions_see_response(*fetch_params, *http_fetch_params, pending_response);
-            pending_response->when_loaded([returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) { returned_pending_response->resolve(response); });
-        });
-        return returned_pending_response;
-    }
-
-    auto pending_response = send_http_network_or_cache_request(fetch_params, *http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
-    if (is_authentication_fetch == IsAuthenticationFetch::No)
-        pending_response = let_extensions_see_response(fetch_params, *http_fetch_params, pending_response);
-    return pending_response;
-}
-
-// The steps of HTTP-network-or-cache fetch from step 8.23, which an extension's decision about the request comes before.
-static NonnullRefPtr<PendingResponse> send_http_network_or_cache_request(Infrastructure::FetchParams const& fetch_params, NonnullRefPtr<Infrastructure::FetchParams const> http_fetch_params, RefPtr<Infrastructure::Response> response, RefPtr<Infrastructure::Response> stored_response, Optional<Utf16String> http_cache, IsAuthenticationFetch is_authentication_fetch, IsNewConnectionFetch is_new_connection_fetch, HTTP::Cookie::IncludeCredentials include_credentials)
-{
-    auto request = fetch_params.request();
-
-    // 23. Run the WebDriver BiDi before request sent steps with request.
-    // AD-HOC: Their update of the request's headers applies to httpRequest, which is the request Fetch sends.
-    update_request_headers_for_webdriver_bidi(*http_fetch_params);
-    if (can_wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent)) {
-        auto returned_pending_response = PendingResponse::create(fetch_params);
-        wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const& decision, RefPtr<Infrastructure::Response> continued_response) {
-            // NB: Step 8 aborts once fetchParams is canceled, as it can be while the request is blocked.
-            if (fetch_params->is_canceled()) {
-                returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
-                return;
-            }
-            if (decision.has<Engine::ModifyRequest>()) {
-                if (auto blocked_response = content_blocker_response(*fetch_params)) {
-                    returned_pending_response->resolve(blocked_response.release_nonnull());
+        // 23. Run the WebDriver BiDi before request sent steps with request.
+        // AD-HOC: Their update of the request's headers applies to httpRequest, which is the request Fetch sends.
+        update_request_headers_for_webdriver_bidi(*http_fetch_params);
+        if (can_wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent)) {
+            auto returned_pending_response = PendingResponse::create(fetch_params);
+            wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const& decision, RefPtr<Infrastructure::Response> continued_response) {
+                // NB: Step 8 aborts once fetchParams is canceled, as it can be while the request is blocked.
+                if (fetch_params->is_canceled()) {
+                    returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
                     return;
                 }
-            }
-            auto pending_response = continue_http_network_or_cache_fetch(*fetch_params, *http_fetch_params, continued_response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
-            pending_response->when_loaded([returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) { returned_pending_response->resolve(response); });
-        });
-        return returned_pending_response;
+                if (decision.has<Engine::ModifyRequest>()) {
+                    if (auto blocked_response = content_blocker_response(*fetch_params)) {
+                        returned_pending_response->resolve(blocked_response.release_nonnull());
+                        return;
+                    }
+                }
+                auto pending_response = continue_http_network_or_cache_fetch(*fetch_params, *http_fetch_params, continued_response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
+                pending_response->when_loaded([returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) { returned_pending_response->resolve(response); });
+            });
+            return returned_pending_response;
+        }
+        report_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr);
     }
-    report_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr);
 
     return continue_http_network_or_cache_fetch(fetch_params, *http_fetch_params, response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
 }

@@ -169,9 +169,6 @@ public:
         return HighResolutionTime::coarsen_time(unsafe_walltime, cross_origin_isolated_capability());
     }
 
-    // AD-HOC: For browser extensions, which run code in this realm outside of any script.
-    GC::Ref<GC::Cell> realm_execution_context_cell() const { return m_realm_execution_context; }
-
     // NB: The Rust bindings read the realm execution context at this offset.
     static size_t realm_execution_context_offset() { return offsetof(EnvironmentSettingsObject, m_realm_execution_context); }
 

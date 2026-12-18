@@ -39,7 +39,6 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/ExtensionBridge.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FetchController.h>
@@ -167,12 +166,6 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load(Web::Fetc
         return nullptr;
     }
 
-    // AD-HOC: The files of a browser extension.
-    if (url.scheme() == "moz-extension"sv) {
-        load_extension_resource(request, move(on_headers_received), move(on_data_received), move(on_complete));
-        return nullptr;
-    }
-
     if (url.scheme().is_one_of("about"sv, "resource"sv)) {
         load_local_resource(request, move(on_headers_received), move(on_data_received), move(on_complete));
         return nullptr;
@@ -288,27 +281,6 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
     auto const& url = request.url().value();
 
     auto extension = Application::extension_registry().extension_for_url(url);
-    // AD-HOC: An extension that the embedder runs is not in the registry, and ExtensionBridge has its files. They are
-    //         small and read at most once per page, so they are read here rather than off the main thread. The fetch
-    //         receives one once the event loop next turns.
-    if (!extension) {
-        auto resource = ExtensionBridge::the().read_resource(request.url().value());
-        if (resource.is_error())
-            dbgln("Could not read {}: {}", request.url().value(), resource.error());
-
-        Core::deferred_invoke([resource = move(resource), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
-            if (resource.is_error()) {
-                on_complete(false, {}, "The extension has no such file"sv, {});
-                return;
-            }
-            auto headers = Web::response_headers_for_file(resource.value().path, resource.value().data.size(), static_cast<time_t>(resource.value().modified_time));
-            on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
-            on_data_received(nullptr, Requests::ResponseData::from_bytes(resource.value().data));
-            on_complete(true, {}, {}, {});
-        });
-        return;
-    }
-
     Optional<ExtensionResourceAccess> access;
     if (extension && extension->may_run_in(m_extension_access.is_private)) {
         switch (m_extension_access.scope) {
@@ -374,31 +346,6 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
     ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = request.web_request_document_url(), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
     web_request.is_private = m_extension_access.is_private == IsPrivate::Yes;
     ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, move(load));
-}
-
-bool NetworkLoader::allows_extension_resource(URL::URL const& url, URL::Origin const* requesting_origin)
-{
-    return ExtensionBridge::the().allows_extension_resource(url, requesting_origin);
-}
-
-// NB: Extensions know a request by the tab it is for, so a navigation without one has nothing to show them.
-bool NetworkLoader::wants_extension_request_interception()
-{
-    return m_view_id.has_value() && ExtensionBridge::the().wants_request_interception();
-}
-
-bool NetworkLoader::wants_extension_response_interception()
-{
-    return m_view_id.has_value() && ExtensionBridge::the().wants_response_interception();
-}
-
-void NetworkLoader::intercept_for_extensions(Web::Fetch::Infrastructure::Request const& request, Web::Fetch::Engine::ExtensionInterceptedRequest intercepted, Function<void(Web::Fetch::Engine::ExtensionInterceptVerdict)> on_verdict)
-{
-    intercepted.resource_type = Web::Fetch::Engine::extension_resource_type_for(request);
-    ExtensionBridge::the().intercept_for_this_process(m_view_id, Web::Fetch::Engine::serialize_extension_intercept_details(intercepted),
-        [on_verdict = move(on_verdict)](String const& verdict_json) mutable {
-            on_verdict(Web::Fetch::Engine::parse_extension_intercept_verdict(verdict_json));
-        });
 }
 
 void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnComplete on_complete)

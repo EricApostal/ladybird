@@ -492,19 +492,6 @@ pub type NewRealmGlobalThisWindowProxyCallback = unsafe extern "C" fn(customizat
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-new-javascript-realm
 ///
-/// The realm of a RealmExecutionContext cell, for C++.
-///
-/// # Safety
-///
-/// `realm_execution_context` must be a live RealmExecutionContext cell.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_realm_of_realm_execution_context(
-    realm_execution_context: NonNull<c_void>,
-) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { realm_of_cell(realm_execution_context) }.as_ptr().cast()
-}
-
 /// NB: agent is given as whether its agent cluster's cross-origin isolation mode is "none", which is all these steps read
 ///     of it, and is the agent of the current thread. The customizations are given as the Bindings::Wrappable that the
 ///     global object wraps and, for a browsing context, the callbacks that create its WindowProxy before the global

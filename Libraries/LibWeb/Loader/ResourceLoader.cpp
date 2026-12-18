@@ -29,7 +29,6 @@
 #include <LibURL/Parser.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
-#include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -565,34 +564,26 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
         return nullptr;
     }
 
-    if (url.scheme() == "moz-extension"sv) {
-        // AD-HOC: The files of a browser extension are read by the browser process and sent here.
-        auto* hooks = HTML::ExtensionHooks::the();
-        if (!hooks) {
-            on_complete(false, {}, "Extensions are not available"sv, {});
+    // The Hub process serves the files of WebExtensions, and only those that this process may load.
+    if (URL::is_extension_scheme(url.scheme())) {
+        if (!page) {
+            on_complete(false, {}, "No page for an extension URL request"sv, {});
             return nullptr;
         }
-
-        // NB: The browser process answers for the page that asked. A load with no page, such as a worker's, has none.
-        if (!page || !page->has_top_level_traversable()) {
-            on_complete(false, {}, "Extensions are not available here"sv, {});
-            return nullptr;
-        }
-
-        hooks->load_extension_resource(url, page->client().id(),
-            [request, url, on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](Optional<HTML::ExtensionHooks::ExtensionResource> resource) {
-                if (!resource.has_value()) {
-                    log_failure(request, "The extension has no such file"sv);
-                    on_complete(false, {}, "The extension has no such file"sv, {});
-                    return;
-                }
-
-                auto headers = response_headers_for_file(url.serialize_path(), resource->data.size(), resource->modified_time);
-                log_success(request);
-                on_headers_received(nullptr, headers, {}, {}, Requests::CacheState::NotCached);
-                on_data_received(nullptr, Requests::ResponseData::from_bytes(resource->data.bytes()));
-                on_complete(true, {}, {}, {});
-            });
+        auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
+        page->client().request_extension_resource(url, request.method(), request.client_document_id(), request.has_origin_of_url_unlike_client(), request.web_request_document_url(), request.url_that_redirected(), request.web_request_type(), [callbacks, request](Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) {
+            if (!data.has_value()) {
+                auto error = "The extension has no such file"sv;
+                log_failure(request, error);
+                callbacks->on_complete(false, {}, error, {});
+                return;
+            }
+            log_success(request);
+            auto headers = HTTP::HeaderList::create(move(response_headers));
+            callbacks->on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
+            callbacks->on_data_received(nullptr, Requests::ResponseData::from_bytes(*data));
+            callbacks->on_complete(true, {}, {}, {});
+        });
         return nullptr;
     }
 
@@ -716,43 +707,6 @@ bool PageNetworkLoader::can_load() const
 RefPtr<Fetch::Engine::NetworkTransportHandle> PageNetworkLoader::load(Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnCachedBodyAvailable on_cached_body_available, OnComplete on_complete, Requests::RequestClient::TransferLease transfer_lease)
 {
     return ResourceLoader::the().load(request, m_page.ptr(), move(on_headers_received), move(on_data_received), move(on_cached_body_available), move(on_complete), transfer_lease);
-}
-
-bool PageNetworkLoader::allows_extension_resource(URL::URL const& url, URL::Origin const* requesting_origin)
-{
-    auto* hooks = HTML::ExtensionHooks::the();
-    return hooks && hooks->allows_extension_resource(url, requesting_origin);
-}
-
-bool PageNetworkLoader::allows_cross_origin_extension_request(URL::Origin const& origin, URL::URL const& url)
-{
-    auto* hooks = HTML::ExtensionHooks::the();
-    return hooks && hooks->allows_cross_origin_request(origin, url);
-}
-
-// NB: Extensions know a request by the tab it is for, so a page without one has nothing to show them.
-bool PageNetworkLoader::wants_extension_request_interception()
-{
-    auto* hooks = HTML::ExtensionHooks::the();
-    return hooks && m_page->has_top_level_traversable() && hooks->wants_request_interception();
-}
-
-bool PageNetworkLoader::wants_extension_response_interception()
-{
-    auto* hooks = HTML::ExtensionHooks::the();
-    return hooks && m_page->has_top_level_traversable() && hooks->wants_response_interception();
-}
-
-void PageNetworkLoader::intercept_for_extensions(Fetch::Infrastructure::Request const& request, Fetch::Engine::ExtensionInterceptedRequest intercepted, Function<void(Fetch::Engine::ExtensionInterceptVerdict)> on_verdict)
-{
-    auto* hooks = HTML::ExtensionHooks::the();
-    if (!hooks || !m_page->has_top_level_traversable()) {
-        on_verdict({});
-        return;
-    }
-    intercepted.page_id = m_page->client().id();
-    intercepted.resource_type = Fetch::Engine::extension_resource_type_for(request);
-    hooks->intercept_request(move(intercepted), move(on_verdict));
 }
 
 }

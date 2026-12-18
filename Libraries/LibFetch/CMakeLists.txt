@@ -5,8 +5,6 @@ set(SOURCES
     ContentSecurityPolicy/FetchIntegration.cpp
     ContentSecurityPolicy/HTMLIntegration.cpp
     ContentSecurityPolicy/RequestViolation.cpp
-    Fetch/Engine/ExtensionInterception.cpp
-    Fetch/Engine/ExtensionMatching.cpp
     Fetch/Engine/FetchBodyDeliveryGate.cpp
     Fetch/Engine/FetchByteChannel.cpp
     Fetch/Engine/FetchEngineRecord.cpp

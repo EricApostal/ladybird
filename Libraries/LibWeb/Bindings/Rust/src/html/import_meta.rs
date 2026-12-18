@@ -27,12 +27,10 @@ pub(crate) fn host_get_import_meta_properties(
     let module_record = module_record.upcast::<Module>();
     let realm = module_record.realm();
 
-    // AD-HOC: A module of an extension's content script world has no HTML script to describe it.
-    let Some(module_script) = module_record.host_defined() else {
-        return MarkedVec::new(vm);
-    };
-
     // 1. Let moduleScript be moduleRecord.[[HostDefined]].
+    let module_script = module_record
+        .host_defined()
+        .expect("LibWeb creates every module record with its script as [[HostDefined]]");
     // SAFETY: The [[HostDefined]] of a module record that LibWeb creates is its live HTML::Script.
     let module_script = unsafe { CppCell::from_raw(module_script.as_ptr()) };
 

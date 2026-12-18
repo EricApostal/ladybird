@@ -320,12 +320,7 @@ private:
     virtual void did_forget_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken) override;
     virtual void did_forget_webdriver_bidi_network_request(u64 request) override;
     virtual void did_answer_webdriver_bidi_network_interception(u64 answer_id, bool was_taken) override;
-    virtual void extension_context_created(Web::PageId page_id, u64 context_id, String extension_uuid, String url, bool is_top_level) override;
     virtual void did_report_picture_in_picture_availability(Web::PageId page_id, bool available, bool active) override;
-    virtual void extension_context_destroyed(Web::PageId page_id, u64 context_id) override;
-    virtual void extension_message_from_context(Web::PageId page_id, u64 context_id, String payload) override;
-    virtual void request_extension_resource(Web::PageId page_id, u64 request_id, URL::URL url) override;
-    virtual void request_extension_intercept(Web::PageId page_id, u64 request_id, String details) override;
 
     void remember_compositor_context(Web::CompositorContextId, Optional<Web::PageId> page_id);
 

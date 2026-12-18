@@ -158,8 +158,6 @@ unsafe extern "C" {
     pub(super) fn web_html_parser_shared_element_data_cache(document: &NodeCell) -> *mut c_void;
     /// Lets `document` know that its parser made progress.
     fn web_html_parser_did_run(document: &NodeCell);
-    /// AD-HOC: Tells browser extensions that the parser gave `document` its root element. NB: Can run script.
-    fn web_html_extension_document_element_inserted(document: &NodeCell);
     fn web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
     fn web_html_parser_perform_pre_progress_microtask_checkpoint();
     /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
@@ -781,13 +779,6 @@ unsafe extern "C" fn append_child(parent: usize, child: usize) {
         )
     };
     insert_node_for_parser(&mut main_thread, parent, child, None);
-
-    // AD-HOC: A browser extension's document_start scripts run once there is a root element. They run script here, as a
-    //         custom element's constructor does while the parser creates it.
-    if parent.node_type() == NodeType::DOCUMENT_NODE && child.is_element() {
-        // SAFETY: The document is live.
-        unsafe { web_html_extension_document_element_inserted(parent.cell()) };
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location

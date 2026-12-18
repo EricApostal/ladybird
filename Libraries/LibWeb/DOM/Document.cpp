@@ -118,7 +118,6 @@
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
@@ -5710,10 +5709,6 @@ void Document::destroy()
     page().active_media_session_tracker().document_became_inactive(*this);
     page().cancel_web_authentication_requests_of_document(id());
 
-    // AD-HOC: Let the embedder release what it holds for this document, such as content script worlds.
-    if (auto* hooks = HTML::ExtensionHooks::the())
-        hooks->document_will_be_destroyed(*this);
-
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
     // NB: Every way a page goes away ends up here: navigating, closing its tab, and discarding it. When the process
@@ -6804,11 +6799,6 @@ void Document::make_active()
     auto& window_settings = HTML::relevant_settings_object(window);
     if (!exchange(window_settings.execution_ready, true))
         page().client().page_did_set_execution_ready_flag(window_settings.id);
-
-    // AD-HOC: Let the embedder run content scripts now. The document is the browsing context's active one, which what a
-    //         script sees of its window and location depends on, and it is ready to run script.
-    if (auto* hooks = HTML::ExtensionHooks::the())
-        hooks->document_did_start(*this);
 
     if (m_needs_to_call_page_did_load) {
         navigable()->page().client().page_did_finish_loading(navigable()->id(), id());

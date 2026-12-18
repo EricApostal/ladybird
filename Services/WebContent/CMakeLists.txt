@@ -2,7 +2,6 @@ set(SOURCES
     ConnectionFromClient.cpp
     DevToolsDebugger.cpp
     DevToolsIndexedDB.cpp
-    ExtensionRuntime.cpp
     PageClient.cpp
     PageHost.cpp
     TestConnection.cpp

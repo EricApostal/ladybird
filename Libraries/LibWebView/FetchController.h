@@ -109,8 +109,6 @@ public:
     NonnullRefPtr<Web::LoaderConfigSnapshot const> loader_config() const;
     void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
 
-    // AD-HOC: The tab whose navigation this loads, which is how browser extensions know its requests.
-    void set_view_id(u64 view_id) { m_view_id = view_id; }
     // Whether the embedder canceled a request that it loaded, as a blocking listener does.
     bool canceled_a_load() const { return m_canceled_a_load; }
 
@@ -119,12 +117,6 @@ public:
 
     virtual bool can_load() const override { return true; }
     virtual RefPtr<Web::Fetch::Engine::NetworkTransportHandle> load(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) override;
-
-    // AD-HOC: Browser extensions, through ExtensionBridge.
-    virtual bool allows_extension_resource(URL::URL const&, URL::Origin const* requesting_origin) override;
-    virtual bool wants_extension_request_interception() override;
-    virtual bool wants_extension_response_interception() override;
-    virtual void intercept_for_extensions(Web::Fetch::Infrastructure::Request const&, Web::Fetch::Engine::ExtensionInterceptedRequest, Function<void(Web::Fetch::Engine::ExtensionInterceptVerdict)> on_verdict) override;
 
 private:
     NetworkLoader(ClientProvider, ContentBlocking, MayReadLocalFile);
@@ -137,7 +129,6 @@ private:
     void load_extension_resource(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
 
     ClientProvider m_client_provider;
-    Optional<u64> m_view_id;
     Optional<String> m_user_agent;
     ContentBlocking m_content_blocking { ContentBlocking::Disabled };
     MayReadLocalFile m_may_read_local_file { MayReadLocalFile::No };

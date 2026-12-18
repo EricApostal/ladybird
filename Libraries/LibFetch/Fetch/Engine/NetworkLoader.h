@@ -13,7 +13,6 @@
 #include <AK/StringView.h>
 #include <LibCore/ImmutableBytes.h>
 #include <LibFetch/Export.h>
-#include <LibFetch/Fetch/Engine/ExtensionInterception.h>
 #include <LibFetch/Fetch/Engine/NetworkLoadRequest.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibHTTP/HeaderList.h>
@@ -21,14 +20,7 @@
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestTimingInfo.h>
-#include <LibURL/Origin.h>
 #include <LibWebCommon/Fetch/Engine/Ids.h>
-
-namespace Web::Fetch::Infrastructure {
-
-class Request;
-
-}
 
 namespace Web::Fetch::Engine {
 
@@ -57,21 +49,6 @@ public:
     virtual void did_block_resource(URL::URL const&, Optional<Infrastructure::Request::Destination> const&) { }
 
     virtual RefPtr<NetworkTransportHandle> load(NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) = 0;
-
-    // AD-HOC: What browser extensions have to say about the fetch's requests. Extensions are the embedder's, which the
-    //         loader reaches and the fetch engine does not. A loader that reaches none answers no to everything.
-
-    // Whether a document of `requesting_origin` (null when the request has no origin) may load the extension resource
-    // that `url` names. An extension's own pages may; a web page may only reach what the extension made web accessible.
-    virtual bool allows_extension_resource(URL::URL const&, [[maybe_unused]] URL::Origin const* requesting_origin) { return false; }
-    // Whether the extension whose pages have `origin` was granted the host of `url`, which lets those pages read from
-    // it without CORS.
-    virtual bool allows_cross_origin_extension_request(URL::Origin const&, URL::URL const&) { return false; }
-    // Whether any extension wants to see requests before they are sent, and the headers of responses.
-    virtual bool wants_extension_request_interception() { return false; }
-    virtual bool wants_extension_response_interception() { return false; }
-    // Asks what the extensions want done with a request, or with its response. The answer may arrive later.
-    virtual void intercept_for_extensions(Infrastructure::Request const&, ExtensionInterceptedRequest, Function<void(ExtensionInterceptVerdict)> on_verdict) { on_verdict({}); }
 };
 
 }

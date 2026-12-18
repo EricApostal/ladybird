@@ -129,13 +129,6 @@ public:
     virtual void did_block_resource(URL::URL const&, Optional<Fetch::Infrastructure::Request::Destination> const&) override;
     virtual RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) override;
 
-    // AD-HOC: Browser extensions, through HTML::ExtensionHooks.
-    virtual bool allows_extension_resource(URL::URL const&, URL::Origin const* requesting_origin) override;
-    virtual bool allows_cross_origin_extension_request(URL::Origin const&, URL::URL const&) override;
-    virtual bool wants_extension_request_interception() override;
-    virtual bool wants_extension_response_interception() override;
-    virtual void intercept_for_extensions(Fetch::Infrastructure::Request const&, Fetch::Engine::ExtensionInterceptedRequest, Function<void(Fetch::Engine::ExtensionInterceptVerdict)> on_verdict) override;
-
 private:
     explicit PageNetworkLoader(Page&);
 

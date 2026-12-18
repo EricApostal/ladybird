@@ -24,8 +24,7 @@ bool can_have_its_url_rewritten(URL::URL const& document_url, URL::URL const& ta
 
     // 3. If targetURL's scheme is an HTTP(S) scheme, then return true.
     //    (Differences in path, query, and fragment are allowed for http: and https: URLs.)
-    // AD-HOC: So are they for the pages of browser extensions, as in Firefox.
-    if (target_url.scheme() == "http"sv || target_url.scheme() == "https"sv || target_url.scheme() == "moz-extension"sv)
+    if (target_url.scheme() == "http"sv || target_url.scheme() == "https"sv)
         return true;
 
     // INTEROP: The pages of a WebExtension may change their path and query as well, as in other browsers. Step 2 keeps

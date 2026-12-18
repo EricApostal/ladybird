@@ -74,7 +74,6 @@
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/ExtensionWebRequests.h>
-#include <LibWebView/ExtensionBridge.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
@@ -1928,8 +1927,6 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         client->async_set_content_blockers(*m_content_blocker_list_buffer);
     if (auto observed_urls = ExtensionWebRequests::urls_that_extensions_observe(client->is_private()); !observed_urls.is_empty())
         client->async_set_urls_that_extensions_observe(Vector<String> { observed_urls });
-
-    ExtensionBridge::the().did_create_client(*client);
 
     m_web_content_clients.set(client);
     return client;

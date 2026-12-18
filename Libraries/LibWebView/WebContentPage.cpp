@@ -4397,7 +4397,6 @@ static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& pa
     auto client_provider = NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame, move(previous_client));
     auto network_loader = NetworkLoader::create(move(client_provider), content_blocking, may_read_local_file);
     if (auto* view = page.view_if_exists()) {
-        network_loader->set_view_id(view->view_id());
         if (auto const& user_agent = view->user_agent_override(); user_agent.has_value())
             network_loader->set_user_agent(*user_agent);
     }

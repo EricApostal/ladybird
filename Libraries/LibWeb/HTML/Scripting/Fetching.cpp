@@ -12,15 +12,11 @@
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Cache/Utilities.h>
-#include <LibJS/EmbeddingABIConversions.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
-#include <LibWeb/HTML/ExtensionHooks.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
@@ -106,39 +102,6 @@ RawScriptFetchOptions ScriptFetchOptions::into_raw() &&
 EnvironmentSettingsObject* web_html_script_settings_object(Script& script)
 {
     return &script.settings_object();
-}
-
-// AD-HOC: For browser extensions' content scripts, whose worlds import the extension's files.
-extern "C" {
-bool web_html_load_extension_module(FlatPtr specifier, GC::Cell& load);
-bool web_html_realm_is_extension_content_script_world(JS::Realm&);
-
-// Defined in Libraries/LibWeb/Bindings/Rust/src/html/module_loading.rs.
-void web_html_finish_loading_extension_module(GC::Cell& load, void* record, JSValue error);
-}
-
-bool web_html_realm_is_extension_content_script_world(JS::Realm& realm)
-{
-    auto* hooks = ExtensionHooks::the();
-    return hooks && hooks->content_script_extension(realm).has_value();
-}
-
-bool web_html_load_extension_module(FlatPtr specifier, GC::Cell& load)
-{
-    auto* hooks = ExtensionHooks::the();
-    if (!hooks)
-        return false;
-
-    // NB: An import() is made by running code, so there is a running execution context.
-    auto& realm = *JS::VM::the().running_execution_context().realm();
-    auto on_loaded = GC::create_function(realm.heap(), GC::captures(GC::Ref { load }), [](auto& load, JS::ThrowCompletionOr<GC::Ref<JS::Module>> completion) {
-        if (completion.is_error()) {
-            web_html_finish_loading_extension_module(*load, nullptr, JS::HostABI::value_to_abi(completion.error_value()));
-            return;
-        }
-        web_html_finish_loading_extension_module(*load, completion.value().ptr(), JS::HostABI::value_to_abi(JS::js_undefined()));
-    });
-    return hooks->load_extension_module(realm, Utf16FlyString::from_raw(specifier).view(), on_loaded);
 }
 
 void web_html_script_base_url(Script& script, void* base_url, void (*on_url)(void*, URL::FFI::RustUrl const*))

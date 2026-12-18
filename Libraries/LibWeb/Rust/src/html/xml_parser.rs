@@ -75,8 +75,6 @@ unsafe extern "C" {
     fn web_xml_parser_did_create_element(element: &NodeCell, document: &NodeCell, has_disabled_attribute: bool);
     /// Runs the steps for `element`, a media element that the parser pops off its stack of open elements.
     fn web_xml_parser_media_element_popped(element: &NodeCell);
-    /// AD-HOC: Tells browser extensions that the parser gave `document` its root element. NB: Can run script.
-    fn web_html_extension_document_element_inserted(document: &NodeCell);
     /// Spins the event loop until `document` has no style sheet that is blocking scripts and the "ready to be
     /// parser-executed" flag of `script`, a script element, is set. NB: Can run script.
     fn web_xml_parser_spin_the_event_loop_until_script_is_ready(document: &NodeCell, script: &NodeCell);
@@ -249,12 +247,6 @@ impl<'a> XmlDocumentBuilder<'a> {
             let validity = pre_insert(main_thread, node, parent, None, &[node]);
             assert!(validity == PreInsertValidity::Valid, "the parser appends a valid child");
         });
-
-        // AD-HOC: See append_child() of the HTML parser.
-        if parent.node_type() == NodeType::DOCUMENT_NODE && node.is_element() {
-            // SAFETY: The document is live.
-            unsafe { web_html_extension_document_element_inserted(parent.cell()) };
-        }
     }
 
     fn element_start(

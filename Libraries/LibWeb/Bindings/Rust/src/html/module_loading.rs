@@ -38,11 +38,6 @@ use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::javascript_state_of;
 
 unsafe extern "C" {
-    /// Offers an import() of the current realm to the embedder, which takes it over if the realm is the world of a
-    /// browser extension's content scripts. The specifier is an AK::Utf16FlyString that the caller lends. If this
-    /// returns true, web_html_finish_loading_extension_module() runs with the cell, now or later.
-    fn web_html_load_extension_module(specifier: usize, load: *mut c_void) -> bool;
-
     /// Whether the global object of the settings object implements WorkletGlobalScope or ServiceWorkerGlobalScope.
     fn web_html_global_object_is_worklet_or_service_worker_global_scope(settings_object: *mut c_void) -> bool;
 }
@@ -144,21 +139,6 @@ impl EmbedderValue for ImportedModuleLoad {
     const CLASS: &'static EmbedderClass<Self> = &IMPORTED_MODULE_LOAD_CLASS;
 }
 
-/// What an import() that the embedder took over is finished with.
-#[derive(Trace)]
-struct ExtensionModuleLoad {
-    referrer: ImportedModuleReferrer,
-    realm: Gc<Realm>,
-    module_request: ModuleRequest,
-    payload: ImportedModulePayload,
-}
-
-static EXTENSION_MODULE_LOAD_CLASS: EmbedderClass<ExtensionModuleLoad> = EmbedderClass::new("ExtensionModuleLoad");
-
-impl EmbedderValue for ExtensionModuleLoad {
-    const CLASS: &'static EmbedderClass<Self> = &EXTENSION_MODULE_LOAD_CLASS;
-}
-
 // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-from-module-request
 pub(crate) fn module_type_from_module_request(module_request: &ModuleRequest) -> Utf16String {
     // 1. Let moduleType be "javascript-or-wasm".
@@ -201,23 +181,6 @@ pub(crate) fn host_load_imported_module(
 ) {
     // SAFETY: LibJS gives the live load state that fetching the descendants of a module script loads with.
     let load_state = load_state.map(|load_state| unsafe { load_state_from_host_defined(load_state) });
-
-    // AD-HOC: A browser extension's content scripts run in a world of their own, which imports the extension's files.
-    //         Their scripts are not HTML scripts, so the steps below cannot be run for them.
-    if let Some(realm) = vm.current_realm() {
-        let load = EXTENSION_MODULE_LOAD_CLASS.allocate(vm, |_| ExtensionModuleLoad {
-            referrer,
-            realm,
-            module_request: module_request.clone(),
-            payload,
-        });
-        // SAFETY: The cell is live, and the module request lends its specifier for the call.
-        if unsafe {
-            web_html_load_extension_module(module_request.module_specifier.raw_identity(), load.as_ptr().cast())
-        } {
-            return;
-        }
-    }
 
     // 1. Let settingsObject be the current settings object.
     let mut settings_object = current_settings_object(vm);
@@ -491,27 +454,6 @@ pub(crate) fn on_single_fetch_complete(vm: &Vm, load: &ImportedModuleLoad, modul
     };
 
     // 5. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, completion).
-    finish_loading_in_module_context(
-        vm,
-        realm,
-        module,
-        load.referrer,
-        &load.module_request,
-        load.payload,
-        completion,
-    );
-}
-
-/// FinishLoadingImportedModule, with an execution context of the module's on the stack.
-fn finish_loading_in_module_context(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    module: Option<Gc<Module>>,
-    referrer: ImportedModuleReferrer,
-    module_request: &ModuleRequest,
-    payload: ImportedModulePayload,
-    completion: ThrowCompletionOr<Gc<Module>>,
-) {
     // AD-HOC: To ensure that LibJS can find the module on the stack, we push a new execution context.
     let module_execution_context = OwnedExecutionContext::create(0, 0, 0);
     module_execution_context.set_realm(Some(realm));
@@ -520,7 +462,7 @@ fn finish_loading_in_module_context(
     }
     vm.push_execution_context(module_execution_context.as_non_null());
 
-    finish_loading_imported_module(vm, referrer, module_request, payload, completion);
+    finish_loading_imported_module(vm, load.referrer, &load.module_request, load.payload, completion);
 
     assert_eq!(
         vm.running_execution_context(),
@@ -528,31 +470,6 @@ fn finish_loading_in_module_context(
         "the execution context of the module is running"
     );
     vm.pop_execution_context();
-}
-
-/// Finishes an import() that web_html_load_extension_module() took over with the cell, with the module record, or,
-/// if that is null, with the value to reject the import() with.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_finish_loading_extension_module(load: NonNull<c_void>, record: *mut c_void, error: u64) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: LibWeb passes the cell that host_load_imported_module() made, which the load kept alive.
-    let load = unsafe { Gc::from_non_null(load.cast::<EmbedderCell<ExtensionModuleLoad>>()) };
-    // SAFETY: LibWeb passes a live module record, or none.
-    let module = NonNull::new(record.cast::<Module>()).map(|record| unsafe { Gc::from_non_null(record) });
-    let completion = match module {
-        Some(module) => Ok(module),
-        // SAFETY: Without a record, LibWeb passes the live value that was thrown.
-        None => Err(Throw::new(unsafe { Value::from_raw(error) })),
-    };
-    finish_loading_in_module_context(
-        vm,
-        load.realm,
-        module,
-        load.referrer,
-        &load.module_request,
-        load.payload,
-        completion,
-    );
 }
 
 /// What the reactions to the promise of loading the descendants of a module script are given.

@@ -9,8 +9,6 @@
 //! https://html.spec.whatwg.org/multipage/webappapis.html#javascript-specification-host-hooks, which the VM of every
 //! agent calls.
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{
     CompilationType, ErrorKind, Gc, Object, PrimitiveString, Realm, ThrowCompletionOr, Utf16View, Value, Vm,
@@ -23,11 +21,6 @@ use crate::content_security_policy::blocking_algorithms::{
     ensure_csp_does_not_block_string_compilation, policies_of_global_govern_compilation_in,
 };
 use crate::trusted_types::trusted_script::TrustedScript;
-
-unsafe extern "C" {
-    /// Whether the realm is the world of a browser extension's content scripts.
-    fn web_html_realm_is_extension_content_script_world(realm: *mut c_void) -> bool;
-}
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#the-hostensurecanaddprivateelement-implementation
 pub(crate) fn host_ensure_can_add_private_element(vm: &Vm, object: &Object) -> ThrowCompletionOr<()> {
@@ -57,12 +50,6 @@ pub(crate) fn host_ensure_can_compile_strings(
     parameter_args: &[Value],
     body_arg: Value,
 ) -> ThrowCompletionOr<()> {
-    // AD-HOC: The page's policy does not keep a browser extension's content scripts from compiling strings.
-    // SAFETY: The realm is live.
-    if unsafe { web_html_realm_is_extension_content_script_world(realm.as_ptr().cast()) } {
-        return Ok(());
-    }
-
     // NB: See policies_of_global_govern_compilation_in().
     if !policies_of_global_govern_compilation_in(vm, realm) {
         return Ok(());
