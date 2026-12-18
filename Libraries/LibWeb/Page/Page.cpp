@@ -2611,13 +2611,13 @@ static Optional<CSSPixelRect> shown_rect_of_video_to_offer(HTML::HTMLVideoElemen
     // A live stream's duration is infinite, and one that is not yet known is not a number.
     if (!(video.duration() > shortest_duration_in_seconds))
         return {};
-    auto rect = bounding_client_rect_of(video);
+    auto rect = Page::bounding_client_rect_of(video);
     if (rect.width() < smallest_width || rect.height() < smallest_height)
         return {};
     return rect;
 }
 
-CSSPixelRect Page::bounding_client_rect_of(DOM::Element const& element)
+CSSPixelRect Page::bounding_client_rect_of(DOM::Element& element)
 {
     element.document().update_layout(DOM::UpdateLayoutReason::ElementGetClientRects);
     Layout::ForcedReadScope read { element.document() };
