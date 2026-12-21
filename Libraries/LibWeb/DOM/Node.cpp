@@ -51,7 +51,6 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/HTMLCollection.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/NamedNodeMap.h>
@@ -87,7 +86,6 @@
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
@@ -519,10 +517,8 @@ WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity
 // https://dom.spec.whatwg.org/#concept-node-insert
 void Node::insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/insert.rs, with the nodes of step 1 rooted by the list, and
-    //     calls RustDOMHooks for the steps whose state C++ keeps.
-    RootedNodeList nodes;
-    RustFFI::rust_dom_insert(this, node.ptr(), &nodes.core(), child.ptr(), suppress_observers);
+    // NB: See Rust/src/dom/insert.rs for the algorithm.
+    RustFFI::rust_dom_insert(this, node.ptr(), child.ptr(), suppress_observers);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-insert
@@ -537,10 +533,8 @@ void Node::parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child)
 // https://dom.spec.whatwg.org/#concept-node-pre-insert
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::pre_insert(GC::Ref<Node> node, GC::Ptr<Node> child)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/pre_insert.rs, with the nodes of step 1 of inserting rooted by
-    //     the list.
-    RootedNodeList nodes;
-    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), &nodes.core(), child.ptr())));
+    // NB: See Rust/src/dom/pre_insert.rs for the algorithm.
+    TRY(throw_if_not_valid(RustFFI::rust_dom_pre_insert(this, node.ptr(), child.ptr())));
     return node;
 }
 
@@ -747,10 +741,8 @@ void Node::update_layout_tree_for_removal(Node& parent)
 
     // The box leaves the child list of the box its flat-tree parent lays it out in, which the layout tree build plans
     // again: a slotted node's is the slot's, whose own box, or that of its nearest ancestor with one, holds it.
-    if (auto const* slottable = as_if<Element>(*this); slottable && slottable->has_assigned_slot())
-        slottable->assigned_slot_internal()->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
-    else if (auto const* text = as_if<Text>(*this); text && text->has_assigned_slot())
-        text->assigned_slot_internal()->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
+    if (auto slot = assigned_slot_for_node(*this))
+        slot->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
     parent.set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::NodeRemove);
 }
 
@@ -836,9 +828,8 @@ void Node::remove(bool suppress_observers)
 // https://dom.spec.whatwg.org/#concept-node-replace
 WebIDL::ExceptionOr<GC::Ref<Node>> Node::replace_child(GC::Ref<Node> node, GC::Ref<Node> child)
 {
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/replace.rs, with the nodes of step 8 rooted by the list.
-    RootedNodeList nodes;
-    TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), &nodes.core(), child.ptr())));
+    // NB: See Rust/src/dom/replace.rs for the algorithm.
+    TRY(throw_if_not_valid(RustFFI::rust_dom_replace(this, node.ptr(), child.ptr())));
     return child;
 }
 
@@ -854,8 +845,8 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
     // 1. Assert: node is not a document or node is document.
     VERIFY(!is_document() || this == document.ptr());
 
-    // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. The list holds the nodes whose children it clones,
-    //     and their copies.
+    // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. Deeper walks use the list to root
+    //     suspended parents and their copies.
     RustFFI::HookException exception {};
     RootedNodeList copies;
     GC::Ptr<Node> copy;
@@ -1257,22 +1248,6 @@ GC::Ptr<Node> Node::editing_host()
     return {};
 }
 
-// The identity the layout arena files this node's layout tree update marks under. Only an element, a text node, the
-// document and a shadow root ever reach the build as something that keeps or gets a box, and the style mirror names
-// each of them once it tracks the tree; a comment, a doctype or a processing instruction it never names.
-static CSS::StyleNodeID mirror_identity_of(Node const& node)
-{
-    if (auto const* element = as_if<Element>(node))
-        return element->style_node_id();
-    if (auto const* text = as_if<Text>(node))
-        return text->style_node_id();
-    if (auto const* shadow_root = as_if<ShadowRoot>(node))
-        return shadow_root->style_node_id();
-    if (auto const* document = as_if<Document>(node))
-        return document->style_node_id();
-    return {};
-}
-
 // A document that has made no layout arena has made no layout tree update mark either.
 static Layout::RustFFI::DocumentHost* layout_tree_update_marks_of(Document const& document)
 {
@@ -1282,14 +1257,14 @@ static Layout::RustFFI::DocumentHost* layout_tree_update_marks_of(Document const
 
 bool Node::needs_layout_tree_update() const
 {
-    auto identity = mirror_identity_of(*this);
+    auto identity = style_node_id();
     auto* marks = layout_tree_update_marks_of(document());
     return identity != 0 && marks && Layout::RustFFI::render_state_needs_layout_tree_update(marks, identity.value());
 }
 
 u8 Node::layout_tree_update_reuse_reasons() const
 {
-    auto identity = mirror_identity_of(*this);
+    auto identity = style_node_id();
     auto* marks = layout_tree_update_marks_of(document());
     if (identity == 0 || !marks)
         return 0;
@@ -1321,7 +1296,7 @@ void Node::set_needs_layout_tree_update(bool value, SetNeedsLayoutTreeUpdateReas
     // has nowhere to hold one. That is every node a build can produce nothing for, whose mutation has already dirtied
     // its parent, and of the rest only a node in a document whose tree the style engine does not track, or one whose
     // subtree is still arriving, which the arrival that names it marks.
-    auto identity = mirror_identity_of(*this);
+    auto identity = style_node_id();
     if (identity == 0)
         return;
 
@@ -2060,6 +2035,7 @@ Layout::Node const* Node::layout_node(Layout::BegunRead const& read) const
         VERIFY(staleness != KnownLayoutStaleness::FrameInFlight);
         VERIFY(staleness != KnownLayoutStaleness::LayoutOutOfDate);
         VERIFY(staleness != KnownLayoutStaleness::LayoutTreeNeedsBuild);
+        VERIFY(staleness != KnownLayoutStaleness::TopLayerChangePending);
     }
     return layout_node;
 }
@@ -2104,11 +2080,8 @@ void Node::mark_box(Layout::RustFFI::FfiBoxMarks marks)
 void Node::publish_dom_paint_facts()
 {
     // NB: A node the style mirror has not named has nowhere to publish them, and publishes them as it arrives.
-    // OPTIMIZATION: Every node but the document that has an identity has a style node, which a node that has just
-    //               connected, the common case here, does not have yet.
-    if (!is_document() && style_node_id() == 0)
-        return;
-    if (!NodeIdentity::of(*this))
+    auto style_node = style_node_id();
+    if (style_node == 0 && !is_document())
         return;
     auto& document = this->document();
     auto facts = Layout::Node::dom_paint_facts_of(this);
@@ -2119,8 +2092,8 @@ void Node::publish_dom_paint_facts()
         return;
     if (facts != 0)
         document.set_may_have_dom_paint_facts();
-    auto style_node = is_document() ? document.style_node_id() : Layout::Node::style_node_of(this);
-    if (style_node.value() != 0)
+    // A shadow root has an identity for its tree, but never owns a box.
+    if (style_node != 0 && !is_shadow_root())
         CSS::StyleEngineFFI::style_engine_set_node_dom_paint_facts(document.style_computer().style_engine().host(), style_node, facts);
     Layout::RustFFI::FfiBoxMarks marks {};
     marks.has_dom_paint_facts = true;
@@ -2357,19 +2330,12 @@ public:
         as<Element>(*element).schedule_list_item_renumber_for_list_owner();
     }
 
-    // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
-    static void schedule_list_item_renumbering(ReadonlySpan<GC::Ref<Node>> nodes)
+    static void schedule_list_item_renumbering(Node* inserted_list_item)
     {
-        // AD-HOC: An inserted list item can renumber the list-item counter for its list owner's whole list.
-        //         Appending to a forward counter does not change any existing counter value.
-        for (auto& inserted_node : nodes) {
-            if (inserted_node->is_html_li_element()) {
-                auto& list_item = static_cast<Element&>(*inserted_node);
-                if (!final_direct_list_item_does_not_renumber_existing_content(list_item))
-                    list_item.schedule_list_item_renumber_for_list_owner();
-                break;
-            }
-        }
+        // Appending to a forward counter does not change any existing counter value.
+        auto& list_item = as<Element>(*inserted_list_item);
+        if (!final_direct_list_item_does_not_renumber_existing_content(list_item))
+            list_item.schedule_list_item_renumber_for_list_owner();
     }
 
     // https://dom.spec.whatwg.org/#concept-node-remove
@@ -3093,11 +3059,11 @@ public:
             facts.offset_y = CSSPixels { mouse_event->offset_y }.raw_value();
         }
         facts.is_editable_or_editing_host = as<Element>(*element).is_editable_or_editing_host();
-        facts.user_involvement = static_cast<u8>(HTML::user_navigation_involvement(*event));
+        facts.user_involvement = static_cast<RustFFI::UserNavigationInvolvement>(HTML::user_navigation_involvement(*event));
         return facts;
     }
 
-    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement, u8 in_new_top_level_traversable)
+    static void follow_the_hyperlink(Node* element, size_t hyperlink_suffix, RustFFI::UserNavigationInvolvement user_involvement, u8 in_new_top_level_traversable)
     {
         Optional<Utf16String> suffix;
         if (hyperlink_suffix)
@@ -3105,7 +3071,7 @@ public:
         as<Element>(*element).follow_the_hyperlink(move(suffix), static_cast<HTML::UserNavigationInvolvement>(user_involvement), static_cast<Element::InNewTopLevelTraversable>(in_new_top_level_traversable));
     }
 
-    static void download_the_hyperlink(Node* element, size_t hyperlink_suffix, u8 user_involvement)
+    static void download_the_hyperlink(Node* element, size_t hyperlink_suffix, RustFFI::UserNavigationInvolvement user_involvement)
     {
         Optional<Utf16String> suffix;
         if (hyperlink_suffix)
@@ -3489,9 +3455,6 @@ public:
         case RustFFI::FocusAction::SetFocusChangedDuringOngoingNavigation:
             HTML::relevant_window(*node).navigation()->set_focus_changed_during_ongoing_navigation(value != 0);
             return;
-        case RustFFI::FocusAction::RequestFocusVisibilityForFocusedElement:
-            as<Document>(*node).request_focus_visibility_for_focused_element(value != 0);
-            return;
         case RustFFI::FocusAction::RecordFocusTrigger: {
             auto focus_trigger = static_cast<HTML::FocusTrigger>(value & 0xf);
             auto focus_visibility = static_cast<RustFFI::RequestedFocusVisibility>(value >> 4);
@@ -3542,14 +3505,6 @@ public:
                 document.page().picture_in_picture_controller().enqueue_exit(document, nullptr);
             }
             return false;
-        }
-        case RustFFI::FullscreenStep::UnsetIframeFullscreenFlag:
-            if (auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node))
-                iframe_element->set_iframe_fullscreen_flag(false);
-            return false;
-        case RustFFI::FullscreenStep::IframeFullscreenFlagIsSet: {
-            auto* iframe_element = as_if<HTML::HTMLIFrameElement>(*node);
-            return iframe_element && iframe_element->iframe_fullscreen_flag();
         }
         case RustFFI::FullscreenStep::RequestRenderingUpdate: {
             auto& document = as<Document>(*node);
@@ -3728,7 +3683,7 @@ public:
                 RustFFI::ListBoxModifiers modifiers { mouse_event->ctrl_key(), mouse_event->meta_key(), mouse_event->shift_key() };
                 RustFFI::rust_html_select_list_box_mousedown(&self, as_if<Node>(event->target().ptr()), mouse_event->button, modifiers);
             }));
-            as<Element>(*other).add_event_listener(UIEvents::EventNames::mousedown, IDLEventListener::create(mousedown_callback), {});
+            as<Element>(*other).add_event_listener(UIEvents::EventNames::mousedown, mousedown_callback, {});
             return false;
         }
         case RustFFI::SelectStep::ForgetTypeAhead:
@@ -4087,6 +4042,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .image_step = HTML::HTMLImageElement::rust_image_step,
         .image_request_step = HTML::HTMLImageElement::rust_image_request_step,
         .queue_image_continuation = HTML::web_rust_html_image_queue_continuation,
+        .invoke_image_lazy_load_resumption_steps = HTML::web_rust_html_image_invoke_lazy_load_resumption_steps,
         .decoded_image_vector_natural_size = HTML::web_rust_decoded_image_data_vector_natural_size,
         .create_image_client_set = web_rust_css_image_resources_create_client_set,
         .drop_image_client_set = web_rust_css_image_resources_drop_client_set,

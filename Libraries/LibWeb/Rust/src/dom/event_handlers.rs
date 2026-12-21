@@ -28,6 +28,7 @@ use ak::Utf16FlyString;
 use ak::Utf16String;
 use ak::fly_string_raw;
 use libgc_api::Trace;
+use smallvec::SmallVec;
 
 use super::dispatch;
 use super::event_listeners::EventListenerMember;
@@ -39,8 +40,6 @@ use super::event_target::EventTargetRef;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
-use super::strings::BorrowedString;
-use super::strings::units_equal_ascii;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
 
@@ -72,8 +71,7 @@ impl CellMember {
         let compressed = cell.map_or(0, |cell| {
             libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance())
         });
-        libgc_api::member::write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        libgc_api::member::store_member(&self.0, compressed);
     }
 }
 
@@ -143,7 +141,7 @@ unsafe impl Trace for EventHandler {
 // Spec Note: The order of the entries of event handler map could be arbitrary. It is not observable through any
 //            algorithms that operate on the map.
 #[derive(Default)]
-struct EventHandlerMap(UnsafeCell<Vec<EventHandler>>);
+struct EventHandlerMap(UnsafeCell<SmallVec<[EventHandler; 1]>>);
 
 impl EventHandlerMap {
     /// The handlers, for as long as the map is borrowed, during which it does not change: nothing may call into C++.
@@ -178,7 +176,7 @@ impl EventHandlerMap {
 
     fn external_memory_size(&self) -> usize {
         // SAFETY: See handlers().
-        unsafe { (*self.0.get()).capacity() * size_of::<EventHandler>() }
+        crate::heap_size::small_vec_bytes(unsafe { &*self.0.get() })
     }
 }
 
@@ -265,16 +263,21 @@ unsafe impl Trace for EventHandlerMaps {
     }
 }
 
-/// The event handler maps of `target`, if it ever needed its data.
+/// The event handler maps of `target`, if it ever had an event handler.
 fn event_handler_maps(target: &EventTargetRef) -> Option<&EventHandlerMaps> {
     // SAFETY: The target is alive for as long as the reference is held, and keeps its data until it dies.
-    unsafe { target.prefix().data.data() }.map(|data| &data.event_handlers)
+    unsafe { target.prefix().data.data() }?
+        .event_handlers
+        .get()
+        .map(Box::as_ref)
 }
 
-/// The event handler maps of `target`, which this makes if the target never needed its data before.
+/// The event handler maps of `target`, which this makes on first use.
 fn ensure_event_handler_maps(target: &EventTargetRef) -> &EventHandlerMaps {
     // SAFETY: See event_handler_maps().
-    unsafe { &target.prefix().data.ensure().event_handlers }
+    unsafe { target.prefix().data.ensure() }
+        .event_handlers
+        .get_or_init(Box::default)
 }
 
 /// The current value of an event handler, as getting it finds it.
@@ -308,37 +311,39 @@ impl UncompiledEventHandler {
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#window-reflecting-body-element-event-handler-set
-fn is_window_reflecting_body_element_event_handler(name: &BorrowedString) -> bool {
-    is_one_of(name, &["blur", "error", "focus", "load", "resize", "scroll"])
-}
-
-/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
-fn is_window_event_handler(name: &BorrowedString) -> bool {
-    is_one_of(
+fn is_window_reflecting_body_element_event_handler(name: usize) -> bool {
+    matches!(
         name,
-        &[
-            "afterprint",
-            "beforeprint",
-            "beforeunload",
-            "hashchange",
-            "languagechange",
-            "message",
-            "messageerror",
-            "offline",
-            "online",
-            "pagehide",
-            "pageshow",
-            "popstate",
-            "rejectionhandled",
-            "storage",
-            "unhandledrejection",
-            "unload",
-        ],
+        fly_string_raw!("blur")
+            | fly_string_raw!("error")
+            | fly_string_raw!("focus")
+            | fly_string_raw!("load")
+            | fly_string_raw!("resize")
+            | fly_string_raw!("scroll")
     )
 }
 
-pub(super) fn is_one_of(string: &BorrowedString, strings: &[&str]) -> bool {
-    strings.iter().any(|ascii| units_equal_ascii(string.units(), ascii))
+/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
+fn is_window_event_handler(name: usize) -> bool {
+    matches!(
+        name,
+        fly_string_raw!("afterprint")
+            | fly_string_raw!("beforeprint")
+            | fly_string_raw!("beforeunload")
+            | fly_string_raw!("hashchange")
+            | fly_string_raw!("languagechange")
+            | fly_string_raw!("message")
+            | fly_string_raw!("messageerror")
+            | fly_string_raw!("offline")
+            | fly_string_raw!("online")
+            | fly_string_raw!("pagehide")
+            | fly_string_raw!("pageshow")
+            | fly_string_raw!("popstate")
+            | fly_string_raw!("rejectionhandled")
+            | fly_string_raw!("storage")
+            | fly_string_raw!("unhandledrejection")
+            | fly_string_raw!("unload")
+    )
 }
 
 fn is_body_or_frameset_element(node: NodeRef) -> bool {
@@ -364,9 +369,7 @@ fn determine_target_of_event_handler(
 
     // 2. If name is not the name of an attribute member of the WindowEventHandlers interface mixin and the
     //    Window-reflecting body element event handler set does not contain name, then return eventTarget.
-    // SAFETY: The caller holds a reference to the name for the call.
-    let name = unsafe { BorrowedString::from_raw(name) };
-    if !is_window_event_handler(&name) && !is_window_reflecting_body_element_event_handler(&name) {
+    if !is_window_event_handler(name) && !is_window_reflecting_body_element_event_handler(name) {
         return Some(event_target);
     }
 
@@ -410,9 +413,7 @@ fn event_handler_owner(
             let element = object.as_node().expect("the owner of an HTMLElement is a node");
             // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset
             //     element, the one that document.body returns, are those of the window of its node document.
-            // SAFETY: The caller holds a reference to the name for the call.
-            let name = unsafe { BorrowedString::from_raw(name) };
-            if !is_body_or_frameset_element(element) || !is_window_reflecting_body_element_event_handler(&name) {
+            if !is_body_or_frameset_element(element) || !is_window_reflecting_body_element_event_handler(name) {
                 return Some(object);
             }
             element
@@ -864,18 +865,16 @@ pub(crate) fn element_event_handler_attribute_changed(
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
 pub(super) fn erase_all_event_listeners_and_handlers(main_thread: &mut MainThread<'_>, event_target: EventTargetRef) {
-    let Some(maps) = event_handler_maps(&event_target) else {
-        return;
-    };
-
     // 1. If eventTarget has an associated event handler map, then for each name -> eventHandler of eventTarget's
     //    associated event handler map, deactivate an event handler given eventTarget and name.
-    // NB: Deactivating an event handler removes it from the map.
-    while let Some(name) = maps.main.handlers().first().map(|handler| handler.name.raw_identity()) {
-        deactivate_event_handler(main_thread, event_target, name);
+    if let Some(maps) = event_handler_maps(&event_target) {
+        // NB: Deactivating an event handler removes it from the map.
+        while let Some(name) = maps.main.handlers().first().map(|handler| handler.name.raw_identity()) {
+            deactivate_event_handler(main_thread, event_target, name);
+        }
+        // NB: The event handlers of the other wrapper worlds go too, whose listeners the next step removes.
+        maps.clear_other_worlds();
     }
-    // NB: The event handlers of the other wrapper worlds go too, whose listeners the next step removes.
-    maps.clear_other_worlds();
 
     // 2. Remove all event listeners given eventTarget.
     super::event_listeners::remove_all_event_listeners(main_thread, event_target);

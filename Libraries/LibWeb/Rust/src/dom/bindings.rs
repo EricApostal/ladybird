@@ -70,6 +70,9 @@ pub use super::document::ImportNodeError;
 use super::element;
 pub use super::element::CustomElementState;
 use super::element_factory::create_element_in_html_namespace;
+use super::element_factory::with_qualified_name;
+pub use super::element_interface::valid_local_names_for_given_html_element_interface;
+use super::element_objects::create_element_of_class;
 pub use super::event::EventCell;
 use super::event::EventCore;
 use super::event::EventRef;
@@ -122,6 +125,7 @@ use super::node_ref::NodeRef;
 pub use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert as pre_insert_nodes;
 use super::prefix::CUSTOM_ELEMENT_STATE_CUSTOM;
+use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::ElementPrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
@@ -1145,7 +1149,7 @@ pub fn input_set_type(cx: impl OnMainThread, this: &NodeCell, value: ak::Utf16St
     let (mut main_thread, input) = main_thread_and_node(cx, this);
     // The type IDL attribute must reflect the respective content attribute of the same name, limited to only known
     // values.
-    let local_name = ak::Utf16FlyString::from_utf8("type");
+    let local_name = ak::fly_string!("type");
     set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
 }
 
@@ -1156,9 +1160,13 @@ pub fn input_set_dimension(cx: impl OnMainThread, this: &NodeCell, is_height: bo
     // On setting, they must act as if they reflected the respective content attributes of the same name.
     // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
     let value = if value > 2147483647 { 0 } else { value };
-    let local_name = ak::Utf16FlyString::from_utf8(if is_height { "height" } else { "width" });
+    let local_name = if is_height {
+        ak::fly_string_raw!("height")
+    } else {
+        ak::fly_string_raw!("width")
+    };
     let value = ak::Utf16String::from_utf8(&value.to_string());
-    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(&mut main_thread, input, local_name, value, 0, 0);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
@@ -1923,6 +1931,12 @@ impl DocumentParser {
     /// NB: Can run script.
     pub fn run_and_record_source(self) {
         self.parser().run_and_record_source();
+    }
+
+    pub fn run_and_record_inserted_source(self, source: &ak::Utf16String) {
+        let parser = self.parser();
+        parser::set_document_source(parser.document(), source);
+        parser.run_until_completion(false);
     }
 
     /// The cell of the parser.
@@ -3461,14 +3475,9 @@ pub fn pre_insert(
     let reference = |cell| self::node(cx, cell);
     let (parent, node, child) = (reference(parent), reference(node), child.map(reference));
     // NB: The validity checks run no script, so the nodes are the same before and after them.
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(node, list, |nodes| {
-                pre_insert_nodes(&mut main_thread, node, parent, child, nodes)
-            })
-        })
-    }
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        pre_insert_nodes(main_thread, node, parent, child, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-replace
@@ -3481,14 +3490,9 @@ pub fn replace_child(cx: impl OnMainThread, parent: &NodeCell, node: &NodeCell, 
     let (parent, node, child) = (reference(parent), reference(node), reference(child));
     // 8. Let nodes be node’s children if node is a DocumentFragment node; otherwise « node ».
     // NB: Collected before step 1, see replace::replace().
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(node, list, |nodes| {
-                replace(&mut main_thread, child, node, parent, nodes)
-            })
-        })
-    }
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        replace(main_thread, child, node, parent, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-pre-remove
@@ -3545,7 +3549,7 @@ pub unsafe fn clone_node<'a>(
 
     // 2. Return the result of cloning a node given this with subtree set to subtree.
     // NB: Cloning a node without a document clones it into node's node document, with a null parent and a null
-    //     fallbackRegistry. The list holds the nodes whose children it clones, and their copies.
+    //     fallbackRegistry. Deeper walks use the list to root suspended parents and their copies.
     let mut cloning = Cloning {
         exception,
         fallback_registry: RawCustomElementRegistry::null(),
@@ -3596,13 +3600,8 @@ pub fn insert_adjacent_element(
     // this, where, and element.
     let (mut main_thread, this) = main_thread_and_node(cx, this);
     let element = node(cx, element);
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            node_mixins_insert_adjacent(&mut main_thread, this, &BorrowedString::of(where_), element, list)
-        })
-    }
-    .map(|inserted| inserted.is_some())
+    node_mixins_insert_adjacent(&mut main_thread, this, &BorrowedString::of(where_), element)
+        .map(|inserted| inserted.is_some())
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
@@ -3616,18 +3615,12 @@ pub fn insert_adjacent_text(
     data: &ak::Utf16String,
 ) -> Result<(), PreInsertValidity> {
     let (mut main_thread, this) = main_thread_and_node(cx, this);
-    // SAFETY: `cx` proves the call runs on the main thread.
-    unsafe {
-        with_rooted_node_list(|list| {
-            node_mixins_insert_adjacent_text(
-                &mut main_thread,
-                this,
-                &BorrowedString::of(where_),
-                BorrowedString::of(data),
-                list,
-            )
-        })
-    }
+    node_mixins_insert_adjacent_text(
+        &mut main_thread,
+        this,
+        &BorrowedString::of(where_),
+        BorrowedString::of(data),
+    )
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -3644,10 +3637,52 @@ pub fn element_directionality_is_rtl(cx: impl OnMainThread, this: &NodeCell) -> 
     crate::html::directionality::directionality(&mut main_thread, element) == crate::dom::hooks::DIRECTIONALITY_RTL
 }
 
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-width
+pub fn canvas_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::width(&main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-height
+pub fn canvas_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, canvas) = main_thread_and_node(cx, this);
+    crate::html::canvas::height(&main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub fn image_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::width(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub fn image_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (mut main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::height(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub fn image_natural_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_width(&main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub fn image_natural_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    let (main_thread, img) = main_thread_and_node(cx, this);
+    crate::html::image::natural_height(&main_thread, img)
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
 pub fn image_complete(cx: impl OnMainThread, this: &NodeCell) -> bool {
     let (mut main_thread, img) = main_thread_and_node(cx, this);
     crate::html::image::complete(&mut main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub fn image_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    let (_, img) = main_thread_and_node(cx, this);
+    crate::html::image::current_src(img)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
@@ -3679,7 +3714,7 @@ pub fn set_tab_index(cx: impl OnMainThread, this: &NodeCell, value: i32) {
     // NB: The tabIndex IDL attribute reflects the tabindex content attribute.
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     let value = ak::Utf16String::from_ascii(value.to_string().as_bytes());
-    html_element::set_attribute_value(&mut main_thread, element, "tabindex", value);
+    html_element::set_attribute_value(&mut main_thread, element, ak::fly_string_raw!("tabindex"), value);
 }
 
 /// A part of the qualified name of an element that an attribute of Element returns.
@@ -4799,6 +4834,40 @@ pub unsafe fn finish_html_element_constructor(
     );
 }
 
+/// Steps 9.1 to 9.5 of https://html.spec.whatwg.org/multipage/dom.html#html-element-constructors, for an element of the
+/// class `class_id`.
+///
+/// # Safety
+///
+/// `document` must be a live document. The returned element is only guaranteed to stay alive until the caller next
+/// calls into C++, which any entry point that takes a call context may do, so the caller must root it, as wrapping it
+/// does, before then.
+pub unsafe fn create_element_for_html_constructor<'a>(
+    cx: impl OnMainThread,
+    document: &'a NodeCell,
+    class_id: NodeClassId,
+    local_name: &ak::Utf16FlyString,
+) -> &'a NodeCell {
+    let (mut main_thread, document_node) = main_thread_and_node(cx, document);
+    let element = with_qualified_name(
+        &mut main_thread,
+        local_name,
+        None,
+        Some(&crate::namespace::HTML),
+        |main_thread, name| {
+            create_element_of_class(
+                main_thread,
+                document_node,
+                class_id,
+                name,
+                0,
+                CUSTOM_ELEMENT_STATE_UNDEFINED,
+            )
+        },
+    );
+    cell_of(document, element)
+}
+
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#upgrade-particular-elements-within-a-document
 ///
 /// # Safety
@@ -4994,29 +5063,40 @@ pub unsafe fn create_cue_fragment(cx: impl OnMainThread, document: &NodeCell, no
                 ),
                 kind => {
                     let local_name = match kind {
-                        CueNodeKind::Italic => "i",
-                        CueNodeKind::Bold => "b",
-                        CueNodeKind::Underline => "u",
-                        CueNodeKind::Ruby => "ruby",
-                        CueNodeKind::RubyText => "rt",
-                        _ => "span",
+                        CueNodeKind::Italic => ak::fly_string!("i"),
+                        CueNodeKind::Bold => ak::fly_string!("b"),
+                        CueNodeKind::Underline => ak::fly_string!("u"),
+                        CueNodeKind::Ruby => ak::fly_string!("ruby"),
+                        CueNodeKind::RubyText => ak::fly_string!("rt"),
+                        _ => ak::fly_string!("span"),
                     };
-                    let element = create_element_in_html_namespace(
-                        main_thread,
-                        document_node,
-                        &Utf16FlyString::from_utf8(local_name),
-                    );
+                    let element = create_element_in_html_namespace(main_thread, document_node, &local_name);
                     match kind {
                         CueNodeKind::Voice => {
-                            html_element::set_attribute_value(main_thread, element, "title", node.value);
+                            html_element::set_attribute_value(
+                                main_thread,
+                                element,
+                                ak::fly_string_raw!("title"),
+                                node.value,
+                            );
                         }
                         CueNodeKind::Language => {
-                            html_element::set_attribute_value(main_thread, element, "lang", node.value);
+                            html_element::set_attribute_value(
+                                main_thread,
+                                element,
+                                ak::fly_string_raw!("lang"),
+                                node.value,
+                            );
                         }
                         _ => {}
                     }
                     if !node.classes.is_empty() {
-                        html_element::set_attribute_value(main_thread, element, "class", node.classes);
+                        html_element::set_attribute_value(
+                            main_thread,
+                            element,
+                            ak::fly_string_raw!("class"),
+                            node.classes,
+                        );
                     }
                     element
                 }

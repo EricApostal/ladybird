@@ -21,6 +21,7 @@ use crate::css::style::{
     engine_sample::NeedsHost,
     layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle},
 };
+use crate::dom::node_class::NodeClassId;
 use crate::fork_vec::ForkVec;
 use crate::layout::ComputedValuesView;
 use crate::layout::CssPixels;
@@ -31,7 +32,7 @@ use crate::layout::node_data::{
 };
 use crate::layout::node_facts::ReplacedContentFacts;
 use crate::layout::tree_mutation::HostCalls;
-use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
 use crate::painting::record::change_ticks::RowPaintChange;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
@@ -47,7 +48,7 @@ pub(crate) mod main_thread_entries;
 mod planned_rows;
 mod text_box_trim;
 
-pub(crate) use installed_styles::{ElementInstall, StyledRows};
+pub(crate) use installed_styles::StyledRows;
 pub(crate) use planned_rows::{
     PlannedLinks, PlannedPreOrderLabels, planned_element_row_notes_its_style, planned_record_style_facts,
     planned_style_facts_for_kind, planned_style_flags, planned_style_may_have_facts,
@@ -105,22 +106,55 @@ pub(crate) struct IntrinsicSizeCacheKey {
     pub(crate) measured_in_transposed_frame: bool,
 }
 
-impl IntrinsicSizeCacheKey {
+/// An [`IntrinsicSizeCacheKey`] as a cache entry keeps it: the four sizes, zero where absent, and a byte saying which
+/// are present and whether the frame was transposed. `CssPixels` has no niche, so four `Option`s take 32 bytes where
+/// this takes 20, and every box that was measured keeps a key per measurement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PackedIntrinsicSizeCacheKey {
+    sizes: [CssPixels; 4],
+    flags: u8,
+}
+
+const _: () = assert!(size_of::<PackedIntrinsicSizeCacheKey>() == 20);
+
+impl PackedIntrinsicSizeCacheKey {
+    const TRANSPOSED: u8 = 1 << 4;
+
+    fn new(key: &IntrinsicSizeCacheKey) -> Self {
+        let parts = [
+            key.measured_at_other_axis_size,
+            key.percentage_basis_inline_size,
+            key.percentage_basis_block_size,
+            key.quirks_mode_percentage_basis_block_size,
+        ];
+        let mut sizes = [CssPixels::default(); 4];
+        let mut flags = if key.measured_in_transposed_frame {
+            Self::TRANSPOSED
+        } else {
+            0
+        };
+        for (index, part) in parts.into_iter().enumerate() {
+            if let Some(size) = part {
+                sizes[index] = size;
+                flags |= 1 << index;
+            }
+        }
+        Self { sizes, flags }
+    }
+
+    /// Whether the parts at `indices` agree, as the `Option`s they were packed from would compare.
+    fn parts_agree(&self, other: &Self, indices: &[usize]) -> bool {
+        indices
+            .iter()
+            .all(|&index| (self.flags ^ other.flags) & (1 << index) == 0 && self.sizes[index] == other.sizes[index])
+    }
+
     /// Whether a measurement made under this key answers `probe`: the keys agree on every part the measurement observed.
     fn answers(&self, probe: &Self, observed: ObservedKeyParts) -> bool {
-        let Self {
-            measured_at_other_axis_size,
-            percentage_basis_inline_size,
-            percentage_basis_block_size,
-            quirks_mode_percentage_basis_block_size,
-            measured_in_transposed_frame,
-        } = *self;
-        measured_in_transposed_frame == probe.measured_in_transposed_frame
-            && (!observed.other_axis_size || measured_at_other_axis_size == probe.measured_at_other_axis_size)
-            && (!observed.percentage_inline_basis || percentage_basis_inline_size == probe.percentage_basis_inline_size)
-            && (!observed.percentage_block_bases
-                || (percentage_basis_block_size == probe.percentage_basis_block_size
-                    && quirks_mode_percentage_basis_block_size == probe.quirks_mode_percentage_basis_block_size))
+        (self.flags ^ probe.flags) & Self::TRANSPOSED == 0
+            && (!observed.other_axis_size || self.parts_agree(probe, &[0]))
+            && (!observed.percentage_inline_basis || self.parts_agree(probe, &[1]))
+            && (!observed.percentage_block_bases || self.parts_agree(probe, &[2, 3]))
     }
 }
 
@@ -158,7 +192,7 @@ trait IntrinsicMeasurement: Copy {
 /// order, which reads one cache line where a hash map reads several. As a cache it may forget: past a few keys, the
 /// oldest goes.
 struct IntrinsicMeasurements<V> {
-    entries: smallvec::SmallVec<[(IntrinsicSizeCacheKey, V); 1]>,
+    entries: smallvec::SmallVec<[(PackedIntrinsicSizeCacheKey, V); 1]>,
 }
 
 impl<V> Default for IntrinsicMeasurements<V> {
@@ -176,13 +210,15 @@ impl<V> IntrinsicMeasurements<V> {
     where
         V: IntrinsicMeasurement,
     {
+        let probe = PackedIntrinsicSizeCacheKey::new(probe);
         self.entries.iter().find_map(|(key, measurement)| {
-            key.answers(probe, measurement.observed_key_parts())
+            key.answers(&probe, measurement.observed_key_parts())
                 .then_some(*measurement)
         })
     }
 
     fn insert(&mut self, key: IntrinsicSizeCacheKey, value: V) {
+        let key = PackedIntrinsicSizeCacheKey::new(&key);
         if let Some(entry) = self.entries.iter_mut().find(|(entry_key, _)| *entry_key == key) {
             entry.1 = value;
             return;
@@ -372,23 +408,38 @@ struct DefaultScrollShiftAnchorSlot {
     anchor: NodeSlotId,
 }
 
+/// A text slot: the generation of the row last using it in the top 8 bits, and where its state is in
+/// [`TextSlots::states`] in the low 24, or [`TextNodeSlot::NO_STATE`]. A slot holds at most one state and the arena
+/// fewer than 2^24 slots, so the place of a state fits in 24 bits.
 #[derive(Clone, Copy)]
-struct TextNodeSlot {
-    generation: u8,
-    /// Where the slot's state is in [`TextSlots::states`], or [`TextNodeSlot::NO_STATE`].
-    state: u32,
-}
+struct TextNodeSlot(u32);
+
+const _: () = assert!(size_of::<TextNodeSlot>() == 4);
 
 impl TextNodeSlot {
-    const NO_STATE: u32 = u32::MAX;
+    const NO_STATE: u32 = (1 << 24) - 1;
+
+    fn generation(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    fn state(self) -> u32 {
+        self.0 & Self::NO_STATE
+    }
+
+    fn set_generation(&mut self, generation: u8) {
+        self.0 = (u32::from(generation) << 24) | self.state();
+    }
+
+    fn set_state(&mut self, state: u32) {
+        assert!(state <= Self::NO_STATE, "text states fit in 24 bits");
+        self.0 = (self.0 & !Self::NO_STATE) | state;
+    }
 }
 
 impl Default for TextNodeSlot {
     fn default() -> Self {
-        Self {
-            generation: 0,
-            state: Self::NO_STATE,
-        }
+        Self(Self::NO_STATE)
     }
 }
 
@@ -411,8 +462,8 @@ impl TextSlots {
     fn state_index(&self, id: NodeSlotId) -> Option<u32> {
         self.slots
             .get(id.slot_index() as usize)
-            .filter(|slot| slot.generation == id.generation() && slot.state != TextNodeSlot::NO_STATE)
-            .map(|slot| slot.state)
+            .filter(|slot| slot.generation() == id.generation() && slot.state() != TextNodeSlot::NO_STATE)
+            .map(|slot| slot.state())
     }
 
     fn state(&self, id: NodeSlotId) -> Option<&TextNodeState> {
@@ -425,18 +476,19 @@ impl TextSlots {
         if self.slots.len() <= index {
             self.slots.resize_with_default(index + 1);
         }
-        if self.slots[index].generation != id.generation() {
+        if self.slots[index].generation() != id.generation() {
             self.release_state(index);
-            self.slots[index].generation = id.generation();
+            self.slots[index].set_generation(id.generation());
         }
-        if self.slots[index].state == TextNodeSlot::NO_STATE {
-            self.slots[index].state = match self.vacant_states.pop() {
+        if self.slots[index].state() == TextNodeSlot::NO_STATE {
+            let state = match self.vacant_states.pop() {
                 Some(state) => state,
                 None => {
                     self.states.push(TextNodeState::default());
                     u32::try_from(self.states.len() - 1).expect("text states fit in u32")
                 }
             };
+            self.slots[index].set_state(state);
         }
         TextStateMut { slots: self, index }
     }
@@ -452,7 +504,8 @@ impl TextSlots {
 
     /// Lets go of the state of the slot at `index`, if it has one.
     fn release_state(&mut self, index: usize) {
-        let state = std::mem::replace(&mut self.slots[index].state, TextNodeSlot::NO_STATE);
+        let state = self.slots[index].state();
+        self.slots[index].set_state(TextNodeSlot::NO_STATE);
         if state != TextNodeSlot::NO_STATE {
             self.states[state as usize] = TextNodeState::default();
             self.vacant_states.push(state);
@@ -465,11 +518,11 @@ impl TextSlots {
         let published = self
             .slots
             .get(index)
-            .filter(|slot| slot.state != TextNodeSlot::NO_STATE)
+            .filter(|slot| slot.state() != TextNodeSlot::NO_STATE)
             .map(|slot| {
-                let state = &self.states[slot.state as usize];
+                let state = &self.states[slot.state() as usize];
                 PublishedTextSlot {
-                    generation: slot.generation,
+                    generation: slot.generation(),
                     first_letter: state.first_letter,
                     precedes_writing_suggestion: state.precedes_writing_suggestion,
                     rendered: state.content.as_ref().map(|content| content.rendered().clone()),
@@ -499,13 +552,13 @@ impl Deref for TextStateMut<'_> {
     type Target = TextNodeState;
 
     fn deref(&self) -> &TextNodeState {
-        &self.slots.states[self.slots.slots[self.index].state as usize]
+        &self.slots.states[self.slots.slots[self.index].state() as usize]
     }
 }
 
 impl DerefMut for TextStateMut<'_> {
     fn deref_mut(&mut self) -> &mut TextNodeState {
-        &mut self.slots.states[self.slots.slots[self.index].state as usize]
+        &mut self.slots.states[self.slots.slots[self.index].state() as usize]
     }
 }
 
@@ -518,9 +571,17 @@ impl Drop for TextStateMut<'_> {
 /// How many text states a chunk of [`TextSlots::states`] holds: a write after a fork copies this many.
 const TEXT_STATES_PER_CHUNK: usize = 64;
 
+/// The slice of a text node's characters a split box renders, in UTF-16 code units. Text lengths fit in 32 bits
+/// (a UTF-16 string counts its code units in a u32), so a text row's state need not spend a pair of usizes on it.
+#[derive(Clone, Copy, Default)]
+struct TextSourceSlice {
+    start: u32,
+    length: u32,
+}
+
 #[derive(Clone, Default)]
 struct TextNodeState {
-    source_range: Option<FfiTextSourceRange>,
+    source_range: Option<TextSourceSlice>,
     first_letter: NodeSlotId,
     /// Whether the slice ends where a writing suggestion shows. See [`LayoutNodeArena::set_writing_suggestion_slices`].
     precedes_writing_suggestion: bool,
@@ -529,6 +590,9 @@ struct TextNodeState {
     /// the style mirror could hold, so the row keeps the characters it was made with.
     generated_text: Option<ak::Utf16String>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<TextNodeState>() == 80);
 
 /// How far a document's rows have been written. See [`LayoutNodeArena::rows_version`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -599,6 +663,9 @@ mod slot_state {
     pub(super) const OCCUPIED: u8 = 1 << 0;
     /// The row is in [`super::LayoutNodeArena::nodes_enrolled_for_replaced_content_facts_sync`].
     pub(super) const ENROLLED_FOR_REPLACED_CONTENT_FACTS_SYNC: u8 = 1 << 1;
+    /// The kinds of positioned boxes for which the last commit used this slot as a containing block.
+    pub(super) const CONTAINS_ABSOLUTE: u8 = 1 << 2;
+    pub(super) const CONTAINS_FIXED: u8 = 1 << 3;
 }
 
 impl SlotMetadata {
@@ -627,9 +694,8 @@ pub(super) enum AncestorIntrinsicSizes {
 
 pub(crate) type ShellFactory = (*mut c_void, unsafe extern "C" fn(*mut c_void, NodeSlotId, NodeKind));
 
-/// How the host learns what boxes a DOM node has. The identity is 0 for the document, which has
-/// none of its own. The callback must not reenter the arena: it runs while the arena is changing
-/// the bindings it would read.
+/// The callback records box presence for the document (identity 0), embed elements and
+/// hosts without a DOM node table. It must not reenter the arena.
 #[derive(Clone, Copy)]
 pub(crate) struct BoxPresenceHost(*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u8));
 
@@ -655,11 +721,29 @@ impl DueBoxPresence {
     }
 
     /// Tells the host, if it listens.
-    pub(crate) fn tell(self, _: &MainThread) {
+    pub(crate) fn tell(self, main_thread: &MainThread) {
         let Some(BoxPresenceHost(context, callback)) = self.host else {
             return;
         };
         for (style_node, bits) in self.nodes {
+            // The document has no style identity. An embed element needs its rendering
+            // change steps, which the callback runs. For the rest the callback would just look
+            // up the node in this same table and set these two flags.
+            if let Some(host) = main_thread.host()
+                && let Some(id) = StyleNodeID::from_raw(style_node)
+            {
+                let Some(node) = host.engine_memo().style_nodes.node(id) else {
+                    continue;
+                };
+                if node.class_id() != NodeClassId::HTMLEmbedElement {
+                    node.cpp_flags().set_box_presence(
+                        bits & BOX_PRESENCE_HAS_LAYOUT_BOX != 0,
+                        bits & BOX_PRESENCE_HAS_COMMITTED_BOX != 0,
+                    );
+                    continue;
+                }
+            }
+
             // SAFETY: Registration and unregistration keep the host context live, and the host does not reenter the
             // arena.
             unsafe { callback(context, style_node, bits) };
@@ -913,13 +997,14 @@ pub(crate) struct PublishedBoundRows {
 }
 
 /// The rows an element's pseudo-elements are bound to, by kind. An element is in the map only while one of them is
-/// bound, so that one lookup answers for all of its pseudo-elements.
+/// bound, so that one lookup answers for all of its pseudo-elements. Kind `k` is at `k - 1`: kind 0 is no
+/// pseudo-element, and has no row here.
 #[derive(Clone, Copy)]
-struct PseudoElementRows([NodeSlotId; super::node_data::GENERATED_FOR_LAST_SYNTHETIC as usize + 1]);
+struct PseudoElementRows([NodeSlotId; super::node_data::GENERATED_FOR_LAST_SYNTHETIC as usize]);
 
 impl PseudoElementRows {
     fn row(rows: Option<&Self>, generated_for: u8) -> NodeSlotId {
-        rows.and_then(|rows| rows.0.get(usize::from(generated_for)))
+        rows.and_then(|rows| rows.0.get(usize::from(generated_for.checked_sub(1)?)))
             .copied()
             .unwrap_or(NodeSlotId::INVALID)
     }
@@ -971,7 +1056,7 @@ impl BoundRows {
                 .or_insert_with(|| PseudoElementRows([NodeSlotId::INVALID; _]));
             let slot = element_rows
                 .0
-                .get_mut(usize::from(generated_for))
+                .get_mut(usize::from(generated_for).wrapping_sub(1))
                 .expect("only an element's synthetic pseudo-elements are bound to rows");
             *slot = row;
             if element_rows.0.iter().all(|row| row.is_invalid()) {
@@ -1093,6 +1178,9 @@ struct StyleNodeTables {
     svg_points: CowMap<StyleNodeID, std::sync::Arc<[super::svg_formatting_context::FfiFloatPoint]>>,
     /// One entry per addressable character covered by a text positioning element's attribute lists.
     svg_text_positions: CowMap<StyleNodeID, std::sync::Arc<[super::svg_formatting_context::FfiSvgTextPosition]>>,
+    /// The masks the mask layers of a CSS box with more than one mask layer name, one atom per layer, as its style
+    /// publication named them.
+    css_box_mask_layer_references: CowMap<StyleNodeID, std::sync::Arc<[u32]>>,
     /// The elements carrying each anchor name, in tree order. The DOM's registry republishes a
     /// name's list whenever it changes.
     anchor_name_elements: CowMap<ScopedAnchorName, Vec<StyleNodeID>>,
@@ -1199,11 +1287,16 @@ impl HostStyle {
 }
 
 #[derive(Clone, Copy, Default)]
+// OPTIMIZATION: Whether a commit met the link is a flag beside the generation, not an Option around the holder, which
+//               would take a word of its own: an invalid holder means the top of a pass.
 struct CommittedLinkHolder {
     generation: u8,
-    holder: Option<NodeSlotId>,
+    was_met: bool,
+    holder: NodeSlotId,
     met_at_commit: u32,
 }
+
+const _: () = assert!(size_of::<CommittedLinkHolder>() == 12);
 
 #[derive(Clone)]
 struct MathLayoutFacts {
@@ -1237,15 +1330,18 @@ pub(crate) struct LayoutNodeArena {
     /// only asks about pseudo-element rows. Almost every document has none, so an empty set lets that discovery skip
     /// the pseudo-elements of every box it places.
     rows_positioned_against_implicit_anchor: CowSet<NodeSlotId>,
-    /// The style record whose image resources the host was last owed for each row, or zero. A row whose record has not
-    /// changed since holds those resources still, so a build that visits it again owes it nothing.
-    image_resources_owed_records: ForkVec<u64>,
+    /// Whether the host was owed the image resources of each row's current style record. A row whose record has not
+    /// changed since holds those resources still, so a build that visits it again owes it nothing. Every change of a
+    /// row's record clears it, so it needs no copy of the record it was owed for.
+    image_resources_owed: ForkVec<bool>,
     style_record_pins: ForkVec<ArenaStylePin>,
     /// The style record the host pinned for its readers of a row that outlive the row's place in
     /// the tree (a detached box is read until its row is freed), or zero. A pin is counted, so this
     /// is a pin of its own beside the arena's, and it names the record it took rather than whichever
-    /// record the row holds when it goes.
-    style_records_pinned_by_host: ForkVec<u64>,
+    /// record the row holds when it goes. Few rows hold one, so a row says only whether it does, and
+    /// `host_pinned_style_records` holds the record by slot index for those that do.
+    style_records_pinned_by_host: ForkVec<bool>,
+    host_pinned_style_records: CowMap<u32, u64>,
     derived_styles_shown_before_host_installs: CowMap<NodeSlotId, DerivedStyleRecord>,
     /// The StyleNodeID of the element or text node each row is bound to, or of the element it is
     /// generated for. Rows carrying one identity are chained through `next_rows_with_same_style_node`
@@ -1379,7 +1475,6 @@ pub(crate) struct LayoutNodeArena {
     first_letter_parent_styles: CowMap<NodeSlotId, (u64, u64)>,
     first_letter_styles_derived: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) inline_boxes_lifted_out_of: CowMap<NodeSlotId, NodeSlotId>,
-    pub(crate) out_of_flow_positioning_contained: CowMap<NodeSlotId, u32>,
     /// Attribution of pending updates for partial relayout. Invariant: every update recorded
     /// since the last layout pass is either attributed to a boundary in the root set above, or
     /// this escape bit is set. Partial relayout may only run while the bit is clear; a full
@@ -1400,8 +1495,8 @@ pub(crate) struct LayoutNodeArena {
     image_resources_owed_to_host: OwedImageResourcesList,
     /// The image boxes among the rows that own the provider of the image they show.
     owned_image_providers: CowMap<NodeSlotId, OwnedImageProvider>,
-    /// The text node that each `display: contents` text wrapper box wraps.
-    display_contents_text_wrappers: CowMap<NodeSlotId, StyleNodeID>,
+    /// The text node that each text wrapper box wraps, and the kind of wrapper it is.
+    text_wrappers: CowMap<NodeSlotId, (StyleNodeID, super::tree_plan::TextWrapperKind)>,
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     may_have_auto_content_visibility: bool,
     /// Whether a row has ever been given a style with a scroll snap type.
@@ -1494,9 +1589,10 @@ impl LayoutNodeArena {
     /// The bytes of the columns that name the style record each row is built from.
     pub(crate) fn style_column_heap_size(&self) -> usize {
         self.style_records.row_bytes()
-            + self.image_resources_owed_records.row_bytes()
+            + self.image_resources_owed.row_bytes()
             + self.style_record_pins.row_bytes()
             + self.style_records_pinned_by_host.row_bytes()
+            + self.host_pinned_style_records.heap_size()
     }
 
     pub(crate) fn new() -> Self {
@@ -1508,9 +1604,10 @@ impl LayoutNodeArena {
             style_records: ForkVec::default(),
             rows_naming_uninstalled_records: 0,
             rows_positioned_against_implicit_anchor: Default::default(),
-            image_resources_owed_records: ForkVec::default(),
+            image_resources_owed: ForkVec::default(),
             style_record_pins: ForkVec::default(),
             style_records_pinned_by_host: ForkVec::default(),
+            host_pinned_style_records: CowMap::default(),
             derived_styles_shown_before_host_installs: Default::default(),
             style_nodes: ForkVec::default(),
             next_rows_with_same_style_node: ForkVec::default(),
@@ -1575,7 +1672,6 @@ impl LayoutNodeArena {
             first_letter_parent_styles: Default::default(),
             first_letter_styles_derived: std::sync::Arc::default(),
             inline_boxes_lifted_out_of: Default::default(),
-            out_of_flow_positioning_contained: Default::default(),
             pending_updates_escape_partial_relayout: false,
             text_nodes_enrolled_for_content_sync: Default::default(),
             built_text_rows_awaiting_sync: Default::default(),
@@ -1583,7 +1679,7 @@ impl LayoutNodeArena {
             built_scroll_containers: Default::default(),
             image_resources_owed_to_host: Default::default(),
             owned_image_providers: Default::default(),
-            display_contents_text_wrappers: Default::default(),
+            text_wrappers: Default::default(),
             may_have_auto_content_visibility: false,
             may_have_scroll_snap_areas: false,
             pending_text_box_trim: CowSet::default(),
@@ -1610,7 +1706,8 @@ impl LayoutNodeArena {
         }
         self.committed_link_holders[index] = CommittedLinkHolder {
             generation: id.generation(),
-            holder: Some(holder),
+            was_met: true,
+            holder,
             met_at_commit: commit,
         };
     }
@@ -1620,7 +1717,8 @@ impl LayoutNodeArena {
         self.committed_link_holders
             .get(id.slot_index() as usize)
             .filter(|holder| holder.generation == id.generation())
-            .and_then(|holder| holder.holder.map(|node| (node, holder.met_at_commit)))
+            .filter(|holder| holder.was_met)
+            .map(|holder| (holder.holder, holder.met_at_commit))
     }
 
     pub(crate) fn take_pass_level_committed_links(&mut self) -> Vec<NodeSlotId> {
@@ -1804,7 +1902,7 @@ impl LayoutNodeArena {
         }
         self.slot_metadata.resize_with_default(end);
         self.style_records.resize_with_default(end);
-        self.image_resources_owed_records.resize_with_default(end);
+        self.image_resources_owed.resize_with_default(end);
         self.style_record_pins.resize_with_default(end);
         self.style_records_pinned_by_host.resize_with_default(end);
         self.style_nodes.resize_with_default(end);
@@ -1847,9 +1945,9 @@ impl LayoutNodeArena {
             }
             self.slot_metadata.push(SlotMetadata::default());
             self.style_records.push(0);
-            self.image_resources_owed_records.push(0);
+            self.image_resources_owed.push(false);
             self.style_record_pins.push(ArenaStylePin::None);
-            self.style_records_pinned_by_host.push(0);
+            self.style_records_pinned_by_host.push(false);
             self.style_nodes.push(None);
             self.next_rows_with_same_style_node.push(NodeSlotId::INVALID);
             self.next_rows_built_for_same_node.push(NodeSlotId::INVALID);
@@ -1948,7 +2046,7 @@ impl LayoutNodeArena {
             if self.style_record_pins[slot.slot_index() as usize] != ArenaStylePin::None {
                 arena_pinned_style_records.push(self.style_records[slot.slot_index() as usize]);
             }
-            let host_pinned_style_record = self.style_records_pinned_by_host[slot.slot_index() as usize];
+            let host_pinned_style_record = self.take_style_record_pinned_by_host(slot.slot_index() as usize);
             if host_pinned_style_record != 0 {
                 arena_pinned_style_records.push(host_pinned_style_record);
             }
@@ -2045,7 +2143,6 @@ impl LayoutNodeArena {
 
         self.free_paintable_row(id);
         self.inline_boxes_lifted_out_of.remove(&id);
-        self.out_of_flow_positioning_contained.remove(&id);
         if !self.rows_positioned_against_implicit_anchor.is_empty() {
             self.rows_positioned_against_implicit_anchor.remove(&id);
         }
@@ -2059,9 +2156,9 @@ impl LayoutNodeArena {
         self.unbind_row(id);
         self.set_node_style_node(id, None);
         self.replace_style_record(index as usize, 0);
-        self.image_resources_owed_records[index as usize] = 0;
+        self.image_resources_owed[index as usize] = false;
         self.style_record_pins[index as usize] = ArenaStylePin::None;
-        self.style_records_pinned_by_host[index as usize] = 0;
+        self.take_style_record_pinned_by_host(index as usize);
 
         if let Some(slot) = self.default_scroll_shift_anchors.get_mut(index as usize) {
             *slot = DefaultScrollShiftAnchorSlot::default();
@@ -2079,7 +2176,7 @@ impl LayoutNodeArena {
         }
         self.owned_image_natural_sizes.remove(&id);
         self.owned_image_providers.remove(&id);
-        self.display_contents_text_wrappers.remove(&id);
+        self.text_wrappers.remove(&id);
         self.memo_invalidations.note_slot_freed(index);
         self.remove_layout_update_flag_node(id);
         self.math_layout_facts.remove(&id);
@@ -2137,15 +2234,20 @@ impl LayoutNodeArena {
         }
     }
 
+    #[inline]
+    fn slot_data(&self, id: NodeSlotId) -> Option<&NodeData> {
+        let index = id.slot_index() as usize;
+        let chunk = self.chunks.get(index / SLOTS_PER_CHUNK)?;
+        Some(chunk.slot(index % SLOTS_PER_CHUNK))
+    }
+
     // NB: The invalid ID names a slot past every chunk the arena can hold, or one whose generation never matches, so
     //     the chunk lookup and the generation check reject it too.
     #[inline]
     pub(crate) fn data(&self, id: NodeSlotId) -> &NodeData {
-        let index = id.slot_index() as usize;
-        let Some(chunk) = self.chunks.get(index / SLOTS_PER_CHUNK) else {
+        let Some(data) = self.slot_data(id) else {
             invalid_slot_access(id)
         };
-        let data = chunk.slot(index % SLOTS_PER_CHUNK);
         if data.slot_generation.get() != id.generation() {
             stale_slot_access(id, data.slot_generation.get(), "read")
         }
@@ -2388,6 +2490,11 @@ impl LayoutNodeArena {
             }
             BoundNode::Document => bound_rows.set_viewport_row(replacement),
         };
+        if replacement.is_invalid()
+            && let BoundNode::Identity(style_node) = node
+        {
+            self.gather_layout_style_snapshot_box_loss(style_node);
+        }
         if replacement != id {
             self.notify_box_presence(node);
         }
@@ -2504,16 +2611,18 @@ impl LayoutNodeArena {
             || !self.rows_positioned_against_implicit_anchor.is_empty()
     }
 
-    pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId) -> bool {
-        if super::node_facts::has_flag(self.data(node), NodeFlag::HasAnchorNames) {
+    pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId, data: &NodeData) -> bool {
+        if super::node_facts::has_flag(data, NodeFlag::HasAnchorNames) {
             return true;
         }
         let implicit_anchors = &self.style_node_tables.implicit_anchor_candidates;
         let implicitly_anchored_rows = &self.rows_positioned_against_implicit_anchor;
-        if implicit_anchors.is_empty() && implicitly_anchored_rows.is_empty() {
+        if (implicit_anchors.is_empty() && implicitly_anchored_rows.is_empty())
+            || super::node_facts::has_flag(data, NodeFlag::Anonymous)
+        {
             return false;
         }
-        self.dom_node_style_node(node).is_some_and(|element| {
+        self.node_style_node(node).is_some_and(|element| {
             implicit_anchors.contains(&element)
                 || (!implicitly_anchored_rows.is_empty()
                     && self
@@ -2576,14 +2685,19 @@ impl LayoutNodeArena {
         self.with_style_store(|engine| engine.shadow_host_of(element))
     }
 
-    /// What the row is scrolled to: the viewport's row holds the navigable's offset, a
-    /// pseudo-element's box the pseudo-element's, and a row built for an element the element's.
-    /// Every other row holds none, including the generated content inside a pseudo-element's box
-    /// and a pseudo-element's box that has been replaced by another.
+    /// What the row is scrolled to: the viewport's row holds the navigable's offset, a pseudo-element's box the
+    /// pseudo-element's, and a row built for an element the element's. A fieldset's anonymous content box scrolls
+    /// in place of the fieldset, so it holds the fieldset's offset, and the fieldset's own row then holds none. Every
+    /// other row holds none, including the generated content inside a pseudo-element's box and a pseudo-element's
+    /// box that has been replaced by another.
     pub(crate) fn row_scroll_offset(&self, slot: NodeSlotId) -> CssPixelPoint {
         if !self.slot_is_live(slot) {
             return CssPixelPoint::default();
         }
+        if self.data(slot).kind.get() == NodeKind::FieldSetBox && self.fieldset_scroll_box(slot).is_some() {
+            return CssPixelPoint::default();
+        }
+        let slot = self.scroll_owner(slot);
         let data = self.data(slot);
         if data.kind.get() == NodeKind::Viewport {
             return self.viewport_scroll_offset;
@@ -2611,10 +2725,21 @@ impl LayoutNodeArena {
     /// Sets the row's `HasScrollOffset` flag from what it is scrolled to, as a row is stamped,
     /// bound or unbound, and as the offset it holds changes. The viewport's row is measured eagerly
     /// anyway, so it never carries the flag.
-    fn refresh_has_scroll_offset_flag(&mut self, slot: NodeSlotId) {
+    pub(super) fn refresh_has_scroll_offset_flag(&mut self, slot: NodeSlotId) {
         let has_scroll_offset = self.data(slot).kind.get() != NodeKind::Viewport
             && self.row_scroll_offset(slot) != CssPixelPoint::default();
         self.set_node_flag(slot, NodeFlag::HasScrollOffset, has_scroll_offset);
+    }
+
+    fn refresh_fieldset_scroll_flags(&mut self, parent: NodeSlotId, child: NodeSlotId) {
+        if self.node_kind_if_live(parent) == Some(NodeKind::FieldSetBox)
+            && self
+                .node_data_if_live(child)
+                .is_some_and(|row| row.is_anonymous_scroll_box())
+        {
+            self.refresh_has_scroll_offset_flag(child);
+            self.refresh_has_scroll_offset_flag(parent);
+        }
     }
 
     pub(crate) fn set_writing_suggestion(&mut self, suggestion: Option<PublishedWritingSuggestion>) {
@@ -2645,6 +2770,9 @@ impl LayoutNodeArena {
         while let Some(row) = cursor {
             cursor = self.next_row_sharing_dom_node_with(bound_row, row);
             self.refresh_has_scroll_offset_flag(row);
+            if let Some(inner) = self.fieldset_scroll_box(row) {
+                self.refresh_has_scroll_offset_flag(inner);
+            }
         }
     }
 
@@ -2762,6 +2890,7 @@ impl LayoutNodeArena {
             math_attribute_facts,
             svg_points,
             svg_text_positions,
+            css_box_mask_layer_references,
             anchor_name_elements,
             implicit_anchor_elements,
             implicit_anchor_candidates,
@@ -2779,6 +2908,7 @@ impl LayoutNodeArena {
             let removed_svg_attribute_facts = svg_attribute_facts.remove(&style_node);
             svg_points.remove(&style_node);
             svg_text_positions.remove(&style_node);
+            let removed_mask_layer_references = css_box_mask_layer_references.remove(&style_node);
             math_attribute_facts.remove(&style_node);
             implicit_anchor_elements.retain(|element, anchor| *element != style_node && *anchor != style_node);
             let removed_implicit_anchor = implicit_anchor_candidates.remove(&style_node);
@@ -2796,6 +2926,9 @@ impl LayoutNodeArena {
                     [0; PUBLISHED_REFERENCE_ATOM_COUNT],
                     Self::published_reference_atoms(&removed),
                 );
+            }
+            if let Some(removed) = removed_mask_layer_references {
+                self.retain_published_reference_atom_list(&[], &removed);
             }
         } else if writing_suggestion
             .as_ref()
@@ -2818,10 +2951,12 @@ impl LayoutNodeArena {
         style_record: u64,
         payloads: Option<LayoutStyleRef>,
     ) -> bool {
-        self.write_shape(id).install_style_record(payloads);
+        let mut shape = self.write_shape(id);
+        let previous_payloads = shape.style.get();
+        shape.install_style_record(payloads);
         self.note_row_style(id);
         self.set_node_flag(id, NodeFlag::FollowsPrincipalStyle, false);
-        self.invalidate_overflow_after_style_change(id);
+        self.invalidate_overflow_after_style_change(id, previous_payloads);
         let previous = self.replace_style_record(id.slot_index() as usize, style_record);
         if std::mem::replace(
             &mut self.style_record_pins[id.slot_index() as usize],
@@ -2906,12 +3041,16 @@ impl LayoutNodeArena {
                 .expect("a derived style row holds its style"),
         };
         self.style_record_pins[index] = ArenaStylePin::None;
-        if self.derived_styles_shown_before_host_installs.contains_key(&slot) {
-            self.with_style_engine(|engine| engine.unpin_layout_style_record(shown.record));
-        } else {
+        // Keep the style the box shows through the overflow comparison. Only the first
+        // such style stays pinned for the later decision about relayout.
+        let already_held = self.derived_styles_shown_before_host_installs.contains_key(&slot);
+        if !already_held {
             self.derived_styles_shown_before_host_installs.insert(slot, shown);
         }
         self.install_style_record(slot, style_record, payloads, None);
+        if already_held {
+            self.with_style_engine(|engine| engine.unpin_layout_style_record(shown.record));
+        }
     }
 
     fn holds_derived_style_shown_before_host_install(&self, slot: NodeSlotId) -> bool {
@@ -2953,15 +3092,11 @@ impl LayoutNodeArena {
         crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
     }
 
-    /// Applies `rows`, the rows of a style update a frame applies ahead of the host, to the boxes of their elements,
-    /// as the host's install of each row does: the row's record, the styles the box's anonymous descendants inherit, and
-    /// the relayout the move asks for. Answers the rows it applied, by element, or why it applied none: a row's box is
-    /// one the host styles in a way of its own. The host installs the rows on the elements once the frame has landed.
     /// Whether the box `slot` is one only the host styles. Replaced content, form controls, list items, tables and SVG
     /// take facts from their element the host publishes as it styles them, and a box that holds a style of the arena's
     /// or one the host pins is styled in a way of its own. So is a table box, whose wrapper may take properties of it
     /// and so give it a style of the arena's, which its layout node hears of only as the host installs its record.
-    pub(crate) fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
+    fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
         !matches!(
             self.data(slot).kind.get(),
@@ -3009,6 +3144,15 @@ impl LayoutNodeArena {
             return Some("a move that builds boxes again".into());
         }
         let slot = self.hover_row_box(row, generated_for);
+        // The anonymous boxes that give the text of a `display: contents` element its style take it from the host.
+        if slot.is_invalid()
+            && generated_for == 0
+            && row.old_style_record != row.new_style_record
+            && StyleNodeID::from_raw(row.style_node)
+                .is_some_and(|element| !self.display_contents_text_wrappers(element).is_empty())
+        {
+            return Some("an element without a box, whose text has one".into());
+        }
         // A row without a new record moves only what its element's children inherit.
         if slot.is_invalid() || row.old_style_record == row.new_style_record || row.new_style_record == 0 {
             return None;
@@ -3198,8 +3342,17 @@ impl LayoutNodeArena {
                         .filter(|source| *source == row)
                         .map(|_| sample.record);
                     let child_host_record = host_record(self, child);
+                    // NB: A composition is derived from its parent again, so it keeps the style it is laid out in.
                     let derived =
-                        self.reinherit_anonymous_style_record(child_host_record, parent_record, column_source);
+                        if self.text_wrapper_kind(child) == Some(super::tree_plan::TextWrapperKind::TextCombine) {
+                            self.derive_anonymous_style_record(
+                                parent_record,
+                                AnonymousStyleKind::TextCombine,
+                                AnonymousStyleOverrides::default(),
+                            )
+                        } else {
+                            self.reinherit_anonymous_style_record(child_host_record, parent_record, column_source)
+                        };
                     parents.push((child, derived.record));
                     samples.push((child, derived));
                 }
@@ -3324,7 +3477,7 @@ impl LayoutNodeArena {
         shape.mark();
         self.note_row_style(row);
         self.refresh_style_flags(row);
-        self.invalidate_overflow_after_style_change(row);
+        self.invalidate_overflow_after_style_change(row, previous_payloads);
         self.enroll_text_children_for_content_sync(row);
         self.enroll_node_for_svg_paint_resources_sync(row);
         if self.style_move_keeps_layout_inputs(row, previous_payloads, Some(style.payloads)) {
@@ -3459,7 +3612,7 @@ impl LayoutNodeArena {
     fn replace_style_record(&mut self, index: usize, record: u64) -> u64 {
         let previous = std::mem::replace(&mut self.style_records[index], record);
         if previous != record {
-            self.image_resources_owed_records[index] = 0;
+            self.image_resources_owed[index] = false;
             self.rows_naming_uninstalled_records += u32::from(crate::css::style::names_an_uninstalled_record(record));
             self.rows_naming_uninstalled_records -= u32::from(crate::css::style::names_an_uninstalled_record(previous));
         }
@@ -3476,7 +3629,7 @@ impl LayoutNodeArena {
         }
         let index = id.slot_index() as usize;
         let record = self.style_records[index];
-        record == 0 || std::mem::replace(&mut self.image_resources_owed_records[index], record) != record
+        record == 0 || !std::mem::replace(&mut self.image_resources_owed[index], true)
     }
 
     pub(crate) fn node_style_record(&self, id: NodeSlotId) -> u64 {
@@ -3521,9 +3674,10 @@ impl LayoutNodeArena {
     pub(crate) fn pin_node_style_record_for_host(&mut self, id: NodeSlotId, record: u64) {
         assert!(record != 0, "a row pinned a null style record for its host");
         let index = id.slot_index() as usize;
-        let pinned = self.style_records_pinned_by_host[index];
+        let pinned = self.node_style_record_pinned_by_host(id);
         if pinned == 0 {
-            self.style_records_pinned_by_host[index] = record;
+            self.style_records_pinned_by_host[index] = true;
+            self.host_pinned_style_records.insert(index as u32, record);
             self.with_style_engine(|engine| engine.pin_layout_style_record(record));
             return;
         }
@@ -3538,7 +3692,7 @@ impl LayoutNodeArena {
 
     /// Releases the pin the host holds on `id`'s style record, if it holds one.
     pub(crate) fn release_node_style_record_pin_for_host(&mut self, id: NodeSlotId) {
-        let record = std::mem::replace(&mut self.style_records_pinned_by_host[id.slot_index() as usize], 0);
+        let record = self.take_style_record_pinned_by_host(id.slot_index() as usize);
         if record != 0 {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(record));
         }
@@ -3546,7 +3700,22 @@ impl LayoutNodeArena {
 
     /// The style record the host pinned for `id`, or zero.
     pub(crate) fn node_style_record_pinned_by_host(&self, id: NodeSlotId) -> u64 {
-        self.style_records_pinned_by_host[id.slot_index() as usize]
+        let index = id.slot_index() as usize;
+        if !self.style_records_pinned_by_host[index] {
+            return 0;
+        }
+        self.host_pinned_style_records
+            .get(&(index as u32))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Clears the host's pin of the row at `index` without releasing it, and answers the record it named, or zero.
+    fn take_style_record_pinned_by_host(&mut self, index: usize) -> u64 {
+        if !std::mem::replace(&mut self.style_records_pinned_by_host[index], false) {
+            return 0;
+        }
+        self.host_pinned_style_records.remove(&(index as u32)).unwrap_or(0)
     }
 
     pub(crate) fn set_style_engine(&mut self, style_engine: crate::css::style::StyleEngineHandle) {
@@ -3973,6 +4142,30 @@ impl LayoutNodeArena {
         self.retain_published_reference_atoms(retained, replaced);
     }
 
+    /// Replace the masks the mask layers of a CSS box with more than one mask layer name.
+    pub(crate) fn set_style_node_css_box_mask_layer_references(
+        &mut self,
+        style_node: StyleNodeID,
+        references: Box<[u32]>,
+    ) {
+        let published = &mut self.style_node_tables.css_box_mask_layer_references;
+        let replaced = if references.iter().all(|&atom| atom == 0) {
+            published.remove(&style_node)
+        } else {
+            published.insert(style_node, references.clone().into())
+        };
+        self.retain_published_reference_atom_list(&references, replaced.as_deref().unwrap_or_default());
+    }
+
+    /// The masks the mask layers of a CSS box with more than one mask layer name, one atom per layer, or none where the
+    /// box has no such layers.
+    pub(crate) fn style_node_css_box_mask_layer_references(&self, style_node: StyleNodeID) -> &[u32] {
+        self.style_node_tables
+            .css_box_mask_layer_references
+            .get(&style_node)
+            .map_or(&[], |references| references)
+    }
+
     /// Replace only the clip paths the styles of an element's `::before` and `::after` name.
     pub(crate) fn set_style_node_pseudo_element_clip_path_references(
         &mut self,
@@ -4052,6 +4245,21 @@ impl LayoutNodeArena {
                 engine.retain_published_atom(crate::css::style::index::StyleAtomID(atom));
             }
             for atom in released {
+                engine.release_published_atom(crate::css::style::index::StyleAtomID(atom));
+            }
+        });
+    }
+
+    /// As [`Self::retain_published_reference_atoms`], for a list of atoms of any length.
+    fn retain_published_reference_atom_list(&mut self, retained: &[u32], released: &[u32]) {
+        if retained == released || !self.has_style_engine() {
+            return;
+        }
+        self.with_style_engine(|engine| {
+            for &atom in retained {
+                engine.retain_published_atom(crate::css::style::index::StyleAtomID(atom));
+            }
+            for &atom in released {
                 engine.release_published_atom(crate::css::style::index::StyleAtomID(atom));
             }
         });
@@ -4166,7 +4374,7 @@ impl LayoutNodeArena {
     /// What the element above the text node in the flat tree publishes, in one borrow.
     pub(crate) fn text_style_parent_facts(&self, style_node: Option<StyleNodeID>) -> TextStyleParentFacts {
         style_node.map_or_else(TextStyleParentFacts::default, |style_node| {
-            self.with_style_store(|engine| engine.text_style_parent_facts(style_node))
+            self.with_style_store(|engine| engine.text_style_parent_facts(style_node, engine.text_parent(style_node)))
         })
     }
 
@@ -4464,10 +4672,13 @@ impl LayoutNodeArena {
                             AnonymousStyleKind::WritingSuggestion,
                             AnonymousStyleOverrides::default(),
                         )
-                    } else if let Some(style_record) = self.display_contents_text_style_record(child) {
+                    } else if let Some((style_record, style_kind)) = self.display_contents_text_style(child) {
+                        self.derive_anonymous_style_record(style_record, style_kind, AnonymousStyleOverrides::default())
+                    } else if self.text_wrapper_kind(child) == Some(super::tree_plan::TextWrapperKind::TextCombine) {
+                        // NB: A composition is derived from its parent again, so it keeps the style it is laid out in.
                         self.derive_anonymous_style_record(
-                            style_record,
-                            AnonymousStyleKind::InlineStyleWrapper,
+                            parent_style_record,
+                            AnonymousStyleKind::TextCombine,
                             AnonymousStyleOverrides::default(),
                         )
                     } else {
@@ -4614,11 +4825,13 @@ impl LayoutNodeArena {
         let gained = current & !previous;
         let lost = previous & !current;
         let catches_escaping_boxes = gained != 0 && previous_flags & NodeFlag::AbsposDescendantEscapes as u32 != 0;
-        let releases_contained_boxes = lost != 0
-            && self
-                .out_of_flow_positioning_contained
-                .get(&node)
-                .is_some_and(|contained| contained & lost != 0);
+        let releases_contained_boxes = lost != 0 && {
+            let state = self.slot_metadata[node.slot_index() as usize].state;
+            (lost & NodeFlag::EstablishesAbsolutePositionContainingBlock as u32 != 0
+                && state & slot_state::CONTAINS_ABSOLUTE != 0)
+                || (lost & NodeFlag::EstablishesFixedPositionContainingBlock as u32 != 0
+                    && state & slot_state::CONTAINS_FIXED != 0)
+        };
         if !catches_escaping_boxes && !releases_contained_boxes {
             return;
         }
@@ -4661,24 +4874,27 @@ impl LayoutNodeArena {
 
     pub(crate) fn forget_committed_out_of_flow_facts(&mut self, node: NodeSlotId) {
         self.set_node_flag(node, NodeFlag::AbsposDescendantEscapes, false);
-        let contained = &mut self.out_of_flow_positioning_contained;
-        if !contained.is_empty() {
-            contained.remove(&node);
+        let index = node.slot_index();
+        let mask = slot_state::CONTAINS_ABSOLUTE | slot_state::CONTAINS_FIXED;
+        if self.slot_metadata[index as usize].state & mask != 0 {
+            self.metadata_mut(index).state &= !mask;
         }
     }
 
     pub(crate) fn note_committed_out_of_flow_box(&mut self, node: NodeSlotId, inputs: &AbsposLayoutInputs) {
-        let positioning = super::node_facts::containing_block_establishment_flag(
-            crate::painting::style_queries::is_fixed_position(self, node),
-        ) as u32;
-        {
-            let contained = &mut self.out_of_flow_positioning_contained;
-            *contained.entry(inputs.containing_block).or_default() |= positioning;
-            if !inputs.inline_containing_block.is_invalid() {
-                *contained.entry(inputs.inline_containing_block).or_default() |=
-                    NodeFlag::EstablishesAbsolutePositionContainingBlock as u32;
+        let positioning = if crate::painting::style_queries::is_fixed_position(self, node) {
+            slot_state::CONTAINS_FIXED
+        } else {
+            slot_state::CONTAINS_ABSOLUTE
+        };
+        // A saved layout input names a particular generation of the containing block.
+        let mut note = |container: NodeSlotId, flag| {
+            if self.slot_is_live(container) {
+                self.metadata_mut(container.slot_index()).state |= flag;
             }
-        }
+        };
+        note(inputs.containing_block, positioning);
+        note(inputs.inline_containing_block, slot_state::CONTAINS_ABSOLUTE);
         self.mark_nodes_escaped_by_out_of_flow_box(node, inputs.containing_block);
     }
 
@@ -4935,6 +5151,7 @@ impl LayoutNodeArena {
         data.set_style(Some(derived.payloads));
         data.mark();
         self.note_row_style(slot);
+        self.refresh_fieldset_scroll_flags(self.data(slot).parent.get(), slot);
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
     }
 
@@ -4964,9 +5181,6 @@ impl LayoutNodeArena {
     /// Queues what the host is to hear of the boxes `node` has now, once the change under way is over. No row list may
     /// be borrowed here. A pseudo-element's boxes stay unmirrored, since nothing on the DOM side reads them as a bit.
     fn notify_box_presence(&mut self, node: BoundNode) {
-        if let BoundNode::Identity(style_node) = node {
-            self.gather_layout_style_snapshot_box_loss(style_node);
-        }
         if self.box_presence_host.is_none() {
             return;
         }
@@ -5025,10 +5239,12 @@ impl LayoutNodeArena {
         ) != ArenaStylePin::None;
         assert!(derived.record != 0);
         let previous_style_record = self.replace_style_record(slot.slot_index() as usize, derived.record);
-        self.write_shape(slot).install_style_record(Some(derived.payloads));
+        let mut shape = self.write_shape(slot);
+        let previous_payloads = shape.style.get();
+        shape.install_style_record(Some(derived.payloads));
         self.note_row_style(slot);
         self.refresh_style_flags(slot);
-        self.invalidate_overflow_after_style_change(slot);
+        self.invalidate_overflow_after_style_change(slot, previous_payloads);
         self.enroll_text_children_for_content_sync(slot);
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
         self.enroll_node_for_svg_paint_resources_sync(slot);
@@ -6162,52 +6378,26 @@ impl LayoutNodeArena {
         self.text_nodes_enrolled_for_content_sync.remove(&id);
     }
 
-    pub(super) fn pending_text_nodes_for_content_sync(&self) -> Vec<NodeSlotId> {
-        let mut rows: Vec<NodeSlotId> = self.text_nodes_enrolled_for_content_sync.iter().copied().collect();
-        rows.extend(self.built_text_rows_still_awaiting_sync());
-        rows
-    }
-
     /// Enrolls the text rows a tree build made, `rows`, for their text to be rendered, as
     /// [`Self::enroll_text_node_for_content_sync`] enrolls one: none of them was enrolled, nor renders text yet.
-    pub(crate) fn enroll_built_text_rows_for_content_sync(&mut self, rows: impl Iterator<Item = NodeSlotId>) {
-        for row in rows {
-            debug_assert!(self.text_content(row).is_none());
-            self.built_text_rows_awaiting_sync.push(row);
-        }
-    }
-
-    /// The rows of `built_text_rows_awaiting_sync` that still are enrolled, and are not in
-    /// `text_nodes_enrolled_for_content_sync` as well.
-    fn built_text_rows_still_awaiting_sync(&self) -> impl Iterator<Item = NodeSlotId> + '_ {
-        self.built_text_rows_awaiting_sync.iter().copied().filter(|&row| {
-            self.slot_is_live(row)
-                && !self
-                    .text_content(row)
-                    .is_some_and(|content| content.rendering_key.is_some())
-                && !self.text_nodes_enrolled_for_content_sync.contains(&row)
-        })
-    }
-
-    /// Ends the enrollment of the rows of `built_text_rows_awaiting_sync` once a sync has gone over them, keeping the
-    /// ones it left waiting enrolled one by one.
-    fn retire_built_text_rows_awaiting_sync(&mut self) {
-        if self.built_text_rows_awaiting_sync.len() == 0 {
-            return;
-        }
-        let waiting: Vec<NodeSlotId> = self.built_text_rows_still_awaiting_sync().collect();
-        self.built_text_rows_awaiting_sync = ForkVec::default();
-        for row in waiting {
-            self.text_nodes_enrolled_for_content_sync.insert(row);
-        }
+    pub(crate) fn enroll_built_text_rows_for_content_sync(&mut self, rows: &[NodeSlotId]) {
+        debug_assert!(rows.iter().all(|&row| self.text_content(row).is_none()));
+        self.built_text_rows_awaiting_sync.extend_from_slice(rows);
     }
 
     /// Share the pending set with the snapshot. A style update can publish the rows many times
     /// before the next text sync, and readers only need to test membership.
     pub(super) fn text_rows_awaiting_sync(&self) -> CowSet<NodeSlotId> {
         let mut rows = self.text_nodes_enrolled_for_content_sync.clone();
-        for row in self.built_text_rows_still_awaiting_sync() {
-            rows.insert(row);
+        for &row in self.built_text_rows_awaiting_sync.iter() {
+            if self.slot_is_live(row)
+                && !self
+                    .text_content(row)
+                    .is_some_and(|content| content.rendering_key.is_some())
+                && !rows.contains(&row)
+            {
+                rows.insert(row);
+            }
         }
         rows
     }
@@ -6372,12 +6562,14 @@ impl LayoutNodeArena {
         assert_eq!(self.data(first_letter).kind.get(), NodeKind::TextNode);
         assert_eq!(self.data(remainder).kind.get(), NodeKind::TextNode);
         assert!(letter_end <= source_length);
-        self.text_node_state_mut(first_letter).source_range = Some(FfiTextSourceRange {
+        let letter_end = u32::try_from(letter_end).expect("text lengths fit in u32");
+        let source_length = u32::try_from(source_length).expect("text lengths fit in u32");
+        self.text_node_state_mut(first_letter).source_range = Some(TextSourceSlice {
             start: 0,
             length: letter_end,
         });
         let mut remainder_state = self.text_node_state_mut(remainder);
-        remainder_state.source_range = Some(FfiTextSourceRange {
+        remainder_state.source_range = Some(TextSourceSlice {
             start: letter_end,
             length: source_length - letter_end,
         });
@@ -6406,36 +6598,58 @@ impl LayoutNodeArena {
             .is_some_and(|state| state.precedes_writing_suggestion)
     }
 
-    pub(crate) fn note_display_contents_text_wrapper(&mut self, wrapper: NodeSlotId, text: StyleNodeID) {
-        self.display_contents_text_wrappers.insert(wrapper, text);
+    pub(crate) fn note_text_wrapper(
+        &mut self,
+        wrapper: NodeSlotId,
+        text: StyleNodeID,
+        kind: super::tree_plan::TextWrapperKind,
+    ) {
+        self.text_wrappers.insert(wrapper, (text, kind));
     }
 
-    pub(crate) fn reinherit_display_contents_text(&mut self, host_calls: HostCalls<'_>, element: StyleNodeID) {
+    /// The kind of text wrapper `row` is, if it is one.
+    pub(crate) fn text_wrapper_kind(&self, row: NodeSlotId) -> Option<super::tree_plan::TextWrapperKind> {
+        self.text_wrappers.get(&row).map(|&(_, kind)| kind)
+    }
+
+    /// The anonymous boxes that give the texts of `element`, if it is `display: contents`, its style, with the record
+    /// each derives its style from, and how.
+    fn display_contents_text_wrappers(
+        &self,
+        element: StyleNodeID,
+    ) -> smallvec::SmallVec<[(NodeSlotId, u64, AnonymousStyleKind); 4]> {
         let assigned_node_count = self.assigned_node_count(Some(element));
         let children: smallvec::SmallVec<[StyleNodeID; 4]> = if assigned_node_count != 0 {
             (0..assigned_node_count)
                 .map(|index| self.assigned_node_at(element, index))
                 .collect()
         } else {
-            self.with_style_store(|engine| engine.dom_children(element).collect())
+            self.with_style_store(|engine| {
+                let (shadow_root, _) = engine.shadow_root_and_assigned_nodes(element);
+                engine.dom_children(shadow_root.unwrap_or(element)).collect()
+            })
         };
-        for child in children {
-            let row = self.bound_row(child);
-            if row.is_invalid() {
-                continue;
-            }
-            let wrapper = self.data(row).parent.get();
-            if wrapper.is_invalid() {
-                continue;
-            }
-            let Some(style_record) = self.display_contents_text_style_record(wrapper) else {
-                continue;
-            };
-            let derived = self.derive_anonymous_style_record(
-                style_record,
-                AnonymousStyleKind::InlineStyleWrapper,
-                AnonymousStyleOverrides::default(),
-            );
+        children
+            .into_iter()
+            .filter_map(|child| {
+                let row = self.bound_row(child);
+                if row.is_invalid() {
+                    return None;
+                }
+                let wrapper = self.data(row).parent.get();
+                if wrapper.is_invalid() {
+                    return None;
+                }
+                let (style_record, style_kind) = self.display_contents_text_style(wrapper)?;
+                Some((wrapper, style_record, style_kind))
+            })
+            .collect()
+    }
+
+    pub(crate) fn reinherit_display_contents_text(&mut self, host_calls: HostCalls<'_>, element: StyleNodeID) {
+        for (wrapper, style_record, style_kind) in self.display_contents_text_wrappers(element) {
+            let derived =
+                self.derive_anonymous_style_record(style_record, style_kind, AnonymousStyleOverrides::default());
             let shown_record = self.node_style_record(wrapper);
             let damage = self
                 .with_style_engine(|engine| engine.element_record_damage(element, true, shown_record, derived.record));
@@ -6449,10 +6663,16 @@ impl LayoutNodeArena {
         }
     }
 
-    fn display_contents_text_style_record(&self, wrapper: NodeSlotId) -> Option<u64> {
-        let text = self.display_contents_text_wrappers.get(&wrapper).copied()?;
-        let style_record = self.text_style_parent_facts(Some(text)).style_record;
-        (style_record != 0).then_some(style_record)
+    /// The record of the `display: contents` element that the text in `wrapper` inherits from, and how the style of
+    /// `wrapper` derives from it, if it is the wrapper of such a text.
+    fn display_contents_text_style(&self, wrapper: NodeSlotId) -> Option<(u64, AnonymousStyleKind)> {
+        let &(text, kind) = self.text_wrappers.get(&wrapper)?;
+        // NB: The composition of generated text is noted with the generator, an element.
+        if text.element_index().is_some() {
+            return None;
+        }
+        let facts = self.text_style_parent_facts(Some(text));
+        (facts.parent_display_is_contents && facts.style_record != 0).then(|| (facts.style_record, kind.style_kind()))
     }
 
     /// Whether a box is the inline box that renders a writing suggestion, i.e. the one right after the text slice in
@@ -6473,10 +6693,10 @@ impl LayoutNodeArena {
         // NB: A slice's range was taken from the text when its ::first-letter split was built. The text can change
         //     or leave the document before the next tree build replaces the split, and a layout in the meantime
         //     renders the part of the range that the current text still has.
-        let start = range.start.min(source_length);
+        let start = (range.start as usize).min(source_length);
         FfiTextSourceRange {
             start,
-            length: range.length.min(source_length - start),
+            length: (range.length as usize).min(source_length - start),
         }
     }
 
@@ -6555,15 +6775,6 @@ impl LayoutNodeArena {
         data.style.get().map(|style| unsafe { style.view() })
     }
 
-    /// The row of the node `id` names, or `None` once the node is gone.
-    #[inline(always)]
-    pub(crate) fn live_row(&self, id: NodeSlotId) -> Option<LiveRow<'_>> {
-        self.slot_is_live(id).then(|| LiveRow {
-            data: self.data(id),
-            style_node: self.style_nodes[id.slot_index() as usize],
-        })
-    }
-
     // OPTIMIZATION: The edit invalidates line data at its direct parent and every formatting
     // ancestor. Preserve the structural proof along the same unbounded path as the fragment
     // epoch bumps so each affected inline context can reuse its unchanged line prefix.
@@ -6586,17 +6797,17 @@ impl LayoutNodeArena {
             } else {
                 intrinsic_sizes
             };
+        let parent = data.parent.get();
         self.invalidate_one(node, invalidation, reset_intrinsic_sizes);
-        self.invalidate_ancestors_for_change_below(node, invalidation, ancestor_intrinsic_sizes);
+        self.invalidate_ancestors_for_change_below(parent, invalidation, ancestor_intrinsic_sizes);
     }
 
     pub(super) fn invalidate_ancestors_for_change_below(
         &mut self,
-        node: NodeSlotId,
+        mut ancestor: NodeSlotId,
         invalidation: AncestorInvalidation,
         mut intrinsic_sizes: AncestorIntrinsicSizes,
     ) {
-        let mut ancestor = self.data(node).parent.get();
         while !ancestor.is_invalid() {
             if invalidation == AncestorInvalidation::ContentChange
                 && intrinsic_sizes == AncestorIntrinsicSizes::Kept
@@ -6611,29 +6822,27 @@ impl LayoutNodeArena {
                 }
                 recent[slot] = ancestor;
             }
-            intrinsic_sizes = self.invalidate_ancestor_for_change_below(ancestor, invalidation, intrinsic_sizes);
-            ancestor = self.data(ancestor).parent.get();
+            ancestor = self.invalidate_ancestor_for_change_below(ancestor, invalidation, &mut intrinsic_sizes);
         }
     }
 
-    /// The step of a walk up from a change that invalidates `ancestor`, for walks that also do other work on the way up.
-    /// Answers what the walk does to the intrinsic sizes of the ancestors above it.
+    /// Invalidates one ancestor and returns its parent. Once a box contains the size change,
+    /// ancestors farther up no longer need to reset their intrinsic sizes.
     pub(super) fn invalidate_ancestor_for_change_below(
         &mut self,
         ancestor: NodeSlotId,
         invalidation: AncestorInvalidation,
-        intrinsic_sizes: AncestorIntrinsicSizes,
-    ) -> AncestorIntrinsicSizes {
+        intrinsic_sizes: &mut AncestorIntrinsicSizes,
+    ) -> NodeSlotId {
         let data = self.data(ancestor);
         let reset_intrinsic_sizes =
-            intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
-        let above = if reset_intrinsic_sizes && Self::content_does_not_size_box(data) {
-            AncestorIntrinsicSizes::Kept
-        } else {
-            intrinsic_sizes
-        };
+            *intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
+        if reset_intrinsic_sizes && Self::content_does_not_size_box(data) {
+            *intrinsic_sizes = AncestorIntrinsicSizes::Kept;
+        }
+        let parent = data.parent.get();
         self.invalidate_one(ancestor, invalidation, reset_intrinsic_sizes);
-        above
+        parent
     }
 
     /// Whether a change inside the box leaves the intrinsic sizes of its ancestors as they are.
@@ -6867,6 +7076,7 @@ impl LayoutNodeArena {
         } else {
             self.write_shape(before).set_previous_sibling(child);
         }
+        self.refresh_fieldset_scroll_flags(parent, child);
     }
 
     pub(crate) fn remove_child(&mut self, parent: NodeSlotId, child: NodeSlotId) {
@@ -6918,6 +7128,7 @@ impl LayoutNodeArena {
         child_data.set_parent(NodeSlotId::INVALID);
         child_data.set_previous_sibling(NodeSlotId::INVALID);
         child_data.set_next_sibling(NodeSlotId::INVALID);
+        self.refresh_fieldset_scroll_flags(parent, child);
     }
 
     pub(crate) fn paint_state(&self) -> &crate::painting::paint_state::PaintState {
@@ -6928,11 +7139,14 @@ impl LayoutNodeArena {
         &mut self.paint_state
     }
 
+    // Freeing a slot resets its row to the default generation of zero.
+    // The row itself tells us whether the slot is occupied and still holds
+    // this node, without a separate lookup in the slot metadata.
+    #[inline]
     pub(crate) fn node_data_if_live(&self, id: NodeSlotId) -> Option<&NodeData> {
-        if !self.slot_is_live(id) {
-            return None;
-        }
-        Some(self.data(id))
+        let data = self.slot_data(id)?;
+        let generation = data.slot_generation.get();
+        (generation != 0 && generation == id.generation()).then_some(data)
     }
 
     pub(crate) fn note_inline_box_lifted_out_of(&mut self, node: NodeSlotId, inline_box: Option<NodeSlotId>) {
@@ -7064,18 +7278,20 @@ impl LayoutNodeArena {
         taken
     }
 
-    pub(crate) fn dom_offset_for_rendered_text_offset(
-        &self,
-        id: NodeSlotId,
-        offset: usize,
-        boundary: RenderedTextBoundary,
-    ) -> usize {
-        if !self.node_kind_if_live(id).is_some_and(super::node_facts::kind_is_text) {
-            return offset;
+    /// The rendered range of a fragment has several boundaries in the same text.
+    pub(super) fn dom_offset_mapper(&self, id: NodeSlotId) -> impl Fn(usize, RenderedTextBoundary) -> usize + '_ {
+        let text = self
+            .node_kind_if_live(id)
+            .is_some_and(super::node_facts::kind_is_text)
+            .then(|| {
+                self.text_content(id)
+                    .expect("text must be published before mapping rendered offsets")
+            });
+        move |offset, boundary| {
+            text.map_or(offset, |content| {
+                content.dom_offset_for_rendered_text_offset(offset, boundary)
+            })
         }
-        self.text_content(id)
-            .expect("text must be published before mapping rendered offsets")
-            .dom_offset_for_rendered_text_offset(offset, boundary)
     }
 
     fn data_mut(&mut self, index: u32) -> &mut NodeData {
@@ -7095,58 +7311,37 @@ impl LayoutNodeArena {
     }
 }
 
-/// A live row of the arena, as painting reads it.
-#[derive(Clone, Copy)]
-pub(crate) struct LiveRow<'a> {
-    data: &'a NodeData,
-    style_node: Option<StyleNodeID>,
-}
-
-impl super::node_facts::NodeShape for LiveRow<'_> {
-    fn kind(&self) -> NodeKind {
-        self.data.kind.get()
-    }
-
-    fn flags(&self) -> u32 {
-        self.data.flags.get()
-    }
-}
-
-impl<'a> crate::painting::paint_read::PaintRow<'a> for LiveRow<'a> {
+impl<'a> crate::painting::paint_read::PaintRow<'a> for &'a NodeData {
     fn is_rendered_legend(self) -> bool {
-        self.data.is_rendered_legend()
+        NodeData::is_rendered_legend(self)
     }
 
     fn generated_for(self) -> u8 {
-        self.data.generated_for.get()
+        self.generated_for.get()
     }
 
     fn dom_paint_facts(self) -> u8 {
-        self.data.dom_paint_facts.get()
+        self.dom_paint_facts.get()
     }
 
     fn compositor_animation_frame_kinds(self) -> u8 {
-        self.data.compositor_animation_frame_kinds.get()
+        self.compositor_animation_frame_kinds.get()
     }
 
     fn parent(self) -> NodeSlotId {
-        self.data.parent.get()
+        self.parent.get()
     }
 
     fn first_child(self) -> NodeSlotId {
-        self.data.first_child.get()
+        self.first_child.get()
     }
 
     fn next_sibling(self) -> NodeSlotId {
-        self.data.next_sibling.get()
+        self.next_sibling.get()
     }
 
     fn style(self) -> Option<ComputedValuesView<'a>> {
-        LayoutNodeArena::row_style_view(self.data)
-    }
-
-    fn style_node(self) -> Option<StyleNodeID> {
-        self.style_node
+        LayoutNodeArena::row_style_view(self)
     }
 }
 
@@ -7376,14 +7571,23 @@ pub(crate) fn sync_enrolled_content_for_layout(arena: &mut LayoutNodeArena) {
     // stays put and no layout can reuse a fragment between these publications, so one
     // content change to a common ancestor invalidates it for all of them.
     arena.ancestors_invalidated_during_sync = Some([NodeSlotId::INVALID; _]);
-    for node in arena.pending_text_nodes_for_content_sync() {
-        // Detached nodes retain enrollment until a parent supplies their style.
-        if !arena.slot_is_live(node) || arena.data(node).parent.get().is_invalid() {
+    // A built row can already have been rendered or enrolled individually. In either
+    // case ensure_text_content sees the up-to-date key after the first sync.
+    let built = arena.built_text_rows_awaiting_sync.take_rows();
+    let enrolled: Vec<_> = arena.text_nodes_enrolled_for_content_sync.iter().copied().collect();
+    for node in enrolled.into_iter().chain(built) {
+        let Some(row) = arena.node_data_if_live(node) else {
+            continue;
+        };
+        if row.parent.get().is_invalid() {
+            // Detached nodes need to wait for a parent to supply their style.
+            if arena.text_content_needs_sync(node) {
+                arena.enroll_text_node_for_content_sync(node);
+            }
             continue;
         }
         super::rendered_text::ensure_text_content(arena, node);
     }
-    arena.retire_built_text_rows_awaiting_sync();
     arena.sync_enrolled_replaced_content_facts();
     arena.ancestors_invalidated_during_sync = None;
     if !arena.pending_text_box_trim.is_empty() {
@@ -8144,11 +8348,11 @@ mod tests {
         };
 
         give_pseudo_element(&mut arena, &in_flow);
-        assert!(!arena.node_is_anchor_candidate(principal));
+        assert!(!arena.node_is_anchor_candidate(principal, arena.data(principal)));
         give_pseudo_element(&mut arena, &positioned_against_implicit_anchor);
-        assert!(arena.node_is_anchor_candidate(principal));
+        assert!(arena.node_is_anchor_candidate(principal, arena.data(principal)));
         give_pseudo_element(&mut arena, &in_flow);
-        assert!(!arena.node_is_anchor_candidate(principal));
+        assert!(!arena.node_is_anchor_candidate(principal, arena.data(principal)));
         assert!(arena.rows_positioned_against_implicit_anchor.is_empty());
 
         // A freed row stops counting.
@@ -8194,6 +8398,64 @@ mod tests {
                 .destroy_shells_and_invoke_callbacks(&main_thread);
         }
         arena.set_style_engine(crate::css::style::StyleEngineHandle::null());
+    }
+
+    #[test]
+    fn a_rebuilt_fieldset_content_box_starts_with_the_fieldsets_scroll_offset() {
+        use crate::css::css_enums::overflow;
+        use crate::css::css_pixels::CssPixelPoint;
+        use crate::css::style::layout_style::LayoutScratchStyle;
+        use crate::css::style::tree::StyleNodeID;
+
+        let mut arena = LayoutNodeArena::new();
+        let element = StyleNodeID::element(3);
+        let fieldset = arena.allocate(NodeConstructionFacts {
+            style_node: element.raw(),
+            ..test_construction_facts_with_kind(NodeKind::FieldSetBox)
+        });
+        arena.bind_row(fieldset);
+        let offset = CssPixelPoint::new(CssPixels::from_integer(0), CssPixels::from_integer(50));
+        arena.set_element_scroll_offset(element, offset);
+
+        let has_scroll_offset =
+            |arena: &LayoutNodeArena, row| arena.node_flags_if_live(row) & NodeFlag::HasScrollOffset as u32 != 0;
+        let style = LayoutScratchStyle::over_defaults(|style| style.set_overflow(overflow::AUTO, overflow::AUTO));
+        for planned in [false, true] {
+            let taken = planned.then(|| {
+                let slot = arena.allocate_unbound();
+                arena.link_child(fieldset, slot, NodeSlotId::INVALID);
+                arena.allocate_preallocated_row(slot)
+            });
+            let content = arena.allocate_unbound();
+            arena.stamp_anonymous_box(
+                content,
+                NodeKind::BlockContainer,
+                DerivedStyleRecord {
+                    record: 7,
+                    payloads: style.style(),
+                },
+            );
+            if let Some(taken) = taken {
+                arena.give_back_planned_row(content, taken, false);
+            } else {
+                arena.link_child(fieldset, content, NodeSlotId::INVALID);
+            }
+
+            assert_eq!(arena.row_scroll_offset(content), offset);
+            assert!(has_scroll_offset(&arena, content));
+            assert!(!has_scroll_offset(&arena, fieldset));
+
+            arena.unlink_child(fieldset, content);
+            assert_eq!(arena.row_scroll_offset(fieldset), offset);
+            assert!(has_scroll_offset(&arena, fieldset));
+            assert!(!has_scroll_offset(&arena, content));
+            arena
+                .free_subtree(content)
+                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        }
+        arena
+            .free_subtree(fieldset)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -8257,7 +8519,8 @@ mod tests {
         let mut arena = LayoutNodeArena::new();
         let element = arena.allocate(test_construction_facts_with_kind(NodeKind::InlineNode));
         // The host's pin, as pin_node_style_record_for_host takes it, without an engine to count it.
-        arena.style_records_pinned_by_host[element.slot_index() as usize] = 11;
+        arena.style_records_pinned_by_host[element.slot_index() as usize] = true;
+        arena.host_pinned_style_records.insert(element.slot_index(), 11);
         assert_eq!(arena.node_style_record_pinned_by_host(element), 11);
 
         let freed = arena.free_subtree(element);
@@ -8697,11 +8960,22 @@ mod tests {
     #[test]
     fn stale_slot_ids_do_not_resolve_to_a_new_occupant() {
         let mut arena = LayoutNodeArena::new();
+        assert!(arena.node_data_if_live(NodeSlotId::INVALID).is_none());
         let first = arena.allocate_for_test();
+        assert!(arena.node_data_if_live(first.slot).is_some());
+        // The rest of the chunk is unused.
+        assert!(
+            arena
+                .node_data_if_live(NodeSlotId::new(first.slot.slot_index() + 1, 1))
+                .is_none()
+        );
         arena
             .free_subtree(first.slot)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert!(arena.node_data_if_live(first.slot).is_none());
         let second = arena.allocate_for_test();
+        assert!(arena.node_data_if_live(first.slot).is_none());
+        assert!(arena.node_data_if_live(second.slot).is_some());
 
         let stale_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arena.data(first.slot)));
         assert!(stale_read.is_err());

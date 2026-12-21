@@ -208,7 +208,7 @@ impl Membrane {
         let copy = if is_array {
             // NB: The length of an array is a data property, and keeps the holes at its end.
             let length = object
-                .internal_get_own_property(vm, &PropertyKey::from_utf8("length"))?
+                .internal_get_own_property(vm, const { &PropertyKey::from_constant_string("length") })?
                 .and_then(|descriptor| descriptor.value)
                 .map_or(0.0, Value::as_f64);
             Array::create(vm, realm, length as u64, None)?.upcast::<Object>()
@@ -257,7 +257,7 @@ impl Membrane {
             exported,
             call_exported_function,
             0,
-            &PropertyKey::from_utf8(""),
+            const { &PropertyKey::from_constant_string("") },
             Some(self.user_script_realm),
             None,
             None,
@@ -276,7 +276,9 @@ impl Membrane {
             Object::create(vm, realm, None)
         } else if Value::from_object(object).is_constructor() {
             let constructor = realm.intrinsics().object_constructor(vm).upcast::<FunctionObject>();
-            BoundFunction::create(vm, realm, constructor, Value::UNDEFINED, &[])
+            BoundFunction::create(vm, realm, constructor, Value::UNDEFINED, &[], false)
+                .ok()
+                .flatten()
                 .expect("binding %Object% runs no script")
                 .0
                 .upcast::<Object>()
@@ -286,7 +288,7 @@ impl Membrane {
                 self,
                 |_: &Vm, _: &Membrane| Ok(Value::UNDEFINED),
                 0,
-                &PropertyKey::from_utf8(""),
+                const { &PropertyKey::from_constant_string("") },
                 Some(realm),
                 None,
                 None,
@@ -319,7 +321,7 @@ impl Membrane {
                     Ok(Value::UNDEFINED)
                 },
                 1,
-                &PropertyKey::from_utf8(""),
+                const { &PropertyKey::from_constant_string("") },
                 Some(self.realm_of(direction)),
                 None,
                 None,

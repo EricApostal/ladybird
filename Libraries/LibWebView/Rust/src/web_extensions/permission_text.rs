@@ -155,52 +155,57 @@ enum Rank {
 // NB: webRequestBlocking is told with webRequest, as it only matters with it.
 const FEATURES: &[(&str, Rank, &str)] = &[
     (
-        "webRequestBlocking",
-        Rank::Sensitive,
-        "See, block, and change what websites load",
+        "activeTab",
+        Rank::Other,
+        "Read and change the current page when you use it",
     ),
-    ("webRequest", Rank::Sensitive, "See what websites load"),
-    (
-        "declarativeNetRequestWithHostAccess",
-        Rank::Sensitive,
-        "See, block, and change what websites load",
-    ),
+    ("alarms", Rank::Other, "Schedule tasks"),
+    ("bookmarks", Rank::Sensitive, "Read and change your bookmarks"),
+    ("browsingData", Rank::Sensitive, "Clear your browsing data"),
+    ("clipboardRead", Rank::Sensitive, "Read your clipboard"),
+    ("clipboardWrite", Rank::Other, "Write to your clipboard"),
+    ("contextMenus", Rank::Other, "Add menu items"),
+    ("cookies", Rank::Sensitive, "Read and change cookies"),
     ("declarativeNetRequest", Rank::Sensitive, "Block content on websites"),
     (
         "declarativeNetRequestFeedback",
         Rank::Sensitive,
         "See what websites load",
     ),
+    (
+        "declarativeNetRequestWithHostAccess",
+        Rank::Sensitive,
+        "See, block, and change what websites load",
+    ),
     ("dns", Rank::Sensitive, "Look up the addresses of websites"),
-    ("cookies", Rank::Sensitive, "Read and change cookies"),
-    ("scripting", Rank::Sensitive, "Run scripts on websites"),
-    ("tabs", Rank::Sensitive, "See your open tabs"),
-    ("webNavigation", Rank::Sensitive, "See the pages you visit"),
-    ("history", Rank::Sensitive, "Read and change your history"),
-    ("topSites", Rank::Sensitive, "See your most visited sites"),
-    ("sessions", Rank::Sensitive, "See and reopen recently closed tabs"),
-    ("bookmarks", Rank::Sensitive, "Read and change your bookmarks"),
     ("downloads", Rank::Sensitive, "Download files and manage your downloads"),
-    ("clipboardRead", Rank::Sensitive, "Read your clipboard"),
-    ("browsingData", Rank::Sensitive, "Clear your browsing data"),
+    ("history", Rank::Sensitive, "Read and change your history"),
+    ("identity", Rank::Other, "Ask you to sign in to accounts"),
+    ("idle", Rank::Other, "Know when you’re away"),
+    ("management", Rank::Sensitive, "Manage your other extensions"),
+    ("menus", Rank::Other, "Add menu items"),
+    (
+        "nativeMessaging",
+        Rank::Sensitive,
+        "Exchange messages with other programs on your computer",
+    ),
+    ("notifications", Rank::Other, "Show notifications"),
     ("privacy", Rank::Sensitive, "Change your privacy settings"),
     ("proxy", Rank::Sensitive, "Change how Ladybird connects to the internet"),
-    ("management", Rank::Sensitive, "Manage your other extensions"),
-    (
-        "activeTab",
-        Rank::Other,
-        "Read and change the current page when you use it",
-    ),
-    ("clipboardWrite", Rank::Other, "Write to your clipboard"),
-    ("notifications", Rank::Other, "Show notifications"),
-    ("contextMenus", Rank::Other, "Add menu items"),
-    ("menus", Rank::Other, "Add menu items"),
-    ("alarms", Rank::Other, "Schedule tasks"),
+    ("scripting", Rank::Sensitive, "Run scripts on websites"),
     ("search", Rank::Other, "Run web searches"),
-    ("idle", Rank::Other, "Know when you’re away"),
-    ("identity", Rank::Other, "Ask you to sign in to accounts"),
+    ("sessions", Rank::Sensitive, "See and reopen recently closed tabs"),
     ("storage", Rank::Other, "Save its own data"),
+    ("tabs", Rank::Sensitive, "See your open tabs"),
+    ("topSites", Rank::Sensitive, "See your most visited sites"),
     ("unlimitedStorage", Rank::Other, "Save unlimited data"),
+    ("webNavigation", Rank::Sensitive, "See the pages you visit"),
+    ("webRequest", Rank::Sensitive, "See what websites load"),
+    (
+        "webRequestBlocking",
+        Rank::Sensitive,
+        "See, block, and change what websites load",
+    ),
 ];
 
 // The kinds of data that an extension may share with its developer, by the words that tell the user of them, as
@@ -242,9 +247,8 @@ pub(crate) fn is_data_collection_permission(kind: &str, is_optional: bool) -> bo
 }
 
 // The permissions that the browser knows of, which let an extension do nothing that needs telling the user of.
-// NB: The browser starts no other program for an extension, so nativeMessaging lets it talk to none.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/permissions
-const SILENT_PERMISSIONS: &[&str] = &["publicSuffix", "nativeMessaging"];
+const SILENT_PERMISSIONS: &[&str] = &["publicSuffix"];
 
 const ALL_WEBSITES_LINE: &str = "Read and change every website you visit, including what you type";
 
@@ -664,9 +668,7 @@ mod tests {
 
     #[test]
     fn a_permission_that_grants_nothing_to_tell_has_no_line() {
-        let groups = describe_permissions(&manifest(&with_permissions(
-            r#""publicSuffix", "nativeMessaging", "dns""#,
-        )));
+        let groups = describe_permissions(&manifest(&with_permissions(r#""publicSuffix", "dns""#)));
         assert_eq!(
             groups,
             [PermissionGroup {
@@ -693,7 +695,7 @@ mod tests {
         );
         assert_eq!(
             lines_of(&new_groups, PermissionGroupKind::Sensitive),
-            ["See, block, and change what websites load", "See your open tabs"]
+            ["See your open tabs", "See, block, and change what websites load"]
         );
         assert!(lines_of(&new_groups, PermissionGroupKind::Other).is_empty());
         assert_eq!(

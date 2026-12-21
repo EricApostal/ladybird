@@ -28,7 +28,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::XML_NAMESPACE;
 use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::strings::{push_units, units_equal_ascii};
-use crate::html::presentational_hints::{attribute, equals_ignoring_case, has_attribute};
+use crate::html::presentational_hints::{attribute, has_attribute};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
@@ -356,7 +356,8 @@ fn has_block_level_display(element: Element<'_>) -> bool {
 
 fn is_hidden_until_found(element: Element<'_>) -> bool {
     element.node().class_id().is_a(NodeClassId::HTMLElement)
-        && attribute(element, "hidden").is_some_and(|hidden| equals_ignoring_case(hidden.units(), "until-found"))
+        && attribute(element, ak::fly_string_raw!("hidden"))
+            .is_some_and(|hidden| hidden.units().eq_ignore_ascii_case("until-found"))
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#search-invisible
@@ -388,7 +389,7 @@ fn is_search_invisible(element: Element<'_>) -> bool {
     }
 
     // 4. Is a select element whose multiple content attribute is absent.
-    local_name_is(element, "select") && !has_attribute(element, "multiple")
+    local_name_is(element, "select") && !has_attribute(element, ak::fly_string_raw!("multiple"))
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#non-searchable-subtree
@@ -400,7 +401,9 @@ fn is_part_of_a_non_searchable_subtree(text: Node<'_>) -> Option<Searchability> 
         if is_hidden_until_found(element) {
             is_revealable = true;
         }
-        if element.node().class_id() == NodeClassId::HTMLDetailsElement && !has_attribute(element, "open") {
+        if element.node().class_id() == NodeClassId::HTMLDetailsElement
+            && !has_attribute(element, ak::fly_string_raw!("open"))
+        {
             is_revealable = true;
         }
         if is_search_invisible(element) && !is_hidden_until_found(element) {
@@ -855,7 +858,7 @@ fn language(element: Element<'_>, document_language: &[u16]) -> Vec<u16> {
         let attribute_named_lang = |in_xml_namespace: bool| {
             current.attributes().iter().find(|attribute| {
                 let name = attribute.name();
-                units_equal_ascii(name.local_name().units(), "lang")
+                name.local_name().raw_identity() == ak::fly_string_raw!("lang")
                     && match in_xml_namespace {
                         true => name
                             .namespace()

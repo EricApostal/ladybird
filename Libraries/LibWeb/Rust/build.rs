@@ -2601,6 +2601,9 @@ enum ShellInterface {
 /// The classes whose prefixes lay out the elements whose objects libweb_rust defines.
 const ELEMENT_LAYOUT_CLASSES: [&str; 3] = ["Element", "HTMLElement", "MathMLElement"];
 
+/// The classes other than the layout classes that add no member to theirs, and from which shells derive.
+const MEMBERLESS_BASE_CLASSES: [&str; 1] = ["NavigableContainer"];
+
 fn collect_node_classes(
     classes: &serde_json::Map<String, serde_json::Value>,
     parent: Option<usize>,
@@ -2852,10 +2855,10 @@ fn generate_node_classes(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
 // that Rust has for the class, to forward to them (see ForwardedStep). CMakeLists.txt copies the headers to where
 // <LibWeb/Namespace/Class.h> finds them.
 //
-// A shell that derives from a layout class is one libweb_rust makes the elements of whole, with the vtable pointers
-// DOM/ElementObjects.cpp takes from a probe of the class. One that derives from another class of elements has the
-// payload of that class, which C++ constructs over the prefix libweb_rust made, see DOM::RustMadePrefix.
-// DOM/ElementObjects.cpp checks that each is one or the other.
+// A shell that derives from a layout class, or from a class that adds no member to one, is one libweb_rust makes the
+// elements of whole, with the vtable pointers DOM/ElementObjects.cpp takes from a probe of the class. One that derives
+// from another class of elements has the payload of that class, which C++ constructs over the prefix libweb_rust made,
+// see DOM::RustMadePrefix. DOM/ElementObjects.cpp checks that each is one or the other.
 fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), Box<dyn Error>> {
     for class in classes {
         let Some(interface) = class.shell else {
@@ -2873,7 +2876,11 @@ fn generate_element_shells(classes: &[NodeClass], out_dir: &Path) -> Result<(), 
             ShellInterface::Idl => "WEB_WRAPPABLE",
             ShellInterface::NonIdl => "WEB_NON_IDL_WRAPPABLE",
         };
-        let constructor_argument = if ELEMENT_LAYOUT_CLASSES.contains(&base.name.as_str()) {
+        let base_has_no_payload = ELEMENT_LAYOUT_CLASSES
+            .iter()
+            .chain(&MEMBERLESS_BASE_CLASSES)
+            .any(|name| *name == base.name);
+        let constructor_argument = if base_has_no_payload {
             "DOM::VtableProbe probe"
         } else {
             "DOM::RustMadePrefix prefix"
@@ -3079,6 +3086,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DocumentTypeCore".to_string(),
         "DocumentFragmentCore".to_string(),
         "DocumentCore".to_string(),
+        "DocumentLifecycleFlag".to_string(),
         "DocumentLoadingFlag".to_string(),
         "ElementCore".to_string(),
         "AttrCore".to_string(),
@@ -3112,7 +3120,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "ElementClassVtables".to_string(),
         "NodeClassFacts".to_string(),
         "ElementObjectHooks".to_string(),
-        "EventListenerList".to_string(),
         "EventCore".to_string(),
         "EventHooks".to_string(),
         "InsertionKind".to_string(),
@@ -3164,6 +3171,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::CustomElementRegistry>",
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
+        ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("EventCell", "Web::DOM::Event"),
         ("EventRef", "GC::Ref<Web::DOM::Event>"),
         ("EventTargetCell", "Web::DOM::EventTarget"),
@@ -3171,7 +3179,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("EventListenerCell", "Web::DOM::DOMEventListener"),
         ("EventListenerRef", "GC::Ref<Web::DOM::DOMEventListener>"),
         ("EventListenerMember", "GC::Member<Web::DOM::DOMEventListener>"),
-        ("IdlEventListenerCell", "Web::DOM::IDLEventListener"),
         ("MutationObserverCell", "Web::DOM::MutationObserver"),
         ("MutationObserverMember", "GC::Member<Web::DOM::MutationObserver>"),
         ("NullableEventTargetRef", "GC::Ptr<Web::DOM::EventTarget>"),
@@ -3194,6 +3201,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         ("NodeSlotId", "Compositing::RustFFI::NodeSlotId"),
         // NB: The snap areas a scroll container is snapped to, as the layout header declares them.
         ("FfiSnapAreaIdentity", "Web::Layout::RustFFI::FfiSnapAreaIdentity"),
+        // NB: The natural size of the document an embed or object element shows, as the layout header declares it.
+        ("FfiNaturalSize", "Web::Layout::RustFFI::FfiNaturalSize"),
         ("CppNodeFlags", "Web::DOM::CppNodeFlags"),
         ("QualifiedNameField", "Web::DOM::QualifiedName"),
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
@@ -3254,7 +3263,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     }
     expose_css_pixel_types_as_web_types(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; enum class ScrollIntoViewMode : uint8_t; }\nnamespace Web::Bindings { class RustInterfaceCell; enum class ScrollBehavior : uint8_t; enum class ScrollLogicalPosition : uint8_t; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; enum class ScrollIntoViewMode : uint8_t; }\nnamespace Web::Bindings { class RustInterfaceCell; enum class ScrollBehavior : uint8_t; enum class ScrollLogicalPosition : uint8_t; }\nnamespace Web::HTML { class CustomElementDefinition; class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiNaturalSize; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -3323,8 +3332,15 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/xpath.rs"),
             manifest_dir.join("src/html/accessibility_tree.rs"),
             manifest_dir.join("src/html/accessible_name.rs"),
-            manifest_dir.join("src/html/location.rs"),
             manifest_dir.join("src/html/named_properties.rs"),
+            manifest_dir.join("src/dom/document_load_event_delayer.rs"),
+            manifest_dir.join("src/html/navigable.rs"),
+            manifest_dir.join("src/html/navigable_container.rs"),
+            manifest_dir.join("src/html/embed.rs"),
+            manifest_dir.join("src/html/event_loop/task.rs"),
+            manifest_dir.join("src/html/object.rs"),
+            manifest_dir.join("src/html/iframe.rs"),
+            manifest_dir.join("src/html/lazy_loading_element.rs"),
             manifest_dir.join("src/html/aria_role.rs"),
             manifest_dir.join("src/html/directionality.rs"),
             manifest_dir.join("src/html/tokenized_features.rs"),
@@ -3351,6 +3367,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/focus.rs"),
             manifest_dir.join("src/html/form_controls.rs"),
             manifest_dir.join("src/svg/focus.rs"),
+            manifest_dir.join("src/svg/svg_fe_image_element.rs"),
+            manifest_dir.join("src/svg/svg_image_element.rs"),
             manifest_dir.join("src/svg/use_element.rs"),
             manifest_dir.join("src/svg/referrers.rs"),
             manifest_dir.join("src/html/form.rs"),
@@ -3368,10 +3386,12 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/marquee.rs"),
             manifest_dir.join("src/html/media.rs"),
             manifest_dir.join("src/html/media_data.rs"),
+            manifest_dir.join("src/html/media_statistics.rs"),
             manifest_dir.join("src/html/script.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
+            manifest_dir.join("src/html/canvas.rs"),
             manifest_dir.join("src/html/image.rs"),
             manifest_dir.join("src/html/image_provider.rs"),
             manifest_dir.join("src/html/link.rs"),
@@ -3562,8 +3582,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "FfiUtf16View".to_string(),
         "FfiQueryHandle".to_string(),
         "FfiMediaEnvironment".to_string(),
-        "FfiMediaFeatureValue".to_string(),
-        "FfiMediaFeatureValueKind".to_string(),
+        "MediaFeatureEnvironment".to_string(),
         "FfiSteadyViewport".to_string(),
         "ParseContext".to_string(),
     ];
@@ -4339,6 +4358,11 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .rename
         .insert("NodeRef".to_string(), "GC::Ref<Web::DOM::Node>".to_string());
+    layout_config.export.exclude.push("RawNodeRef".to_string());
+    layout_config
+        .export
+        .rename
+        .insert("RawNodeRef".to_string(), "Web::DOM::Node*".to_string());
     layout_config.export.exclude.push("NullableNodeRef".to_string());
     layout_config
         .export
@@ -4405,6 +4429,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/svg/filter.rs"),
             manifest_dir.join("src/svg/geometry.rs"),
             manifest_dir.join("src/svg/animation.rs"),
+            manifest_dir.join("src/dom/svg_geometry_element.rs"),
             manifest_dir.join("src/dom/svg_graphics_element.rs"),
             manifest_dir.join("src/svg/paint_servers.rs"),
             manifest_dir.join("src/svg/resources.rs"),

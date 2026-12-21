@@ -285,6 +285,8 @@ pub const INHERITED_BITS_TEXT_ALIGN_LAST_SHIFT: u32 = 26;
 pub const INHERITED_BITS_TEXT_ALIGN_LAST_WIDTH: u32 = 3;
 pub const INHERITED_BITS_HYPHENS_SHIFT: u32 = 29;
 pub const INHERITED_BITS_HYPHENS_WIDTH: u32 = 2;
+pub const INHERITED_BITS_TEXT_COMBINE_UPRIGHT_SHIFT: u32 = 31;
+pub const INHERITED_BITS_TEXT_COMBINE_UPRIGHT_WIDTH: u32 = 1;
 
 /// The keywords of few values of properties that do not inherit a style holds as bits in its
 /// root beside its own groups, in place of fields of its box group: each the code of its keyword
@@ -638,11 +640,22 @@ pub struct InheritedTextValues {
     pub text_box_edge: ComputedTextBoxEdge,
     pub text_underline_offset: ComputedTextUnderlineOffset,
     pub overflow_wrap: u8,
+    /// The text-autospace flags, see [`text_autospace`].
+    pub text_autospace: u8,
     pub block_ellipsis: ComputedStyleValueHandle,
     pub word_spacing_style_value: ComputedStyleValueHandle,
     pub letter_spacing_style_value: ComputedStyleValueHandle,
     pub orphans: u64,
     pub widows: u64,
+}
+
+/// The flags of a computed text-autospace value. No flags is no-autospace.
+/// https://drafts.csswg.org/css-text-4/#text-autospace-property
+pub mod text_autospace {
+    pub const IDEOGRAPH_ALPHA: u8 = 1 << 0;
+    pub const IDEOGRAPH_NUMERIC: u8 = 1 << 1;
+    pub const PUNCTUATION: u8 = 1 << 2;
+    pub const REPLACE: u8 = 1 << 3;
 }
 
 /// The animation and transition computed values. Each handle retains the
@@ -1002,12 +1015,18 @@ pub struct RetainedTextDecorationLineList {
     pub length: usize,
 }
 
+pub mod text_decoration_thickness_kind {
+    pub const AUTO: u8 = 0;
+    pub const FROM_FONT: u8 = 1;
+    pub const LENGTH_PERCENTAGE: u8 = 2;
+}
+
 /// Layout of the computed text-decoration and white-space-trim values.
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct TextResetValues {
     pub text_decoration_lines: RetainedTextDecorationLineList,
-    /// 0 = auto, 1 = from-font, 2 = length-percentage.
+    /// One of the `text_decoration_thickness_kind` values.
     pub text_decoration_thickness_kind: u8,
     pub text_decoration_thickness: ComputedStyleValueHandle,
     pub text_decoration_style: u8,
@@ -1249,10 +1268,13 @@ pub const SVG_PAINT_URL: u8 = 2;
 pub struct ComputedSvgPaint {
     /// One of `SVG_PAINT_NONE`, `SVG_PAINT_COLOR`, `SVG_PAINT_URL`.
     pub kind: u8,
-    pub url: ComputedStyleValueHandle,
     pub has_color: bool,
     pub color: StyleColor,
+    pub url: ComputedStyleValueHandle,
 }
+
+// The bytes and the color lead the handle so that they share its first eight bytes.
+const _: () = assert!(size_of::<ComputedSvgPaint>() == 24);
 
 /// One computed stroke-dasharray item: either a plain SVG number or a
 /// retained length-percentage value.
@@ -1274,21 +1296,23 @@ pub struct RetainedComputedSvgDashList {
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct InheritedSVGValues {
+    // NB: The pointer-sized fields lead, then the four-byte ones, then the bytes, so that the group packs without padding.
     pub fill: ComputedSvgPaint,
     pub stroke: ComputedSvgPaint,
     pub marker_start: ComputedStyleValueHandle,
     pub marker_mid: ComputedStyleValueHandle,
     pub marker_end: ComputedStyleValueHandle,
-    pub fill_rule: u8,
-    pub clip_rule: u8,
-    pub fill_opacity: f32,
-    pub stroke_opacity: f32,
-    pub stroke_linecap: u8,
-    pub stroke_linejoin: u8,
     pub stroke_dasharray: RetainedComputedSvgDashList,
     pub stroke_dashoffset: ComputedStyleValueHandle,
-    pub stroke_miterlimit: f64,
     pub stroke_width: ComputedStyleValueHandle,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    /// Held as the f32 its one reader, the stroke style, uses.
+    pub stroke_miterlimit: f32,
+    pub fill_rule: u8,
+    pub clip_rule: u8,
+    pub stroke_linecap: u8,
+    pub stroke_linejoin: u8,
     pub color_interpolation: u8,
     pub color_interpolation_filters: u8,
     pub paint_order: [u8; 3],
@@ -1299,6 +1323,8 @@ pub struct InheritedSVGValues {
     pub dominant_baseline: u8,
     pub shape_rendering: u8,
 }
+
+const _: () = assert!(size_of::<InheritedSVGValues>() == 136);
 
 // Registered indices of the style groups the computed-values view reads,
 // pinned to the C++ StyleGroupIndex enum by static_asserts in

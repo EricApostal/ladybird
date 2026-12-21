@@ -172,7 +172,7 @@ pub(crate) fn run_root_without_parent_fragments(
         unreachable!("a run creates its root's result");
     };
     RootLaidOutWithoutParentFragments {
-        result: layout.outcome,
+        result: layout.outcome.clone(),
         root_cells_left_by_run: layout.cells(),
     }
 }
@@ -576,7 +576,7 @@ pub(crate) fn place_child(
         && !is_anchor_candidate
         && fragments.can_place_directly(node, fragment_arrival.as_ref())
     {
-        let cells_for_abspos = cells_kept_for_contained_abspos(run, node, || geometry.cells);
+        let cells_for_abspos = cells_kept_for_contained_abspos(run, node, node_facts.data(), &geometry.cells);
         return Some(fragments.place_directly(
             pass,
             node,
@@ -594,7 +594,7 @@ pub(crate) fn place_child(
         run,
         fragments,
         node,
-        containing_block,
+        node_facts.data(),
         placement,
         geometry,
         facts_decided_by_parent,
@@ -613,7 +613,7 @@ fn place_child_slow(
     run: &FormattingContextRun,
     fragments: &fragment_tree::RunFragmentBuilder,
     node: Node,
-    containing_block: Node,
+    data: &NodeData,
     placement: run_state::BoxPlacement,
     mut geometry: fragment_tree::FragmentGeometry,
     facts_decided_by_parent: run_state::FactsDecidedByParent,
@@ -645,7 +645,7 @@ fn place_child_slow(
         &run.pass,
         node,
         placement,
-        cells_kept_for_contained_abspos(run, node, || geometry.cells),
+        cells_kept_for_contained_abspos(run, node, data, &geometry.cells),
     );
     let mut abspos_block_end = None;
     loop {
@@ -687,7 +687,7 @@ fn place_child_slow(
     let placed = fragments.build_fragment_for_placed_box(
         pass,
         node,
-        (!containing_block.is_invalid()).then_some(containing_block),
+        (!placement.containing_block.is_invalid()).then_some(placement.containing_block),
         geometry,
         facts_decided_by_parent,
         abspos_layout_inputs,
@@ -707,17 +707,20 @@ fn place_child_slow(
 fn cells_kept_for_contained_abspos(
     run: &FormattingContextRun,
     node: Node,
-    cells_in_run_frame: impl FnOnce() -> used_values::RootInputCells,
+    data: &NodeData,
+    cells_in_run_frame: &used_values::RootInputCells,
 ) -> Option<fragment_tree::CellsInFrame> {
-    let data = run.pass.node_data(node);
     let may_contain_abspos = node_facts::has_flag(data, NodeFlag::EstablishesAbsolutePositionContainingBlock)
         || node_facts::has_flag(data, NodeFlag::EstablishesFixedPositionContainingBlock)
         || data.parent.get().is_invalid()
         || run
             .fragments
             .is_some_and(|fragments| fragments.any_pending_abspos_contained_by(node));
-    may_contain_abspos.then(|| fragment_tree::CellsInFrame {
-        cells: cells_in_run_frame(),
+    if !may_contain_abspos {
+        return None;
+    }
+    Some(fragment_tree::CellsInFrame {
+        cells: *cells_in_run_frame,
         frame: run.pass.frame,
     })
 }
@@ -1438,11 +1441,27 @@ pub struct BorderData {
     pub width: CssPixels,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChildLayoutResult {
     pub automatic_content_block_size: CssPixels,
-    pub automatic_line_clamp_max_lines: Option<u32>,
     pub baselines: DerivedBaselines,
+    pub depends_on_percentage_block_size: bool,
+    /// Whether a descendant of the root resolves percentages against the block size of the root, or of a box that
+    /// passes it through to its children.
+    pub contents_depend_on_percentage_block_size: bool,
+    /// Boxed, as few runs find out any of it: the run cache keeps a result for every box it stores a run of. Holds
+    /// something only where it differs from ChildLayoutRareResult::NONE, so equal results compare equal: change it
+    /// through update_rare(). Visible to the formatting contexts only so they can build results with a struct update.
+    pub(super) rare: Option<Box<ChildLayoutRareResult>>,
+}
+
+const _: () = assert!(size_of::<ChildLayoutResult>() == 56);
+
+/// What only some runs find out of their root: tables, line clamps, aspect ratios, absolutely positioned boxes and
+/// orthogonal flows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildLayoutRareResult {
+    pub automatic_line_clamp_max_lines: Option<u32>,
     /// For a table wrapper, the inline size its table box gives it.
     pub table_wrapper_content_inline_size: Option<CssPixels>,
     pub table_box_in_wrapper_border_box_block_size: Option<CssPixels>,
@@ -1454,15 +1473,56 @@ pub(crate) struct ChildLayoutResult {
     /// For a flex or grid container with a preferred aspect ratio, the block size of the margin boxes of its in-flow
     /// children once they are placed, unless one of them is not an item.
     pub in_flow_children_margin_box_block_extent: Option<CssPixels>,
-    pub depends_on_percentage_block_size: bool,
-    /// Whether a descendant of the root resolves percentages against the block size of the root, or of a box that
-    /// passes it through to its children.
-    pub contents_depend_on_percentage_block_size: bool,
     /// For an absolutely positioned box, the used insets its run gave it.
     pub out_of_flow_root_used_insets: Option<run_state::UsedInsets>,
     /// For a box that establishes an orthogonal flow, its baselines along the horizontal axis of its parent's frame,
     /// from the left edge of its content box.
     pub orthogonal_flow_baselines: Option<DerivedBaselines>,
+}
+
+impl ChildLayoutRareResult {
+    pub(crate) const NONE: Self = Self {
+        automatic_line_clamp_max_lines: None,
+        table_wrapper_content_inline_size: None,
+        table_box_in_wrapper_border_box_block_size: None,
+        orthogonal_table_box_in_wrapper_border_box_inline_size: None,
+        content_block_size_for_aspect_ratio_minimum: None,
+        in_flow_children_margin_box_block_extent: None,
+        out_of_flow_root_used_insets: None,
+        orthogonal_flow_baselines: None,
+    };
+}
+
+impl ChildLayoutResult {
+    /// What only some runs find out of their root.
+    pub(crate) fn rare(&self) -> &ChildLayoutRareResult {
+        self.rare.as_deref().unwrap_or(&ChildLayoutRareResult::NONE)
+    }
+
+    /// Changes what only some runs find out of their root, allocating only where `update` leaves something.
+    pub(crate) fn update_rare(&mut self, update: impl FnOnce(&mut ChildLayoutRareResult)) {
+        match &mut self.rare {
+            Some(rare) => {
+                update(rare);
+                if **rare == ChildLayoutRareResult::NONE {
+                    self.rare = None;
+                }
+            }
+            None => {
+                let mut rare = ChildLayoutRareResult::NONE;
+                update(&mut rare);
+                if rare != ChildLayoutRareResult::NONE {
+                    self.rare = Some(Box::new(rare));
+                }
+            }
+        }
+    }
+
+    /// The result with what only some runs find out of their root changed by `update`.
+    pub(crate) fn with_rare(mut self, update: impl FnOnce(&mut ChildLayoutRareResult)) -> Self {
+        self.update_rare(update);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2445,7 +2505,7 @@ pub(crate) fn content_block_size_for_aspect_ratio_minimum(
         Some(FormattingContextType::Block) => Some(automatic_content_block_size),
         // NB: These report their own block size, so take the extent of their laid out children instead.
         Some(FormattingContextType::Flex | FormattingContextType::Grid) => {
-            result.in_flow_children_margin_box_block_extent
+            result.rare().in_flow_children_margin_box_block_extent
         }
         _ => None,
     }
@@ -2458,7 +2518,7 @@ fn finalize_block_level_root(
     body_result: &ChildLayoutResult,
 ) {
     let node = run.box_;
-    if let Some(inline_size) = body_result.table_wrapper_content_inline_size {
+    if let Some(inline_size) = body_result.rare().table_wrapper_content_inline_size {
         sized_root.cells.set_content_inline_size(inline_size);
     }
     let style = StyleValues::for_node(&run.pass, node);
@@ -2485,7 +2545,7 @@ fn finalize_float_root(
     input: &LayoutInput,
     body_result: &ChildLayoutResult,
 ) {
-    if let Some(inline_size) = body_result.table_wrapper_content_inline_size {
+    if let Some(inline_size) = body_result.rare().table_wrapper_content_inline_size {
         sized_root.cells.set_content_inline_size(inline_size);
     }
     run.sizing().resolve_used_block_size_if_treated_as_auto(
@@ -2509,7 +2569,8 @@ fn size_skipped_independent_root(
     match &input.participation {
         ParticipationInParentFormattingContext::Float { .. } => {
             let parent = parent_block.expect("a float requires an enclosing block formatting context");
-            let sized_float = block_formatting_context::ChildSizedHere::laid_out_in(child, cells);
+            let facts = parent.facts(child);
+            let sized_float = block_formatting_context::ChildSizedHere::laid_out_in(&facts, cells);
             parent.resolve_float_root_block_size_in_parent(sized_float, input);
             parent.resolve_used_block_size_if_treated_as_auto(
                 sized_float,
@@ -3056,8 +3117,8 @@ fn lay_out_run_root_and_contents<'pass>(
     // NB: The content block size of a box that establishes an orthogonal flow is its inline size in its own frame,
     //     which is the size transferred through its ratio rather than its content's, so the content is measured.
     if containment_facts.has_preferred_aspect_ratio() && !parent_frame.is_orthogonal_to(own_frame) {
-        result.content_block_size_for_aspect_ratio_minimum =
-            content_block_size_for_aspect_ratio_minimum(&run.pass, run.box_, &result);
+        let minimum = content_block_size_for_aspect_ratio_minimum(&run.pass, run.box_, &result);
+        result.update_rare(|rare| rare.content_block_size_for_aspect_ratio_minimum = minimum);
     }
 
     match &input.participation {
@@ -3080,10 +3141,13 @@ fn lay_out_run_root_and_contents<'pass>(
                 abspos_inputs,
                 Some(abspos_engine::InsideLayoutBlockSizes {
                     automatic_content_block_size: result.automatic_content_block_size,
-                    content_block_size_for_aspect_ratio_minimum: result.content_block_size_for_aspect_ratio_minimum,
+                    content_block_size_for_aspect_ratio_minimum: result
+                        .rare()
+                        .content_block_size_for_aspect_ratio_minimum,
                 }),
             );
-            result.out_of_flow_root_used_insets = Some(out_of_flow_sizing.used_insets.get());
+            let used_insets = out_of_flow_sizing.used_insets.get();
+            result.update_rare(|rare| rare.out_of_flow_root_used_insets = Some(used_insets));
         }
         ParticipationInParentFormattingContext::Item => {
             if let Some(block_size) = content_block_size_adopted_after_run(input, result.automatic_content_block_size) {
@@ -3107,7 +3171,7 @@ fn lay_out_run_root_and_contents<'pass>(
                 input.containing_block_constraints,
             ),
             input.containing_block_constraints,
-            result.content_block_size_for_aspect_ratio_minimum,
+            result.rare().content_block_size_for_aspect_ratio_minimum,
         );
     }
     let is_column =
@@ -3160,12 +3224,13 @@ fn lay_out_run_root_and_contents<'pass>(
             ..baselines_in_own_frame
         };
         if parent_frame.is_orthogonal_to(own_frame) {
-            result.orthogonal_flow_baselines = orthogonal_flow_baselines(
+            let baselines = orthogonal_flow_baselines(
                 shifted_baselines,
                 root_in_own_frame_left_by_run.content_block_size,
                 parent_frame,
                 own_frame,
             );
+            result.update_rare(|rare| rare.orthogonal_flow_baselines = baselines);
         } else {
             result.baselines = shifted_baselines;
         }
@@ -3298,13 +3363,16 @@ fn result_of_empty_root(
     root_cells: used_values::RootInputCells,
 ) -> ChildLayoutResult {
     match fc_type {
-        FormattingContextType::Flex => ChildLayoutResult {
-            automatic_content_block_size: root_cells.content_block_size,
-            in_flow_children_margin_box_block_extent: NodeFacts::new(pass, box_)
+        FormattingContextType::Flex => {
+            let extent = NodeFacts::new(pass, box_)
                 .has_preferred_aspect_ratio()
-                .then_some(CssPixels::default()),
-            ..ChildLayoutResult::default()
-        },
+                .then_some(CssPixels::default());
+            ChildLayoutResult {
+                automatic_content_block_size: root_cells.content_block_size,
+                ..ChildLayoutResult::default()
+            }
+            .with_rare(|rare| rare.in_flow_children_margin_box_block_extent = extent)
+        }
         _ => ChildLayoutResult::default(),
     }
 }
@@ -3459,28 +3527,32 @@ fn result_in_parent_frame(
         // content-based size is used as input to the inline-axis min-content size and max-content size of the
         // parent.
         let content_inline_size = root_in_own_frame.content_inline_size;
-        result.orthogonal_flow_baselines = orthogonal_flow_baselines(
+        let baselines = orthogonal_flow_baselines(
             result.baselines,
             root_in_own_frame.content_block_size,
             parent_frame,
             own_frame,
         );
-        // NB: The wrapper's content inline size in its own frame is the border box inline size of its table box.
-        let table_box_border_box_inline_size = result.table_wrapper_content_inline_size;
-        // NB: The inline size of a table wrapper in its parent's frame is the block size of its content in its own
-        //     frame.
-        if result.table_wrapper_content_inline_size.is_some() {
-            result.table_wrapper_content_inline_size = Some(result.automatic_content_block_size);
-        }
+        let automatic_content_block_size = result.automatic_content_block_size;
+        result.update_rare(|rare| {
+            rare.orthogonal_flow_baselines = baselines;
+            // NB: The wrapper's content inline size in its own frame is the border box inline size of its table box.
+            let table_box_border_box_inline_size = rare.table_wrapper_content_inline_size;
+            // NB: The inline size of a table wrapper in its parent's frame is the block size of its content in its
+            //     own frame.
+            if rare.table_wrapper_content_inline_size.is_some() {
+                rare.table_wrapper_content_inline_size = Some(automatic_content_block_size);
+            }
+            rare.content_block_size_for_aspect_ratio_minimum = None;
+            // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
+            if rare.table_box_in_wrapper_border_box_block_size.is_some() {
+                rare.orthogonal_table_box_in_wrapper_border_box_inline_size =
+                    rare.table_box_in_wrapper_border_box_block_size;
+                rare.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
+            }
+        });
         result.automatic_content_block_size = content_inline_size;
         result.baselines = DerivedBaselines::default();
-        result.content_block_size_for_aspect_ratio_minimum = None;
-        // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
-        if result.table_box_in_wrapper_border_box_block_size.is_some() {
-            result.orthogonal_table_box_in_wrapper_border_box_inline_size =
-                result.table_box_in_wrapper_border_box_block_size;
-            result.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
-        }
     }
     result
 }
@@ -3665,14 +3737,14 @@ impl ChildLayout {
 
     /// For a child that establishes an orthogonal flow, its baselines along the horizontal axis of the parent's frame.
     pub(crate) fn orthogonal_flow_baselines(&self) -> Option<DerivedBaselines> {
-        self.result()?.orthogonal_flow_baselines
+        self.result()?.rare().orthogonal_flow_baselines
     }
 
     /// For an absolutely positioned child, the used values of its inset properties.
     pub(crate) fn out_of_flow_root_used_insets(&self) -> Option<run_state::UsedInsets> {
         match self {
             Self::SizedInParentRun { skipped, .. } => skipped.out_of_flow_root_used_insets,
-            Self::Laid(layout) => layout.outcome.out_of_flow_root_used_insets,
+            Self::Laid(layout) => layout.outcome.rare().out_of_flow_root_used_insets,
         }
     }
 
@@ -3970,15 +4042,11 @@ impl ChildRunsLaidOutAhead {
             &run.pass,
             jobs,
             |(_, job)| job.child(),
-            |pass, (index, job)| (index, lay_out_child_run_job(pass, job)),
+            |pass, (index, job)| (index, lay_out_child_run_job_noting_its_host_findings(pass, job)),
         ) {
             Ok(tasks) => {
-                for parallel_layout::ForkedTask {
-                    result: (index, layout),
-                    host_findings,
-                } in tasks
-                {
-                    laid_out.keep(index, LaidOutChildRun { layout, host_findings });
+                for (index, child) in tasks {
+                    laid_out.keep(index, child);
                 }
             }
             Err(jobs) => {
@@ -4159,7 +4227,7 @@ pub(crate) fn lay_out_measurement_root_for_its_result(
 pub(crate) fn lay_out_shape_for_its_result(pass: LayoutPass<'_>, shape: ChildRunShape) -> ChildLayoutResult {
     let mut layout = layout(pass, &RunRequest::of_shape(shape), RunSideInputs::default());
     pass.receive_residue(layout.take_residue());
-    layout.outcome
+    layout.outcome.clone()
 }
 
 // NB: An item that establishes an orthogonal flow sizes itself along its container's block axis, so its run owns its
@@ -4761,7 +4829,7 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         &run.pass,
         root,
         placement,
-        cells_kept_for_contained_abspos(run, root, || root_geometry.cells),
+        cells_kept_for_contained_abspos(run, root, pass.node_data(root), &root_geometry.cells),
     );
     fragments.build_fragment_for_placed_box(
         pass,
@@ -4870,11 +4938,11 @@ mod baseline_tests {
     }
 }
 
-/// Whether `node` is the box of an outermost svg element, one that no SVG box contains.
+/// Whether `node` is the box of an outermost svg element, one that no SVG content contains.
 pub(super) fn is_outermost_svg_box(pass: &LayoutPass<'_>, node: Node) -> bool {
     if pass.node_data(node).kind.get() != NodeKind::SVGSVGBox {
         return false;
     }
     let parent = pass.parent(node);
-    parent.is_invalid() || !crate::painting::style_queries::kind_is_svg_element_box(pass.node_data(parent).kind.get())
+    parent.is_invalid() || !crate::painting::style_queries::kind_nests_svg_element(pass.node_data(parent).kind.get())
 }

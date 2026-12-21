@@ -7,6 +7,7 @@
 #include <AK/Format.h>
 #include <AK/JsonArray.h>
 #include <AK/NumericLimits.h>
+#include <AK/StringBuilder.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/MimeData.h>
@@ -554,8 +555,15 @@ ExtensionAPIAnswer Extension::handle_api_request(Web::HTML::CrossProcessId docum
     ByteString system_languages;
     if (namespace_name == "i18n"sv && Application::web_content_options().is_test_mode == IsTestMode::No)
         system_languages = ByteString::join(',', Application::the().platform_preferred_languages());
+    StringBuilder native_messaging_directories;
+    if (namespace_name == "runtime"sv && function_name == "connectNative"sv) {
+        for (auto const& directory : Application::the().native_messaging_host_directories()) {
+            native_messaging_directories.append(directory);
+            native_messaging_directories.append('\0');
+        }
+    }
     ExtensionAPIAnswer answer { ExtensionAPIAnswer::Kind::Error, {} };
-    FFI::web_extensions_extension_handle_api_request(m_extension, document_id.namespace_id, document_id.local_id, requester == APIRequester::ContentScript, bytes_of(namespace_name), bytes_of(function_name), bytes_of(arguments_json), user_settings.has_value() ? &*user_settings : nullptr, bytes_of(system_languages), &answer, [](void* context, FFI::FfiAnswerKind kind, u64 port_id, FFI::FfiBytes string) {
+    FFI::web_extensions_extension_handle_api_request(m_extension, document_id.namespace_id, document_id.local_id, requester == APIRequester::ContentScript, bytes_of(namespace_name), bytes_of(function_name), bytes_of(arguments_json), user_settings.has_value() ? &*user_settings : nullptr, bytes_of(system_languages), bytes_of(native_messaging_directories.string_view()), &answer, [](void* context, FFI::FfiAnswerKind kind, u64 port_id, FFI::FfiBytes string) {
         auto& answer = *static_cast<ExtensionAPIAnswer*>(context);
         switch (kind) {
         case FFI::FfiAnswerKind::Result:
@@ -593,6 +601,9 @@ ExtensionAPIAnswer Extension::handle_api_request(Web::HTML::CrossProcessId docum
             break;
         case FFI::FfiAnswerKind::RemovePermissions:
             answer.kind = ExtensionAPIAnswer::Kind::RemovePermissions;
+            break;
+        case FFI::FfiAnswerKind::ConnectNative:
+            answer.kind = ExtensionAPIAnswer::Kind::ConnectNative;
             break;
         }
         answer.port_id = port_id;
@@ -1027,6 +1038,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
     };
     auto request_headers = headers_of(request.request_headers);
     auto response_headers = headers_of(request.response_headers);
+    auto challenge_headers = headers_of(request.challenge_headers.value_or({}));
     Vector<FFI::FfiBytes> request_body_form_data;
     if (request.request_body.has_value() && request.request_body->form_data.has_value()) {
         request_body_form_data.ensure_capacity(request.request_body->form_data->size());
@@ -1050,6 +1062,9 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .ip = bytes_of(request.ip),
         .response_headers = response_headers.data(),
         .response_header_count = response_headers.size(),
+        .has_challenge_headers = request.challenge_headers.has_value(),
+        .challenge_headers = challenge_headers.data(),
+        .challenge_header_count = challenge_headers.size(),
         .from_cache = request.from_cache,
         .tab_id = request.tab_id.has_value() ? static_cast<i64>(*request.tab_id) : -1,
         .window_id = window_id.has_value() ? static_cast<i64>(*window_id) : -1,
@@ -1195,6 +1210,19 @@ ExtensionBlockingResponse Extension::parse_blocking_response(StringView json, St
     return move(context.response);
 }
 
+static FFI::FfiSharedScreen ffi_shared_screen(Optional<ScreenCapture::SurfaceKind> kind)
+{
+    if (!kind.has_value())
+        return FFI::FfiSharedScreen::None;
+    switch (*kind) {
+    case ScreenCapture::SurfaceKind::Monitor:
+        return FFI::FfiSharedScreen::Screen;
+    case ScreenCapture::SurfaceKind::Window:
+        return FFI::FfiSharedScreen::Window;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static FFI::FfiTab ffi_tab_of(ExtensionTab const& tab)
 {
     return {
@@ -1206,8 +1234,9 @@ static FFI::FfiTab ffi_tab_of(ExtensionTab const& tab)
         .pinned = tab.pinned,
         .audible = tab.audible,
         .muted = tab.muted,
-        .camera = tab.camera,
-        .microphone = tab.microphone,
+        .camera = tab.sharing_state.camera,
+        .microphone = tab.sharing_state.microphone,
+        .screen = ffi_shared_screen(tab.sharing_state.screen),
         .loading = tab.loading,
         .zoom = tab.zoom,
         .default_zoom = tab.default_zoom,

@@ -48,7 +48,6 @@ GC_UNTRACED_CAPTURE(Web::Fetch::Engine::FetchLoad);
 GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::Fetch::Engine::WholeBodyTransport);
 GC_UNTRACED_CAPTURE(Gfx::Typeface);
 GC_UNTRACED_CAPTURE(HTTP::HeaderList);
-GC_UNTRACED_CAPTURE(HTTP::MemoryCache);
 GC_UNTRACED_CAPTURE(URL::URL);
 GC_UNTRACED_CAPTURE(URL::Origin);
 
@@ -257,7 +256,6 @@ class VisualViewport;
 enum class FontFeatureValueType : u8;
 enum class Keyword : u16;
 enum class LayoutTreeRebuildRoot : u8;
-enum class MediaFeatureID : u8;
 enum class PropertyID : u16;
 enum class ValueType : u8;
 
@@ -331,7 +329,7 @@ using StyleValueVector = Vector<ValueComparingNonnullRefPtr<StyleValue const>>;
 namespace Web::CSS::Parser::ValueParserFFI {
 
 struct DeclarationBlock;
-struct FfiMediaFeatureValue;
+struct MediaFeatureEnvironment;
 
 }
 
@@ -377,7 +375,6 @@ class Event;
 class EventHandler;
 class EventTarget;
 class HTMLCollection;
-class IDLEventListener;
 class MutationObserver;
 class NamedNodeMap;
 class Node;
@@ -474,12 +471,6 @@ namespace Web::FileAPI {
 class Blob;
 class File;
 class FileList;
-
-}
-
-namespace Web::Gamepad {
-
-class NavigatorGamepadPartial;
 
 }
 
@@ -615,7 +606,6 @@ class NavigableContainer;
 class Navigation;
 struct NavigationAPIMethodTracker;
 class NavigationObserver;
-class Navigator;
 class OffscreenCanvas;
 class RemoteNavigable;
 class RemoteWindow;

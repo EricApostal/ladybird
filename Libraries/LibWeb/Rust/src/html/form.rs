@@ -65,7 +65,6 @@ use crate::dom::slots::NodeListField;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
-use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
 use crate::html::constraint_validation::is_candidate_for_constraint_validation;
 use crate::html::constraint_validation::satisfies_its_constraints;
@@ -82,23 +81,15 @@ use crate::html::form_owner::reset_form_owner;
 use crate::html::form_submission;
 use crate::html::html_element;
 use crate::html::input_state;
+use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
 use crate::html::text_control;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The user navigation involvement "activation", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-activation
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_ACTIVATION: u8 = 1;
-
-/// The user navigation involvement "none", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-none
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_NONE: u8 = 2;
 
 /// The states of the method attribute, as FormControlInfrastructure.h numbers them.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-method
@@ -336,7 +327,7 @@ pub(crate) fn attribute_change_steps(
     _value_changed: bool,
 ) {
     if name.namespace().is_none()
-        && units_equal_ascii(name.local_name().units(), "rel")
+        && name.local_name().raw_identity() == ak::fly_string_raw!("rel")
         && let Some(list) = form_core(form).rel_list.get()
     {
         hooks::dom_token_list_attribute_changed(main_thread, list);
@@ -366,7 +357,7 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
     }
 
     // 2. Submit the form element from the form element itself with userInvolvement set to "activation".
-    submit_form(main_thread, form, form, false, USER_NAVIGATION_INVOLVEMENT_ACTIVATION);
+    submit_form(main_thread, form, form, false, UserNavigationInvolvement::Activation);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
@@ -410,18 +401,17 @@ pub(crate) fn blocks_implicit_submission(type_state: u8) -> bool {
     )
 }
 
-/// The user navigation involvement of `event`, as HTML::UserNavigationInvolvement numbers it.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#event-uni
-pub(crate) fn user_navigation_involvement(event: EventRef) -> u8 {
+pub(crate) fn user_navigation_involvement(event: EventRef) -> UserNavigationInvolvement {
     // For convenience at certain call sites, the user navigation involvement for an Event event is defined as follows:
     // 1. Assert: this algorithm is being called as part of an activation behavior definition.
     // 2. Assert: event's type is "click".
     // 3. If event's isTrusted is initialized to true, then return "activation".
     // 4. Return "none".
     if event.is_trusted() {
-        USER_NAVIGATION_INVOLVEMENT_ACTIVATION
+        UserNavigationInvolvement::Activation
     } else {
-        USER_NAVIGATION_INVOLVEMENT_NONE
+        UserNavigationInvolvement::None
     }
 }
 
@@ -433,13 +423,14 @@ fn no_validate_state(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     }
 
     // ..., and the element's formnovalidate attribute is present, ...
-    if has_attribute(as_element(main_thread, element), "formnovalidate") {
+    if has_attribute(as_element(main_thread, element), ak::fly_string_raw!("formnovalidate")) {
         return true;
     }
 
     // ... or if the element's form owner's novalidate attribute is present, ...
     // ... and false otherwise.
-    form_owner(element).is_some_and(|form| has_attribute(as_element(main_thread, form), "novalidate"))
+    form_owner(element)
+        .is_some_and(|form| has_attribute(as_element(main_thread, form), ak::fly_string_raw!("novalidate")))
 }
 
 /// The value of the attribute of `element` whose qualified name is `name`, where `element` is a submit button that has
@@ -447,7 +438,7 @@ fn no_validate_state(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
 fn submit_button_override<'a>(
     main_thread: &'a MainThread<'_>,
     element: NodeRef,
-    name: &str,
+    name: usize,
 ) -> Option<&'a StringField> {
     if !is_submit_button(main_thread, element) {
         return None;
@@ -461,11 +452,12 @@ fn action_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> a
     // and has such an attribute, or the value of its form owner's action attribute, if it has one, or else the empty
     // string.
     if is_submit_button(main_thread, element)
-        && let Some(action) = attribute_in_no_namespace(as_element(main_thread, element), "formaction")
+        && let Some(action) =
+            attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("formaction"))
     {
         return action.to_utf16_string();
     }
-    attribute_in_no_namespace(as_element(main_thread, form), "action")
+    attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .map(StringField::to_utf16_string)
         .unwrap_or_default()
 }
@@ -474,13 +466,13 @@ fn action_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> a
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-method-2
 fn method_attribute_to_method_state(method: &StringField) -> u8 {
     let method = method.units();
-    if equals_ignoring_case(method, "get") {
+    if method.eq_ignore_ascii_case("get") {
         return FORM_METHOD_GET;
     }
-    if equals_ignoring_case(method, "post") {
+    if method.eq_ignore_ascii_case("post") {
         return FORM_METHOD_POST;
     }
-    if equals_ignoring_case(method, "dialog") {
+    if method.eq_ignore_ascii_case("dialog") {
         return FORM_METHOD_DIALOG;
     }
     // The method attribute's invalid value default and missing value default are both the GET state.
@@ -493,10 +485,10 @@ fn method_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> u
     // state; otherwise, it is the form owner's method attribute's state.
     // NB: formmethod is the same as method, except that it has no missing value default, which is why its state is
     //     only taken where it is present.
-    if let Some(method) = submit_button_override(main_thread, element, "formmethod") {
+    if let Some(method) = submit_button_override(main_thread, element, ak::fly_string_raw!("formmethod")) {
         return method_attribute_to_method_state(method);
     }
-    crate::html::presentational_hints::attribute(as_element(main_thread, form), "method")
+    crate::html::presentational_hints::attribute(as_element(main_thread, form), ak::fly_string_raw!("method"))
         .map_or(FORM_METHOD_GET, method_attribute_to_method_state)
 }
 
@@ -504,13 +496,13 @@ fn method_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> u
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-enctype-2
 fn encoding_type_attribute_to_encoding_type_state(encoding_type: &StringField) -> u8 {
     let encoding_type = encoding_type.units();
-    if equals_ignoring_case(encoding_type, "application/x-www-form-urlencoded") {
+    if encoding_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return FORM_ENCTYPE_URLENCODED;
     }
-    if equals_ignoring_case(encoding_type, "multipart/form-data") {
+    if encoding_type.eq_ignore_ascii_case("multipart/form-data") {
         return FORM_ENCTYPE_FORM_DATA;
     }
-    if equals_ignoring_case(encoding_type, "text/plain") {
+    if encoding_type.eq_ignore_ascii_case("text/plain") {
         return FORM_ENCTYPE_TEXT_PLAIN;
     }
     // The enctype attribute's invalid value default and missing value default are both the
@@ -524,10 +516,10 @@ fn encoding_type_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRe
     // attribute's state; otherwise, it is the form owner's enctype attribute's state.
     // NB: formenctype is the same as enctype, except that it has no missing value default, which is why its state is
     //     only taken where it is present.
-    if let Some(encoding_type) = submit_button_override(main_thread, element, "formenctype") {
+    if let Some(encoding_type) = submit_button_override(main_thread, element, ak::fly_string_raw!("formenctype")) {
         return encoding_type_attribute_to_encoding_type_state(encoding_type);
     }
-    crate::html::presentational_hints::attribute(as_element(main_thread, form), "enctype")
+    crate::html::presentational_hints::attribute(as_element(main_thread, form), ak::fly_string_raw!("enctype"))
         .map_or(FORM_ENCTYPE_URLENCODED, encoding_type_attribute_to_encoding_type_state)
 }
 
@@ -539,7 +531,7 @@ pub(crate) fn submit_form(
     form: NodeRef,
     submitter: NodeRef,
     from_submit_binding: bool,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If form cannot navigate, then return.
     if cannot_navigate(main_thread, form) {
@@ -725,7 +717,7 @@ pub(crate) fn reset_form(main_thread: &mut MainThread<'_>, form: NodeRef) {
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit
 pub(crate) fn submit(main_thread: &mut MainThread<'_>, form: NodeRef) {
     // The submit() method steps are to submit this from this, with submitted from submit() method set to true.
-    submit_form(main_thread, form, form, true, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, form, true, UserNavigationInvolvement::None);
 }
 
 /// Why requestSubmit() threw.
@@ -762,7 +754,7 @@ pub(crate) fn request_submit(
     };
 
     // 3. Submit this form element, from submitter.
-    submit_form(main_thread, form, submitter, false, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, submitter, false, UserNavigationInvolvement::None);
     Ok(())
 }
 
@@ -936,7 +928,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     // The action IDL attribute must reflect the content attribute of the same name, except that on getting, when the
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
-    let action = attribute_in_no_namespace(as_element(main_thread, form), "action")
+    let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .filter(|action| !action.is_empty())
         .map(StringField::to_utf16_string);
     let Some(action) = action else {
@@ -947,7 +939,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
 pub(crate) fn set_action(main_thread: &mut MainThread<'_>, form: NodeRef, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8("action");
+    let local_name = ak::fly_string!("action");
     set_an_attribute_value(main_thread, form, local_name.raw_identity(), value, 0, 0);
 }
 
@@ -956,9 +948,12 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     // The formAction IDL attribute must reflect the formaction content attribute, except that on getting, when the
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
-    let form_action = crate::html::presentational_hints::attribute(as_element(main_thread, element), "formaction")
-        .filter(|form_action| !form_action.is_empty())
-        .map(StringField::to_utf16_string);
+    let form_action = crate::html::presentational_hints::attribute(
+        as_element(main_thread, element),
+        ak::fly_string_raw!("formaction"),
+    )
+    .filter(|form_action| !form_action.is_empty())
+    .map(StringField::to_utf16_string);
     let Some(form_action) = form_action else {
         return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
     };
@@ -967,13 +962,13 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
 pub(crate) fn set_form_action(main_thread: &mut MainThread<'_>, element: NodeRef, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8("formaction");
+    let local_name = ak::fly_string!("formaction");
     set_an_attribute_value(main_thread, element, local_name.raw_identity(), value, 0, 0);
 }
 
 /// The value of the name attribute of `element`, which Element::name() caches in C++.
 pub(super) fn name_attribute<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a StringField> {
-    attribute_in_no_namespace(as_element(main_thread, element), "name")
+    attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("name"))
 }
 
 /// Whether `element` has an id attribute or a name attribute equal to `name`.

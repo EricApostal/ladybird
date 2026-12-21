@@ -137,7 +137,6 @@ set(SOURCES
     DOM/Event.cpp
     DOM/EventDispatcher.cpp
     DOM/EventTarget.cpp
-    DOM/IDLEventListener.cpp
     DOM/MutationObserver.cpp
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
@@ -175,7 +174,6 @@ set(SOURCES
     Fetch/Fetching/ClientContextSnapshots.cpp
     Fetch/Fetching/FetchEventSink.cpp
     Fetch/FetchMethod.cpp
-    Fetch/Headers.cpp
     Fetch/Infrastructure/FetchAlgorithms.cpp
     Fetch/Infrastructure/FetchController.cpp
     Fetch/Infrastructure/FetchControllerRegistry.cpp
@@ -245,7 +243,6 @@ set(SOURCES
     HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
-    HTML/HTMLFrameElement.cpp
     HTML/HTMLHtmlElement.cpp
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
@@ -364,17 +361,25 @@ set(SOURCES
     MathML/MathMLElement.cpp
     MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
+    MediaClient/RemoteAudioEncoder.cpp
+    MediaClient/RemoteLiveAudioSource.cpp
+    MediaClient/RemoteLivePictureSource.cpp
     MediaClient/RemoteLiveSource.cpp
     MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
+    MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
+    MediaCapture/AudioTrackSource.cpp
+    MediaCapture/BlackVideoSource.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
+    MediaCapture/DisplayCaptureVideoSource.cpp
     MediaCapture/EncodedVideoSource.cpp
     MediaCapture/MediaDeviceInfo.cpp
     MediaCapture/MediaDevices.cpp
     MediaCapture/MediaStream.cpp
     MediaCapture/MediaStreamTrack.cpp
+    MediaCapture/ScreenCaptureStream.cpp
     MediaCapture/TrackMedia.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
@@ -424,12 +429,9 @@ set(SOURCES
     Streams/ReadableStream.cpp
     SVG/SVGDecodedImageData.cpp
     SVG/SVGElement.cpp
-    SVG/SVGFEImageElement.cpp
     SVG/SVGGeometryElement.cpp
     SVG/SVGGraphicsElement.cpp
-    SVG/SVGImageElement.cpp
     SVG/SVGLength.cpp
-    SVG/SVGLengthValue.cpp
     SVG/SVGResourceDocument.cpp
     SVG/SVGTextContentElement.cpp
     SVG/SVGTextPositioningElement.cpp
@@ -484,7 +486,6 @@ set(SOURCES
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp
     WebRTC/RTCPeerConnection.cpp
-    WebRTC/RTCRtpCapabilities.cpp
     WebRTC/RTCRtpReceiver.cpp
     WebRTC/RTCRtpScriptTransform.cpp
     WebRTC/RTCRtpScriptTransformer.cpp
@@ -513,7 +514,6 @@ set(GENERATED_SOURCES
     CSS/Enums.cpp
     CSS/GeneratedCSSNumericFactoryMethods.idl
     CSS/Keyword.cpp
-    CSS/MediaFeatureID.h
     CSS/PropertyID.cpp
     CSS/PseudoClass.h
     CSS/PseudoElement.cpp
@@ -600,7 +600,9 @@ generate_rust_ffi_headers(
     FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
     FFI_HEADERS
         HTMLTokenizerRustFFI.h
+        Fetch/RustFFI.h
         MediaClient/RustFFI.h
+        MediaCapture/ScreenCaptureRustFFI.h
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h
@@ -631,13 +633,16 @@ generate_rust_ffi_headers(
         HTML/HTMLDialogElement.h
         HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
+        HTML/HTMLEmbedElement.h
         HTML/HTMLFieldSetElement.h
         HTML/HTMLFontElement.h
         HTML/HTMLFormElement.h
+        HTML/HTMLFrameElement.h
         HTML/HTMLFrameSetElement.h
         HTML/HTMLHRElement.h
         HTML/HTMLHeadElement.h
         HTML/HTMLHeadingElement.h
+        HTML/HTMLIFrameElement.h
         HTML/HTMLLIElement.h
         HTML/HTMLLabelElement.h
         HTML/HTMLLegendElement.h
@@ -648,6 +653,7 @@ generate_rust_ffi_headers(
         HTML/HTMLMeterElement.h
         HTML/HTMLModElement.h
         HTML/HTMLOListElement.h
+        HTML/HTMLObjectElement.h
         HTML/HTMLOptGroupElement.h
         HTML/HTMLOptionElement.h
         HTML/HTMLOutputElement.h
@@ -703,6 +709,7 @@ generate_rust_ffi_headers(
         SVG/SVGFEFuncGElement.h
         SVG/SVGFEFuncRElement.h
         SVG/SVGFEGaussianBlurElement.h
+        SVG/SVGFEImageElement.h
         SVG/SVGFEMergeElement.h
         SVG/SVGFEMergeNodeElement.h
         SVG/SVGFEMorphologyElement.h
@@ -714,6 +721,7 @@ generate_rust_ffi_headers(
         SVG/SVGFilterElement.h
         SVG/SVGForeignObjectElement.h
         SVG/SVGGElement.h
+        SVG/SVGImageElement.h
         SVG/SVGLinearGradientElement.h
         SVG/SVGLineElement.h
         SVG/SVGMarkerElement.h

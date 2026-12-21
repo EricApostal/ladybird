@@ -14,10 +14,11 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
+    SYMBOL_SPECIES_GETTER, call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
 use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -38,10 +39,9 @@ use crate::runtime::set::Set;
 use crate::runtime::set_iterator::set_iteration_is_unobservable;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 
-/// The getter of Array[@@species], which has_intrinsic_symbol_species_getter() looks for.
-static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(ArrayConstructor::symbol_species_getter);
-
 pub(crate) static IS_ARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::is_array);
+/// %Array.of%, whose calls on the Array constructor JIT code makes as array literals.
+pub(crate) static OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::of);
 
 // OPTIMIZATION: Without a mapper, unobservable collection iteration can copy storage directly.
 fn array_from_array_set_or_map(
@@ -112,13 +112,13 @@ impl ArrayConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Array.as_string().clone()),
+                Some(NAMES.Array.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 23.1.2.4 Array.prototype, https://tc39.es/ecma262/#sec-array.prototype
         object.define_direct_property(
@@ -146,15 +146,7 @@ impl ArrayConstructor {
             attributes,
         );
         object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.of,
-            raw_native!(ArrayConstructor::of),
-            0,
-            attributes,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.of, OF_FUNCTION, 0, attributes, None);
 
         // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
         object.define_native_accessor(
@@ -319,12 +311,7 @@ impl ArrayConstructor {
                 // iv. If next is DONE, then
                 let Some(next) = next else {
                     // 1. Perform ? Set(A, "length", 𝔽(k), true).
-                    array.set(
-                        vm,
-                        &vm.names.length,
-                        Value::from_f64(k as f64),
-                        ShouldThrowExceptions::Yes,
-                    )?;
+                    array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
 
                     // 2. Return A.
                     return Ok(Value::from_object(array));
@@ -408,7 +395,7 @@ impl ArrayConstructor {
         // 13. Perform ? Set(A, "length", 𝔽(len), true).
         array.set(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_f64(length as f64),
             ShouldThrowExceptions::Yes,
         )?;
@@ -468,7 +455,7 @@ impl ArrayConstructor {
         }
 
         // 8. Perform ? Set(A, "length", lenNumber, true).
-        array.set(vm, &vm.names.length, length_number, ShouldThrowExceptions::Yes)?;
+        array.set(vm, &NAMES.length, length_number, ShouldThrowExceptions::Yes)?;
 
         // 9. Return A.
         Ok(Value::from_object(array))
@@ -487,12 +474,5 @@ impl ArrayConstructor {
             return false;
         };
         is_raw_native_function_running(vm, getter, SYMBOL_SPECIES_GETTER)
-    }
-
-    // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions can throw")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
     }
 }

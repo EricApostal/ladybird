@@ -230,7 +230,6 @@ public:
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
-    void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, GC::Ref<GC::Function<void(bool)>> completion_steps);
     void continue_navigation_at_population(NavigationPopulation);
 
     // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
@@ -243,8 +242,6 @@ public:
 
     void reload(Optional<StorageSerializationRecord> navigation_api_state = {}, UserNavigationInvolvement = UserNavigationInvolvement::None, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
 
-    // https://github.com/whatwg/html/issues/9690
-    [[nodiscard]] virtual bool has_been_destroyed() const override { return m_has_been_destroyed; }
     virtual void set_has_been_destroyed() override;
     void remove_from_all_local_navigables();
 
@@ -488,11 +485,13 @@ private:
     // A navigation the UI process is to continue: it checks unloading, then creates the navigation params.
     struct NavigationParkedForPopulation {
         Utf16String navigation_id;
+        // The document this process checked if unloading is canceled for, which leaves step 25.3 of navigate to it.
+        Optional<CrossProcessId> document_checked_for_unloading;
     };
 
     void begin_navigation(PreparedNavigation);
-    virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) override;
-    void park_navigation_for_population(Utf16String navigation_id);
+    virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
+    void park_navigation_for_population(Utf16String navigation_id, Optional<CrossProcessId> document_checked_for_unloading = {});
     void clear_parked_navigations();
     Optional<NavigationParkedForPopulation> take_navigation_parked_for_population(Utf16String const& navigation_id);
     void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, SourceSnapshotParams const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id, Optional<Utf16String> navigation_left_ongoing = {});
@@ -539,8 +538,6 @@ private:
     Optional<DOM::DocumentLoadEventDelayer> m_container_document_load_event_delayer;
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
-
-    bool m_has_been_destroyed { false };
 
     MonotonicTime m_navigation_or_history_update_rate_limit_window_start { MonotonicTime::now_coarse() };
     u32 m_navigation_or_history_updates_in_rate_limit_window { 0 };
@@ -628,6 +625,7 @@ void web_navigable_scrolling_give_back_unsent_scroll_requests(GC::ForeignCell&, 
 // Performs a scroll of the element, or of the viewport for none.
 // The default action of a key that scrolls, a DOM::RustFFI::KeyScroll, from the scroll target.
 void web_navigable_scrolling_scroll_for_key(GC::ForeignCell&, DOM::Document&, DOM::Node const* scroll_target, u32 key, u8 scroll);
+double web_navigable_scrolling_viewport_page_step(DOM::Document&);
 void web_navigable_scrolling_scroll_by_wheel_step(GC::ForeignCell&, DOM::Document&, u32 slot, double delta_x, double delta_y, bool& performed_default_action);
 void web_navigable_scrolling_start_auto_scroll(GC::ForeignCell&, DOM::Document&, u32 caret_slot);
 // Moves `mouse` to where the pointer of the selection the auto scroll scrolls for goes.
@@ -659,7 +657,6 @@ public:
     URL::Origin origin() const;
     CrossProcessId id() const;
     EnvironmentId const& environment_id() const;
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy() const;
 
     bool takes_over_window_of(DOM::Document const&) const;
 
@@ -688,9 +685,8 @@ WEB_API GC::WeakHashSet<LocalNavigable>& all_local_navigables();
 WEB_API GC::Ptr<LocalNavigable> local_navigable_with_id(CrossProcessId);
 
 bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document);
-void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
+void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, Optional<JavaScriptURLHistoryEntry> = {});
 
-WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
 void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace, SameDocumentNavigationKind = SameDocumentNavigationKind::URLAndHistoryUpdate);
 
 }

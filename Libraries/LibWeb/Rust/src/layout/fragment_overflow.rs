@@ -169,13 +169,6 @@ pub(crate) fn include_links_held_beside_their_containing_blocks(
     }
 }
 
-pub(crate) fn holds_links_of_outer_containing_blocks(node: NodeSlotId, children: &[FragmentLink]) -> bool {
-    children
-        .iter()
-        .any(|link| !link.placement.containing_block.is_invalid() && link.placement.containing_block != node)
-}
-
-// NB: The nearest line-clamp container among a hidden box's ancestors is the one whose formatting context hid it.
 fn hidden_content_is_scrollable_overflow(
     arena: &LayoutNodeArena,
     fragment_being_built: &Fragment,
@@ -184,8 +177,8 @@ fn hidden_content_is_scrollable_overflow(
     let mut ancestor = arena.node_parent_if_live(hidden_box);
     while let Some(node) = ancestor {
         if node == fragment_being_built.node {
-            if fragment_being_built.line_clamp.has_line_clamp_point {
-                return fragment_being_built.line_clamp.clamped_content_is_scrollable_overflow;
+            if fragment_being_built.line_clamp.has_line_clamp_point() {
+                return fragment_being_built.line_clamp.clamped_content_is_scrollable_overflow();
             }
         } else if let Some(keeps_clamped_content) = line_clamp_container_keeps_clamped_content_scrollable(arena, node) {
             return keeps_clamped_content;
@@ -286,8 +279,8 @@ pub(crate) fn scrollable_overflow_of<'link>(
 
     let box_is_scroll_container = node_facts::kind_and_style_make_scroll_container(kind, style);
     let line_clamp = fragment.line_clamp;
-    let line_clamp_clip =
-        (line_clamp.has_line_clamp_point && !line_clamp.clamped_content_is_scrollable_overflow).then(|| {
+    let line_clamp_clip = (line_clamp.has_line_clamp_point() && !line_clamp.clamped_content_is_scrollable_overflow())
+        .then(|| {
             Frame::of(style.map_or(writing_mode::HORIZONTAL_TB, |style| style.writing_mode()))
                 .half_plane_before_block_end(own.content_size)
                 .translated_by(own.content_box.location())
@@ -316,11 +309,8 @@ pub(crate) fn scrollable_overflow_of<'link>(
             .iter()
             .filter(|line| !line.has_block_level_box)
             .map(|line| plane.rect(line.rect));
-        let elided_content_rects = content.elided_content_rects.iter().map(|&(_, rect)| plane.rect(rect));
-        let lines_after_clamp_point = content
-            .lines_after_clamp_point_rect
-            .as_deref()
-            .map(|&rect| plane.rect(rect));
+        let elided_content_rects = content.elided_content_rects().iter().map(|&(_, rect)| plane.rect(rect));
+        let lines_after_clamp_point = content.lines_after_clamp_point_rect().map(|rect| plane.rect(rect));
         for line_rect in line_rects.chain(elided_content_rects).chain(lines_after_clamp_point) {
             let line_rect = line_rect.translated_by(origin);
             scrollable_overflow_rect.unite(line_rect);

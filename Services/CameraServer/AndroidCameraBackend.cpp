@@ -164,7 +164,7 @@ private:
     ErrorOr<void> start(ACameraManager* manager, CameraDescription const& camera)
     {
         auto upright = upright_size();
-        m_picture = TRY(ByteBuffer::create_uninitialized(Camera::i420_size(upright.width, upright.height)));
+        m_picture = TRY(ByteBuffer::create_uninitialized(i420_size(upright.width, upright.height)));
 
         if (AImageReader_new(static_cast<int>(m_size.width), static_cast<int>(m_size.height), AIMAGE_FORMAT_YUV_420_888, IMAGE_COUNT, &m_reader) != AMEDIA_OK)
             return Error::from_string_literal("Unable to make a reader for the camera's pictures");

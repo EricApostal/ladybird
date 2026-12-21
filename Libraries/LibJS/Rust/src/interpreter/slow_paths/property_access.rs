@@ -37,8 +37,9 @@ use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{ElementType, Order};
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
+use crate::runtime::ecmascript_function_object::{EcmascriptFunctionObject, as_ecmascript_function_object};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
@@ -380,15 +381,37 @@ pub fn get_by_value_from_jit(
     instruction: &op::GetByValue,
     values: &mut op::GetByValueValues,
 ) -> SlowPathControl {
-    values.dst = match get_by_value_from_cache(vm, instruction, values.base, values.property) {
-        Some(value) => value,
-        None => asm_try!(
+    values.dst = match cached_get_by_value_slot(vm, instruction, values.base, values.property) {
+        Some(value) if !value.is_accessor() => value,
+        Some(value) if can_call_cached_keyed_getter(&values.base.as_object(), value) => {
+            return crate::jit::calls::call_getter_from_jit(
+                vm,
+                pc,
+                pc + op::GetByValue::LENGTH,
+                instruction.dst,
+                values.base,
+                value,
+                &mut values.dst,
+            );
+        }
+        _ => asm_try!(
             vm,
             pc,
             get_by_value_impl(vm, instruction, values.base, values.property, KeyedSiteCache::Use)
         ),
     };
     SlowPathControl::continue_at(pc + op::GetByValue::LENGTH)
+}
+
+/// A cached getter may also depend on a private slot of the receiver. An exotic object can share a shape with
+/// an ordinary object but intercept an inherited name, e.g. "-1" on a typed array. Without converting the key,
+/// leave these cases and lazy function properties to the full lookup.
+fn can_call_cached_keyed_getter(object: &Object, value: Value) -> bool {
+    value.as_accessor().cached_value_key().is_none()
+        && object.has_ordinary_named_property_lookup()
+        && !object.is_ecmascript_function_object()
+        && !object.has_magical_length_property()
+        && object.is_cacheable_across_realms()
 }
 
 fn get_by_value_impl(
@@ -464,7 +487,7 @@ pub fn get_length(vm: &Vm, pc: u32, instruction: &op::GetLength, values: &mut op
             vm,
             GetByIdMode::Length,
             || base_text(vm),
-            &vm.names.length,
+            &NAMES.length,
             base_value,
             base_value,
             cache,
@@ -523,10 +546,6 @@ pub fn put_by_value_from_jit(
     if try_put_by_value_cache_impl(vm, instruction, values) {
         return SlowPathControl::continue_at(pc + op::PutByValue::LENGTH);
     }
-    // NB: Stores that fill a hole of an array take the interpreter's quick way for them.
-    if put_kind_from_operand(instruction.kind) == PutKind::Normal && try_put_by_value_holey_array_impl(values) {
-        return SlowPathControl::continue_at(pc + op::PutByValue::LENGTH);
-    }
     asm_try!(
         vm,
         pc,
@@ -545,6 +564,12 @@ fn put_by_value_impl(
     let value = values.src;
     let base = values.base;
     let property = values.property;
+    let kind = put_kind_from_operand(instruction.kind);
+    // OPTIMIZATION: The interpreter stores existing elements inline. Handle appends and
+    //               stores from JIT code that fill a hole before converting the index to a key.
+    if property.is_int32() && kind == PutKind::Normal && try_put_array_element(values) {
+        return Ok(());
+    }
     // NB: PutValue converts the base to an object before it converts the key to a property key.
     throw_if_nullish_put_base(vm, base, || base_text(vm), &property, strict_at(vm, pc))?;
     let property_key = property.to_property_key(vm)?;
@@ -562,7 +587,7 @@ fn put_by_value_impl(
             value,
             || base_text(vm),
             &property_key,
-            put_kind_from_operand(instruction.kind),
+            kind,
             strict_at(vm, pc),
             Some(cache),
             cache_key,
@@ -571,7 +596,7 @@ fn put_by_value_impl(
     if base.is_object()
         && base.as_object().is_cacheable_across_realms()
         && property_key.is_string()
-        && put_kind_from_operand(instruction.kind) == PutKind::Normal
+        && kind == PutKind::Normal
     {
         return put_by_value_with_keyed_store_cache(vm, pc, base, value, &property_key, None);
     }
@@ -582,7 +607,7 @@ fn put_by_value_impl(
         value,
         || base_text(vm),
         &property_key,
-        put_kind_from_operand(instruction.kind),
+        kind,
         strict_at(vm, pc),
         None,
         0,
@@ -636,7 +661,7 @@ fn put_by_value_with_keyed_store_cache(
             PropertyLookupCacheEntryType::AddOwnProperty => {
                 // NB: These are the checks of an addition through the cache of a put (see put_through_cache()).
                 let new_shape = entry.new_shape.expect("additions have a new shape");
-                if property_addition_is_cacheable(vm, &object, Some(property_key))
+                if property_addition_is_cacheable(&object, Some(property_key))
                     && entry
                         .prototype_chain_validity
                         .is_none_or(|validity| validity.is_valid())
@@ -1000,7 +1025,7 @@ pub fn put_private_by_id(
     let cache_key = private_access_cache_key(vm, private_environment);
     if let Some(key) = cache_key
         && values.base.is_object()
-        && let CachedPut::Done = put_through_cache(vm, values.base.as_object(), values.src, cache, key, None)
+        && let CachedPut::Done = put_through_cache(values.base.as_object(), values.src, cache, key, None)
     {
         return SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH);
     }
@@ -1035,6 +1060,87 @@ pub fn put_private_by_id(
         });
     }
     SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH)
+}
+
+/// The running class constructor, whose code adds the instance elements of the class.
+pub(super) fn running_class_constructor(vm: &Vm) -> Gc<EcmascriptFunctionObject> {
+    vm.running_execution_context_ref()
+        .function
+        .get()
+        .and_then(as_ecmascript_function_object)
+        .expect("a class constructor is an ECMAScript function")
+}
+
+/// Steps 1 and 2 of InitializeInstanceElements.
+pub fn add_private_methods(vm: &Vm, pc: u32, values: &mut op::AddPrivateMethodsValues) -> SlowPathControl {
+    let object = values.object.as_object();
+
+    // 7.3.34 InitializeInstanceElements ( O, constructor ), https://tc39.es/ecma262/#sec-initializeinstanceelements
+    // 1. Let methods be the value of constructor.[[PrivateMethods]].
+    let constructor = running_class_constructor(vm);
+
+    // 2. For each PrivateElement method of methods, do
+    for index in 0..constructor.private_methods_count() {
+        // a. Perform ? PrivateMethodOrAccessorAdd(O, method).
+        asm_try!(
+            vm,
+            pc,
+            object.private_method_or_accessor_add(vm, &constructor.private_method(index))
+        );
+    }
+    SlowPathControl::continue_at(pc + op::AddPrivateMethods::LENGTH)
+}
+
+/// Steps 5 to 7 of DefineField, for the field at an index of the running class constructor.
+pub fn define_field(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::DefineField,
+    values: &mut op::DefineFieldValues,
+) -> SlowPathControl {
+    let receiver = values.object.as_object();
+    let init_value = values.value;
+    let constructor = running_class_constructor(vm);
+
+    // OPTIMIZATION: Try the entries of the cache that the interpreter does not look at.
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let cache_key = if instruction.has_fixed_name {
+        0
+    } else {
+        Value::with_cell_tag(nan_box::IS_CELL_BIT, constructor).0
+    };
+    if field_addition_is_cacheable(&receiver, cache_key)
+        && let CachedPut::Done = put_through_cache(receiver, init_value, cache, cache_key, None)
+    {
+        return SlowPathControl::continue_at(pc + op::DefineField::LENGTH);
+    }
+
+    let field = constructor.field(instruction.index as usize);
+    let property_key = field.name.storage_key();
+    let from_shape = receiver.shape();
+    let adds_named_property = !property_key.is_number() && from_shape.lookup(&property_key).is_none();
+
+    // 7.3.33 DefineField ( receiver, fieldRecord ), https://tc39.es/ecma262/#sec-definefield
+    asm_try!(vm, pc, receiver.define_field_with_value(vm, &field.name, init_value));
+
+    let shape = receiver.shape();
+    if adds_named_property && field_addition_is_cacheable(&receiver, cache_key) && !shape.is_dictionary() {
+        cache.update(PropertyLookupCacheEntryType::AddOwnProperty, |entry| {
+            entry.key = cache_key;
+            entry.shape = Some(ShapeKey::of(from_shape));
+            entry.new_shape = Some(shape);
+            entry.property_offset = shape.lookup(&property_key).expect("the field was just added").offset;
+        });
+    }
+    SlowPathControl::continue_at(pc + op::DefineField::LENGTH)
+}
+
+/// Whether the addition of a field to `receiver` can go through a cache with entries for `cache_key`, which is 0 if
+/// the field has the same name for every evaluation of the class.
+fn field_addition_is_cacheable(receiver: &Object, cache_key: u64) -> bool {
+    // NB: The embedder has a say in what gets private elements.
+    (cache_key == 0 || !receiver.is_platform_object()) && property_addition_is_cacheable(receiver, None)
 }
 
 /// What a fast for-in snapshot is built from.
@@ -1266,7 +1372,7 @@ fn try_get_fast_property_name_iterator_data(
         if current.has_magical_length_property() {
             shadowing
                 .seen_non_enumerable_properties
-                .insert(ShadowingState::key(&vm.names.length));
+                .insert(ShadowingState::key(&NAMES.length));
         }
 
         current
@@ -1498,7 +1604,7 @@ pub fn object_property_iterator_next(
 /// The value that reading the element at `index` gives where indexed storage alone decides it: an element
 /// that an ordinary object holds in packed or holey storage, or undefined for an element
 /// that an array lacks while nothing above it in its default prototype chain can hold one.
-fn try_get_indexed_element_without_lookup(object: Gc<Object>, index: u32) -> Option<Value> {
+pub(crate) fn try_get_indexed_element_without_lookup(object: Gc<Object>, index: u32) -> Option<Value> {
     if object.may_interfere_with_indexed_property_access()
         || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
     {
@@ -1520,7 +1626,7 @@ pub fn try_put_by_value_holey_array(
     instruction: &op::PutByValue,
     values: &op::PutByValueValues,
 ) -> bool {
-    let handled = try_put_by_value_holey_array_impl(values);
+    let handled = try_put_array_element(values);
     if handled {
         // NB: The interpreter only comes here for stores that fill a hole or need more storage, which its fast path
         //     does not handle. JIT code handles them itself where nothing can observe it.
@@ -1533,7 +1639,7 @@ pub fn try_put_by_value_holey_array(
     handled
 }
 
-fn try_put_by_value_holey_array_impl(values: &op::PutByValueValues) -> bool {
+fn try_put_array_element(values: &op::PutByValueValues) -> bool {
     let base = values.base;
     if !base.is_object() {
         return false;
@@ -1553,18 +1659,22 @@ fn try_put_by_value_holey_array_impl(values: &op::PutByValueValues) -> bool {
         || !array.default_prototype_chain_intact()
         || !array.extensible()
         || array.may_interfere_with_indexed_property_access()
-        || array.indexed_storage_kind() != IndexedStorageKind::Holey
+        || array.indexed_storage_kind() == IndexedStorageKind::Dictionary
     {
         return false;
     }
 
     let index = property.as_i32() as u32;
-    if index >= array.indexed_array_like_size() {
-        return false;
+    let length = array.indexed_array_like_size();
+    if index == length && array.length_is_writable() {
+        array.indexed_append(values.src, DEFAULT_ATTRIBUTES);
+        return true;
     }
-
-    array.indexed_put(index, values.src, DEFAULT_ATTRIBUTES);
-    true
+    if index < length && array.indexed_storage_kind() == IndexedStorageKind::Holey {
+        array.indexed_put(index, values.src, DEFAULT_ATTRIBUTES);
+        return true;
+    }
+    false
 }
 
 // Fast cache-only PutById. Returns whether the cache handled the put; if not, the caller uses the full slow path.
@@ -1577,14 +1687,20 @@ pub fn try_put_by_id_cache(vm: &Vm, _pc: u32, instruction: &op::PutById, values:
     let cache = executable.property_lookup_cache(instruction.cache as usize);
     let property_key = executable.get_property_key(&instruction.property);
     matches!(
-        put_through_cache(vm, base.as_object(), values.src, cache, 0, Some(property_key)),
+        put_through_cache(base.as_object(), values.src, cache, 0, Some(property_key)),
         CachedPut::Done
     )
 }
 
 // Fast cache-only GetById. Returns the cached value on hit, or Empty on miss.
 pub fn try_get_by_id_cache(base: Value, cache: &PropertyLookupCache) -> Value {
-    try_get_by_property_lookup_cache(base, cache, 0)
+    if !base.is_object() {
+        return Value::EMPTY;
+    }
+    match property_access::cached_property_slot(base.as_object(), cache, 0) {
+        Some(value) if !value.is_accessor() => value,
+        _ => Value::EMPTY,
+    }
 }
 
 /// Fast cache-only GetById on a primitive base, whose named properties (other than the length of a string) are those
@@ -1605,7 +1721,7 @@ pub fn try_get_by_id_cache_on_primitive(
     // NB: Strings have own properties for their indices and their length.
     if base.is_string()
         && (property_key.is_number()
-            || (property_key.is_string() && property_key.as_string() == vm.names.length.as_string()))
+            || (property_key.is_string() && property_key.as_string() == NAMES.length.as_string()))
     {
         return false;
     }
@@ -1628,23 +1744,26 @@ pub fn try_get_by_value_cache(
     instruction: &op::GetByValue,
     values: &mut op::GetByValueValues,
 ) -> bool {
-    let Some(value) = get_by_value_from_cache(vm, instruction, values.base, values.property) else {
+    let Some(value) = cached_get_by_value_slot(vm, instruction, values.base, values.property) else {
         return false;
     };
+    if value.is_accessor() {
+        return false;
+    }
     values.dst = value;
     feedback::record_get_by_value(vm, instruction, values);
     true
 }
 
-// Fast cache-only GetByValue with a string or symbol key, matched by identity.
-fn get_by_value_from_cache(vm: &Vm, instruction: &op::GetByValue, base: Value, key: Value) -> Option<Value> {
-    if !key.is_string() && !key.is_symbol() {
+// The slot (possibly an accessor) of a GetByValue with a string or symbol key matched by identity.
+#[inline(always)]
+fn cached_get_by_value_slot(vm: &Vm, instruction: &op::GetByValue, base: Value, key: Value) -> Option<Value> {
+    if !base.is_object() || (!key.is_string() && !key.is_symbol()) {
         return None;
     }
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let value = try_get_by_property_lookup_cache(base, cache, key.0);
-    (!value.is_empty()).then_some(value)
+    property_access::cached_property_slot(base.as_object(), cache, key.0).filter(|value| !value.is_empty())
 }
 
 pub fn try_put_by_value_cache(vm: &Vm, _pc: u32, instruction: &op::PutByValue, values: &op::PutByValueValues) -> bool {
@@ -1666,23 +1785,9 @@ fn try_put_by_value_cache_impl(vm: &Vm, instruction: &op::PutByValue, values: &o
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
     matches!(
-        put_through_cache(vm, base.as_object(), values.src, cache, key.0, None),
+        put_through_cache(base.as_object(), values.src, cache, key.0, None),
         CachedPut::Done
     )
-}
-
-// Fast cache-only property read. Tries the entries of `cache` for own-property, prototype chain and missing property
-// lookups with the given cache key (see PropertyLookupCacheEntry::key). Returns the cached value on hit, or Empty on
-// miss.
-#[inline(always)]
-fn try_get_by_property_lookup_cache(base: Value, cache: &PropertyLookupCache, cache_key: u64) -> Value {
-    if !base.is_object() {
-        return Value::EMPTY;
-    }
-    match property_access::cached_property_slot(base.as_object(), cache, cache_key) {
-        Some(value) if !value.is_accessor() => value,
-        _ => Value::EMPTY,
-    }
 }
 
 pub fn try_get_by_value_typed_array(

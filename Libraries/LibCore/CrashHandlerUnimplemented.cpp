@@ -34,4 +34,8 @@ void refresh_loaded_images()
 {
 }
 
+void set_main_error_detail(StringView)
+{
+}
+
 }

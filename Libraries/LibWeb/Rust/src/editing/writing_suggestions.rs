@@ -40,7 +40,7 @@ use crate::editing::history::HeldNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_element;
 use crate::html::input_state;
-use crate::html::presentational_hints::{attribute, equals_ignoring_case};
+use crate::html::presentational_hints::attribute;
 use crate::layout::layout_changes;
 use crate::stage::MainThread;
 
@@ -197,7 +197,9 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
     // AD-HOC: The spec doesn't consider autocomplete. But a page that turns autocomplete off on a field likely doesn't
     //         want text predicted in it either.
     let element_data = as_element(main_thread, element);
-    if attribute(element_data, "autocomplete").is_some_and(|value| equals_ignoring_case(value.units(), "off")) {
+    if attribute(element_data, ak::fly_string_raw!("autocomplete"))
+        .is_some_and(|value| value.units().eq_ignore_ascii_case("off"))
+    {
         return false;
     }
 

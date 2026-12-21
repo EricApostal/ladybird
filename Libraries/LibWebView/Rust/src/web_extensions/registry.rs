@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use liburl_rust::url::{ExtensionFlavor, is_double_dot_path_segment, is_single_dot_path_segment};
 use serde_json::{Map, Value};
@@ -282,7 +283,7 @@ pub struct Extension {
     pub manifest: Manifest,
     /// The manifest as a JSON object, with its messages filled in, for runtime.getManifest().
     pub manifest_json: Map<String, Value>,
-    pub messages: LocalizedMessages,
+    pub messages: Arc<LocalizedMessages>,
     pub content_scripts: Vec<ContentScript>,
     /// The file of user_scripts.api_script, read with the files of the content scripts.
     pub user_script_api_script: Option<ContentScriptFile>,
@@ -662,7 +663,7 @@ impl Extension {
             result => result.map_err(uuid_error)?,
         };
 
-        let messages = load_messages(&files, default_locale.as_deref(), ui_locale, &uuid)?;
+        let messages = Arc::new(load_messages(&files, default_locale.as_deref(), ui_locale, &uuid)?);
         let mut value = Value::Object(object);
         manifest::localize(&mut value, &|text| messages.localize(text)).map_err(LoadError::InvalidManifest)?;
         let Value::Object(object) = value else {
@@ -679,7 +680,7 @@ impl Extension {
             for (kind, paths) in [("js", &entry.js), ("css", &entry.css)] {
                 for (file_index, path) in paths.iter().enumerate() {
                     let key = format!("content_scripts[{index}].{kind}[{file_index}]");
-                    let resource = resolve_file(&files, path, &key)?;
+                    let resource = resolve_file(&files, path, &key)?.localized(&messages);
                     let length = resource.reader.length();
                     total_length = total_length.saturating_add(length);
                     if total_length > MAX_CONTENT_SCRIPT_BYTES {
@@ -925,7 +926,7 @@ impl Extension {
                 return Err(ResourcePathError::NotFound);
             }
         }
-        let resource = self.files.resolve(url_path)?;
+        let resource = self.files.resolve(url_path)?.localized(&self.messages);
         if access == ResourceAccess::WebAccessibleOnly && !self.is_web_accessible(&resource.relative_path, requester) {
             return Err(ResourcePathError::NotFound);
         }
@@ -943,6 +944,7 @@ fn html_escape_attribute(text: &str) -> String {
 /// The extensions that are loaded, the UUIDs of the profile's extensions, and those that the user installed.
 #[derive(Debug)]
 pub struct ExtensionRegistry {
+    pub commands: super::commands::Commands,
     allow_unsigned: bool,
     // NB: If the file of UUIDs cannot be read, no extension loads, so that nothing is written over what it holds.
     uuids: Result<ExtensionUuids, String>,
@@ -1147,6 +1149,7 @@ impl ExtensionRegistry {
         let (installed, installed_warnings) = InstalledExtensions::open(extensions_directory);
         Self {
             uuids: ExtensionUuids::load(uuids_path),
+            commands: super::commands::Commands::default(),
             loaded_versions: HashMap::new(),
             loaded_installed: HashMap::new(),
             installed_load_errors: HashMap::new(),
@@ -1251,6 +1254,15 @@ impl ExtensionRegistry {
             }
         }
         browser_settings::did_load(&extension.id);
+        let path = self
+            .storage_directory(&extension.uuid)
+            .map(|directory| directory.join("commands.json"));
+        self.commands.load(
+            &extension.id,
+            &extension.manifest.commands,
+            path,
+            super::commands::PLATFORM,
+        );
         let mut extension = extension;
         if extension.manifest.incognito_not_allowed {
             self.private_browsing_refused.insert(extension.id.clone());
@@ -1402,6 +1414,7 @@ impl ExtensionRegistry {
             *url = None;
         }
         browser_settings::did_unload(id);
+        self.commands.unload(id);
         self.private_browsing_refused.remove(id);
         self.loaded_versions.remove(id);
         self.loaded_installed.remove(id);
@@ -1420,6 +1433,7 @@ impl ExtensionRegistry {
         self.session_grants.remove(id);
         self.session_private_browsing.remove(id);
         self.new_tab_pages.retain(|(key, _)| key != id);
+        self.commands.forget(id);
         forget_with(
             &mut self.uuids,
             self.storage_root.as_ref(),
@@ -2302,6 +2316,27 @@ mod tests {
     }
 
     #[test]
+    fn command_changes_last_until_the_extension_is_forgotten() {
+        let profile = TemporaryDirectory::new("commands");
+        for mut registry in [profile_registry(&profile), ExtensionRegistry::new(None, "en-US")] {
+            let directory = extension_directory(
+                r#"{"manifest_version":2,"name":"Commands","version":"1","commands":{"run":{"suggested_key":"Alt+X"}}}"#,
+            );
+            let extension = registry.load(&directory.path).unwrap();
+            let id = &extension.id;
+            registry.commands.update(id, "run", None, Some("Alt+Y")).unwrap();
+            registry.did_unload(id);
+            assert!(registry.commands.target("Alt+Y").is_none());
+            registry.load_again(id).unwrap();
+            assert_eq!(registry.commands.all(id)[0]["shortcut"], "Alt+Y");
+            registry.did_unload(id);
+            registry.forget(id).unwrap();
+            registry.load_again(id).unwrap();
+            assert_eq!(registry.commands.all(id)[0]["shortcut"], "Alt+X");
+        }
+    }
+
+    #[test]
     fn forgetting_an_extension_deletes_its_storage() {
         let profile = TemporaryDirectory::new("profile");
         let installed = extension_directory(r#"{ "manifest_version": 2, "name": "T", "version": "1" }"#);
@@ -2494,6 +2529,76 @@ mod tests {
                 .read_resource(GENERATED_BACKGROUND_PAGE_PATH, web)
                 .unwrap_err(),
             ResourcePathError::NotFound
+        );
+    }
+
+    #[test]
+    fn style_sheets_are_read_with_the_messages_in_them() {
+        let directory = full_extension();
+        let sheet =
+            r#"a { b: url(moz-extension://__MSG_@@extension_id__/c.svg); d: "__MSG_extName__ __MSG_unknown__" }"#;
+        directory.write("cs.css", sheet);
+        directory.write("public/SHEET.CSS", sheet);
+        directory.write("public/sheet.txt", sheet);
+        directory.write("id.css", "__MSG_@@extension_id__");
+        let latin = b"a::before { content: \"\xe9\" }";
+        std::fs::write(directory.path.join("public/latin.css"), latin).unwrap();
+        let latin_without_message = b"a::before { content: \"\xe9 __MSG_unknown__ __MSG_\" }";
+        std::fs::write(directory.path.join("public/latin-unknown.css"), latin_without_message).unwrap();
+        let latin_with_message = b"@charset \"windows-1252\"; a::before { content: \"\xe9 __MSG_@@extension_id__\" }";
+        std::fs::write(directory.path.join("public/latin-id.css"), latin_with_message).unwrap();
+        let extension = registry().load(&directory.path).unwrap();
+
+        let localized = format!(r#"a {{ b: url(moz-extension://{UUID}/c.svg); d: "American __MSG_unknown__" }}"#);
+        assert_eq!(extension.content_scripts[0].css[0].contents, localized);
+        let web = ResourceAccess::WebAccessibleOnly;
+        assert_eq!(
+            extension.read_resource("/public/SHEET.CSS", web).unwrap().contents,
+            localized.as_bytes()
+        );
+        assert_eq!(
+            extension.read_resource("/public/sheet.txt", web).unwrap().contents,
+            sheet.as_bytes()
+        );
+        assert_eq!(
+            extension.read_resource("/public/latin.css", web).unwrap().contents,
+            latin
+        );
+        assert_eq!(
+            extension
+                .read_resource("/public/latin-unknown.css", web)
+                .unwrap()
+                .contents,
+            latin_without_message
+        );
+        assert_eq!(
+            extension.read_resource("/public/latin-id.css", web).unwrap().contents,
+            [
+                b"@charset \"windows-1252\"; a::before { content: \"\xe9 ".as_slice(),
+                UUID.as_bytes(),
+                b"\" }"
+            ]
+            .concat()
+        );
+        let located = extension
+            .locate_resource("/public/latin-unknown.css", ResourceAccess::All)
+            .unwrap();
+        let ResourceSource::File(reader) = located.source else {
+            panic!("the style sheet is a file");
+        };
+        assert_eq!(
+            reader.read_at_most(latin_without_message.len() as u64).unwrap(),
+            latin_without_message
+        );
+
+        let located = extension.locate_resource("/id.css", ResourceAccess::All).unwrap();
+        let ResourceSource::File(reader) = located.source else {
+            panic!("the style sheet is a file");
+        };
+        assert_eq!(reader.read_at_most(UUID.len() as u64).unwrap(), UUID.as_bytes());
+        assert_eq!(
+            reader.read_at_most(UUID.len() as u64 - 1).unwrap_err(),
+            ResourcePathError::TooLarge
         );
     }
 

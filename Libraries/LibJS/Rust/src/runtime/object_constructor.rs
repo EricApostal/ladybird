@@ -17,6 +17,7 @@ use crate::runtime::abstract_operations::{
     PropertyKeyGroups, group_by, ordinary_create_from_constructor, require_object_coercible,
 };
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -49,6 +50,10 @@ define_native_function_class!(
 
 pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
 pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::keys);
+pub(crate) static HAS_OWN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::has_own);
+pub(crate) static GET_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_prototype_of);
+pub(crate) static CREATE_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::object_create);
 
 impl ObjectConstructor {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ObjectConstructor> {
@@ -58,13 +63,13 @@ impl ObjectConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Object.as_string().clone()),
+                Some(NAMES.Object.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
         object.define_direct_property(
@@ -109,11 +114,7 @@ impl ObjectConstructor {
             raw_native!(ObjectConstructor::get_own_property_symbols),
             1,
         );
-        define_native_function(
-            &names.getPrototypeOf,
-            raw_native!(ObjectConstructor::get_prototype_of),
-            1,
-        );
+        define_native_function(&names.getPrototypeOf, GET_PROTOTYPE_OF_FUNCTION, 1);
         define_native_function(&names.groupBy, raw_native!(ObjectConstructor::group_by), 2);
         define_native_function(
             &names.setPrototypeOf,
@@ -134,8 +135,8 @@ impl ObjectConstructor {
         define_native_function(&names.keys, KEYS_FUNCTION, 1);
         define_native_function(&names.values, raw_native!(ObjectConstructor::values), 1);
         define_native_function(&names.entries, raw_native!(ObjectConstructor::entries), 1);
-        define_native_function(&names.create, raw_native!(ObjectConstructor::object_create), 2);
-        define_native_function(&names.hasOwn, raw_native!(ObjectConstructor::has_own), 2);
+        define_native_function(&names.create, CREATE_FUNCTION, 2);
+        define_native_function(&names.hasOwn, HAS_OWN_FUNCTION, 2);
         define_native_function(&names.assign, raw_native!(ObjectConstructor::assign), 2);
 
         object.define_direct_property(

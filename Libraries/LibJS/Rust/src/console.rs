@@ -7,6 +7,7 @@
 //! The console namespace of https://console.spec.whatwg.org, and the client a host gives it to print with.
 
 use core::cell::{Cell, RefCell};
+use liballocator::Vector;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, length_of_array_like};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error_data::{ErrorData, ErrorDataCell};
 use crate::runtime::object::ShouldThrowExceptions;
@@ -335,7 +337,7 @@ impl Console {
                 // 5.2. Set `finalData["rows"]` to `finalRows`
                 final_data.set(
                     vm,
-                    &vm.names.rows,
+                    &NAMES.rows,
                     Value::from_object(table_rows),
                     ShouldThrowExceptions::No,
                 )?;
@@ -343,7 +345,7 @@ impl Console {
                 // 5.3. Set finalData["columns"] to finalColumns
                 final_data.set(
                     vm,
-                    &vm.names.columns,
+                    &NAMES.columns,
                     Value::from_object(table_cols),
                     ShouldThrowExceptions::No,
                 )?;
@@ -769,7 +771,7 @@ impl Console {
     }
 
     fn value_vector_to_string(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {
-        let mut builder: Vec<u16> = Vec::new();
+        let mut builder: Vector<u16> = Vector::new();
 
         for index in 0..values.len() {
             let item = values.get(index).expect("the index is in bounds");
@@ -908,10 +910,10 @@ fn create_table_row(
     // 5. Otherwise,
     else {
         // 5.1. Set `row["Value"]` to `tabularDataItem`
-        row.set(vm, &vm.names.Value, tabular_data_item, ShouldThrowExceptions::No)?;
+        row.set(vm, &NAMES.Value, tabular_data_item, ShouldThrowExceptions::No)?;
 
         // 5.2. If `finalColumns` does not contain "Value", append "Value" to `finalColumns`
-        add_column(&vm.names.Value);
+        add_column(&NAMES.Value);
     }
 
     // 6. Return row

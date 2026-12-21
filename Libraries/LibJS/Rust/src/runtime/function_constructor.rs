@@ -5,6 +5,7 @@
  */
 
 use ak::Utf16String;
+use liballocator::Vector;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -16,6 +17,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::parser_error::ParserError;
 use crate::runtime::abstract_operations::{IntrinsicDefaultPrototype, get_prototype_from_constructor};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::function_object::FunctionObject;
@@ -48,7 +50,7 @@ impl FunctionConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Function.as_string().clone()),
+                Some(NAMES.Function.as_string().clone()),
             ),
         })
     }
@@ -57,14 +59,14 @@ impl FunctionConstructor {
         // 20.2.2.2 Function.prototype, https://tc39.es/ecma262/#sec-function.prototype
         object.define_direct_property(
             vm,
-            &vm.names.prototype,
+            &NAMES.prototype,
             Value::from_object(realm.function_prototype()),
             PropertyAttributes::new(0),
         );
 
         object.define_direct_property(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_i32(1),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -183,7 +185,7 @@ impl FunctionConstructor {
         let realm = vm.current_realm().expect("a dynamic function is created in a realm");
 
         // 12. Let joinedParamsString be the empty String.
-        let mut parameters_string: Vec<u16> = Vec::new();
+        let mut parameters_string: Vector<u16> = Vector::new();
 
         // 13. If argCount > 0, then
         //     a. Set joinedParamsString to paramStrings[0].
@@ -200,12 +202,12 @@ impl FunctionConstructor {
         }
 
         // 14. Let bodyParseString be the string-concatenation of 0x000A (LINE FEED), bodyString, and 0x000A (LINE FEED).
-        let mut body_parse_string: Vec<u16> = vec![u16::from(b'\n')];
+        let mut body_parse_string: Vector<u16> = Vector::from([u16::from(b'\n')]);
         Utf16View::of_string(&body_string).append_to(&mut body_parse_string);
         body_parse_string.push(u16::from(b'\n'));
 
         // 15. Let sourceString be the string-concatenation of prefix, " anonymous(", joinedParamsString, 0x000A (LINE FEED), ") {", bodyParseString, and "}".
-        let mut source_text: Vec<u16> = prefix.encode_utf16().collect();
+        let mut source_text: Vector<u16> = prefix.encode_utf16().collect();
         source_text.extend(" anonymous(".encode_utf16());
         source_text.extend_from_slice(&parameters_string);
         source_text.extend("\n) {".encode_utf16());

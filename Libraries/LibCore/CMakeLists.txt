@@ -70,6 +70,10 @@ else()
     )
 endif()
 
+if (LADYBIRD_PGO_GENERATE)
+    list(APPEND SOURCES ProcessProfileCounters.cpp)
+endif()
+
 include(CheckIncludeFile)
 
 check_include_file(sys/inotify.h HAVE_INOTIFY)
@@ -78,6 +82,10 @@ if (HAVE_INOTIFY)
     list(APPEND SOURCES FileWatcherInotify.cpp)
 else()
     list(APPEND SOURCES FileWatcherUnimplemented.cpp)
+endif()
+
+if (LINUX)
+    list(APPEND SOURCES Zygote.cpp)
 endif()
 
 # FIXME: Implement MemoryPressure for *BSD
@@ -103,6 +111,7 @@ else ()
 endif()
 
 if (APPLE AND NOT IOS)
+    list(APPEND SOURCES Platform/MainDispatchQueueMacOS.mm)
     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
 endif()
 if (APPLE)

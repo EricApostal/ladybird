@@ -74,23 +74,32 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.build_conversion(BranchCondition::Object, false, dst, value)
             }
             Instruction::ResolveThisBinding => self.build_resolve_this_binding(),
-            Instruction::GetIterator { iterable, mode, .. } => match self.try_build_get_iterator(iterable, mode)? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+            Instruction::GetIterator { iterable, mode, .. } => {
+                match self.try_build_get_iterator(instruction, iterable, mode)? {
+                    Some(flow) => Ok(flow),
+                    None => self.build_generic(instruction, info),
+                }
+            }
             Instruction::IteratorStep {
                 iterator_object,
                 iterator_next,
                 iterator_done,
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |[_, iterator, done]| {
-                [iterator, done]
-            }),
+                ..
+            } => self.build_iterator_step(
+                instruction,
+                iterator_object,
+                iterator_next,
+                iterator_done,
+                |[_, iterator, done]| [iterator, done],
+            ),
             Instruction::IteratorNextUnpack {
                 iterator_object,
                 iterator_next,
                 iterator_done,
                 ..
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |outputs| outputs),
+            } => self.build_iterator_step(instruction, iterator_object, iterator_next, iterator_done, |outputs| {
+                outputs
+            }),
             Instruction::GetObjectPropertyIterator { object, .. } => self.build_get_object_property_iterator(object),
             Instruction::ObjectPropertyIteratorNext {
                 dst_value,
@@ -105,6 +114,7 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::ConcatString { dst, src } => self.build_concat_string(instruction, info, dst, src),
             Instruction::GetById { .. } => self.build_get_by_id(instruction),
             Instruction::PutById { .. } => self.build_put_by_id(instruction),
+            Instruction::DefineField { .. } => self.build_define_field(instruction),
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),

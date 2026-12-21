@@ -41,6 +41,7 @@ use crate::runtime::big_int_constructor::BigIntConstructor;
 use crate::runtime::big_int_prototype::BigIntPrototype;
 use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::boolean_prototype::BooleanPrototype;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::console_object::ConsoleObject;
 use crate::runtime::data_view_constructor::DataViewConstructor;
@@ -170,6 +171,11 @@ use crate::runtime::wrap_for_valid_iterator_prototype::WrapForValidIteratorProto
 use crate::source_code::SourceCode;
 
 pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer = raw_native!(GlobalObject::is_nan);
+pub(crate) static IS_FINITE_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::is_finite);
+/// %parseInt%, which is also `Number.parseInt`, and which JIT code calls inline.
+pub(crate) static PARSE_INT_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::parse_int);
 
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
@@ -199,6 +205,7 @@ define_intrinsics! {
     new_object_shape: NullableMember<Shape>,
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
+    new_promise_shape: NullableMember<Shape>,
     bound_function_shape: NullableMember<Shape>,
     proxy_object_shape: NullableMember<Shape>,
 
@@ -668,7 +675,7 @@ macro_rules! initialize_builtin_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -728,7 +735,7 @@ macro_rules! initialize_builtin_function_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -781,7 +788,7 @@ macro_rules! initialize_typed_array_types {
 
                     initialize_constructor(
                         vm,
-                        &vm.names.$name,
+                        &NAMES.$name,
                         &constructor,
                         Some(prototype.upcast()),
                         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -998,6 +1005,11 @@ impl Intrinsics {
         self.console_object.get().expect("the console object was just created")
     }
 
+    /// The default collator, if the realm has made it (see `default_collator()`).
+    pub fn made_default_collator(&self) -> Option<Gc<Collator>> {
+        self.default_collator.get()
+    }
+
     pub fn default_collator(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
         if self.default_collator.get().is_none() {
             let collator = construct(
@@ -1030,7 +1042,7 @@ impl Intrinsics {
 
         initialize_constructor(
             vm,
-            &vm.names.Iterator,
+            &NAMES.Iterator,
             &constructor,
             None,
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
@@ -1072,14 +1084,14 @@ fn initialize_constructor(
 ) {
     constructor.define_direct_property(
         vm,
-        &vm.names.name,
+        &NAMES.name,
         Value::from_string(PrimitiveString::create_from_fly_string(vm, property_key.as_string())),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
     if let Some(prototype) = prototype {
         prototype.define_direct_property(
             vm,
-            &vm.names.constructor,
+            &NAMES.constructor,
             Value::from_object(constructor.as_gc()),
             constructor_property_attributes,
         );
@@ -1120,7 +1132,7 @@ impl Intrinsics {
     }
 
     fn initialize_intrinsics(&self, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attributes = PropertyAttributes::new;
         let configurable = attributes(Attribute::CONFIGURABLE);
         let writable_configurable = attributes(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -1294,12 +1306,7 @@ impl Intrinsics {
             .upcast(),
         ));
         let global_object_functions = [
-            (
-                &self.is_finite_function,
-                raw_native!(GlobalObject::is_finite),
-                1,
-                &names.isFinite,
-            ),
+            (&self.is_finite_function, IS_FINITE_FUNCTION, 1, &names.isFinite),
             (&self.is_nan_function, IS_NAN_FUNCTION, 1, &names.isNaN),
             (
                 &self.parse_float_function,
@@ -1307,12 +1314,7 @@ impl Intrinsics {
                 1,
                 &names.parseFloat,
             ),
-            (
-                &self.parse_int_function,
-                raw_native!(GlobalObject::parse_int),
-                2,
-                &names.parseInt,
-            ),
+            (&self.parse_int_function, PARSE_INT_FUNCTION, 2, &names.parseInt),
             (
                 &self.decode_uri_function,
                 raw_native!(GlobalObject::decode_uri),
@@ -1553,14 +1555,30 @@ impl Intrinsics {
         let shape = self
             .empty_object_shape()
             .create_prototype_transition(vm, Some(self.regexp_prototype(vm)))
-            .create_put_transition(vm, &vm.names.lastIndex, PropertyAttributes::new(Attribute::WRITABLE));
+            .create_put_transition(vm, &NAMES.lastIndex, PropertyAttributes::new(Attribute::WRITABLE));
         self.new_regexp_object_shape.set(Some(shape));
+        shape
+    }
+
+    pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.new_promise_shape.get() {
+            return shape;
+        }
+        let shape = self
+            .empty_object_shape()
+            .create_prototype_transition(vm, Some(self.promise_prototype(vm)));
+        self.new_promise_shape.set(Some(shape));
         shape
     }
 
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.
     pub fn new_array_shape_if_created(&self) -> Option<Gc<Shape>> {
         self.new_array_shape.get()
+    }
+
+    /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
+    pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.boolean_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as
@@ -1574,28 +1592,18 @@ impl Intrinsics {
         let shape = self
             .empty_object_shape()
             .create_prototype_transition(vm, Some(self.realm.function_prototype()))
-            .create_put_transition(vm, &vm.names.length, attributes)
-            .create_put_transition(vm, &vm.names.name, attributes);
+            .create_put_transition(vm, &NAMES.length, attributes)
+            .create_put_transition(vm, &NAMES.name, attributes);
         self.bound_function_shape.set(Some(shape));
         shape
     }
 
     pub(super) fn data_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
-        self.property_descriptor_shape(
-            vm,
-            &self.data_property_descriptor_shape,
-            &vm.names.value,
-            &vm.names.writable,
-        )
+        self.property_descriptor_shape(vm, &self.data_property_descriptor_shape, &NAMES.value, &NAMES.writable)
     }
 
     pub(super) fn accessor_property_descriptor_shape(&self, vm: &Vm) -> Gc<Shape> {
-        self.property_descriptor_shape(
-            vm,
-            &self.accessor_property_descriptor_shape,
-            &vm.names.get,
-            &vm.names.set,
-        )
+        self.property_descriptor_shape(vm, &self.accessor_property_descriptor_shape, &NAMES.get, &NAMES.set)
     }
 
     /// The shape the four CreateDataProperty calls in FromPropertyDescriptor reach for a complete descriptor.
@@ -1613,8 +1621,8 @@ impl Intrinsics {
             .new_object_shape()
             .create_put_transition(vm, first, DEFAULT_ATTRIBUTES)
             .create_put_transition(vm, second, DEFAULT_ATTRIBUTES)
-            .create_put_transition(vm, &vm.names.enumerable, DEFAULT_ATTRIBUTES)
-            .create_put_transition(vm, &vm.names.configurable, DEFAULT_ATTRIBUTES);
+            .create_put_transition(vm, &NAMES.enumerable, DEFAULT_ATTRIBUTES)
+            .create_put_transition(vm, &NAMES.configurable, DEFAULT_ATTRIBUTES);
         slot.set(Some(shape));
         shape
     }

@@ -21,6 +21,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
@@ -120,6 +121,9 @@ pub(crate) trait Wrappable {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         None
     }
+
+    /// The steps that set up a new wrapper after it has its unforgeable members.
+    fn initialize_wrapper(_vm: &Vm, _wrapper: Gc<Object>) {}
 }
 
 /// The value of the cell of an object of an interface: its implementation, and its wrapper in the main world.
@@ -186,9 +190,8 @@ pub(crate) trait Interface: Wrappable + Trace + Sized + 'static {
     const INTERFACE_NAME: u16;
     /// The name that errors call the interface.
     const NAME: &'static str;
-    /// The interface implemented in C++ that the interface inherits from, if it has unforgeable attributes, which are
-    /// properties of each wrapper.
-    const UNFORGEABLE_ATTRIBUTES_INTERFACE: Option<u16> = None;
+    /// The interface, this one or one it inherits from, whose unforgeable members are properties of each wrapper.
+    const UNFORGEABLE_MEMBERS_INTERFACE: Option<u16> = None;
 
     /// The class of the wrappers of the objects of the interface.
     fn wrapper_class() -> &'static JSHostClass;
@@ -323,7 +326,7 @@ pub(crate) fn this_object(
             return Ok((object, object.shape().realm()));
         }
     }
-    // NB: This runs after the check above, which no Window or Location object passes.
+    // NB: This runs after the check above, which no Window passes.
     perform_a_security_check(vm, this_value, identifier, check_type)?;
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&interface_name])
 }
@@ -642,9 +645,10 @@ fn create_wrapper<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc
             Some(object.as_non_null().cast()),
         )
     };
-    if let Some(interface_name) = T::UNFORGEABLE_ATTRIBUTES_INTERFACE {
+    if let Some(interface_name) = T::UNFORGEABLE_MEMBERS_INTERFACE {
         define_unforgeable_members(vm, realm, wrapper.upcast(), interface_name);
     }
+    T::initialize_wrapper(vm, wrapper.upcast());
     wrapper
 }
 
@@ -875,7 +879,7 @@ pub(crate) fn prototype_from_new_target(
     interface_name: u16,
 ) -> ThrowCompletionOr<Gc<Object>> {
     // 3.2. Let prototype be ? Get(newTarget, "prototype").
-    let prototype = new_target.get(vm, &vm.names.prototype)?;
+    let prototype = new_target.get(vm, &NAMES.prototype)?;
 
     // 3.3. If Type(prototype) is not Object, then:
     if prototype.is_object() {
@@ -1184,7 +1188,7 @@ pub(crate) fn define_indexed_properties_iterator(vm: &Vm, realm: Gc<Realm>, prot
     prototype.define_direct_property(
         vm,
         &PropertyKey::from(vm.well_known_symbols().iterator),
-        array_prototype.get_without_side_effects(vm, &vm.names.values),
+        array_prototype.get_without_side_effects(vm, &NAMES.values),
         PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
 }
@@ -1193,7 +1197,7 @@ pub(crate) fn define_indexed_properties_iterator(vm: &Vm, realm: Gc<Realm>, prot
 /// properties, which are those of %Array.prototype%, https://webidl.spec.whatwg.org/#define-the-iteration-methods
 pub(crate) fn define_value_iterator_properties(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {
     let array_prototype = realm.intrinsics().array_prototype(vm);
-    let names = &vm.names;
+    let names = &NAMES;
     for name in [&names.entries, &names.keys, &names.values, &names.forEach] {
         prototype.define_direct_property(
             vm,
@@ -1251,13 +1255,13 @@ pub(crate) fn define_unscopables(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object
 pub(crate) fn define_callback_interface_object_properties(vm: &Vm, constructor: Gc<Object>, name: &str) {
     constructor.define_direct_property(
         vm,
-        &vm.names.length,
+        &NAMES.length,
         Value::from_i32(0),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
     constructor.define_direct_property(
         vm,
-        &vm.names.name,
+        &NAMES.name,
         ascii_string(vm, name),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
@@ -1291,20 +1295,20 @@ pub(crate) fn define_interface_object_properties(
     }
     constructor.define_direct_property(
         vm,
-        &vm.names.length,
+        &NAMES.length,
         Value::from_f64(f64::from(length)),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
     constructor.define_direct_property(
         vm,
-        &vm.names.name,
+        &NAMES.name,
         ascii_string(vm, name),
         PropertyAttributes::new(Attribute::CONFIGURABLE),
     );
     let prototype = interface_prototype_object(realm, interface_name);
     constructor.define_direct_property(
         vm,
-        &vm.names.prototype,
+        &NAMES.prototype,
         Value::from_object(prototype),
         PropertyAttributes::new(0),
     );

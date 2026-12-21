@@ -20,14 +20,6 @@ function (generate_css_implementation)
         arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/Enums.json"
     )
 
-    invoke_py_header_generator(
-        "MediaFeatureID.h"
-        "generate_libweb_css_media_feature_id.py"
-        "${LIBWEB_INPUT_FOLDER}/CSS/MediaFeatures.json"
-        "CSS/MediaFeatureID.h"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/CSS/MediaFeatures.json"
-    )
-
     invoke_py_generator(
         "PropertyID.cpp"
         "generate_libweb_css_property_id.py"
@@ -96,7 +88,6 @@ function (generate_css_implementation)
     set(CSS_GENERATED_HEADERS
        "CSS/Enums.h"
        "CSS/Keyword.h"
-       "CSS/MediaFeatureID.h"
        "CSS/PropertyID.h"
        "CSS/PseudoClass.h"
        "CSS/PseudoElement.h"
@@ -263,6 +254,7 @@ function (generate_js_bindings target)
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/named_and_indexed_properties.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/operations.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/overload_resolution.py"
+        "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/property_keys.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/realms.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_bindings.py"
         "${LADYBIRD_SOURCE_DIR}/Meta/Generators/libweb_bindings/rust_cpp_steps.py"

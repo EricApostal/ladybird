@@ -35,10 +35,12 @@
 #include <LibWebView/ImageDecoderControlClient.h>
 #include <LibWebView/RecentLossCounter.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ScreenCaptureServerControlClient.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/VideoDecoderServerControlClient.h>
 #include <MediaServer/SandboxPolicy.h>
 #include <RequestServer/SandboxPolicy.h>
+#include <ScreenCaptureServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
 #include <VideoDecoderServer/SandboxPolicy.h>
 #include <WebRTCClient/SandboxPolicy.h>
@@ -249,6 +251,9 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
 
         OwnPtr<CrashReport> crash_report;
         OwnPtr<Core::File> crash_report_child_file;
+#if defined(AK_OS_LINUX)
+        Core::Handle crash_report_child_handle;
+#endif
 #if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
         if (WebView::Application::web_content_options().is_test_mode == IsTestMode::No) {
             auto report = CrashReport::create(process_type);
@@ -261,13 +266,23 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
 #    if defined(AK_OS_WINDOWS)
                 options.inherited_handles.append({ "crash-report"sv, crash_report->handle() });
 #    else
-                // Reserve a distinct destination so dup2 clears close-on-exec
-                // in the child, including on the Linux fork/exec path.
-                auto child_fd = TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0));
-                crash_report_child_file = TRY(Core::File::adopt_fd(child_fd, Core::File::OpenMode::Write));
-                options.file_actions.append(Core::FileAction::DupFd { .write_fd = crash_report->fd(), .fd = child_fd });
-                process_arguments.append("--crash-report-fd"sv);
-                process_arguments.append(ByteString::number(crash_report_child_file->fd()));
+#        if defined(AK_OS_LINUX)
+                // A renderer may be made as a copy of the zygote, whose arguments are those of every renderer, so what
+                // belongs to one renderer goes to it as a handle.
+                if (process_type == ProcessType::WebContent) {
+                    crash_report_child_handle = Core::Handle::adopt(TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0)));
+                    options.inherited_handles.append({ "crash-report"sv, crash_report_child_handle });
+                } else
+#        endif
+                {
+                    // Reserve a distinct destination so dup2 clears close-on-exec
+                    // in the child, including on the Linux fork/exec path.
+                    auto child_fd = TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0));
+                    crash_report_child_file = TRY(Core::File::adopt_fd(child_fd, Core::File::OpenMode::Write));
+                    options.file_actions.append(Core::FileAction::DupFd { .write_fd = crash_report->fd(), .fd = child_fd });
+                    process_arguments.append("--crash-report-fd"sv);
+                    process_arguments.append(ByteString::number(crash_report_child_file->fd()));
+                }
 #    endif
             }
         }
@@ -508,6 +523,21 @@ static ErrorOr<NonnullRefPtr<CameraServerControlClient>> launch_camera_server_pr
         arguments.append("--headless"sv);
 
     return launch_server_process_for<CameraServerControlClient>(owner_child_id, is_private, "ladybird-camera"sv, arguments, CameraServer::sandbox_policy());
+}
+
+// NB: Tests script the synthetic sources, which a server that captures the screen would take for misbehaviour.
+bool screen_capture_server_uses_synthetic_sources()
+{
+    return WebView::Application::browser_options().headless_mode.has_value() || WebView::Application::web_content_options().is_test_mode == IsTestMode::Yes;
+}
+
+ErrorOr<NonnullRefPtr<ScreenCaptureServerControlClient>> launch_screen_capture_server_process(u64 owner_child_id, IsPrivate is_private)
+{
+    Vector<ByteString> arguments;
+    if (screen_capture_server_uses_synthetic_sources())
+        arguments.append("--headless"sv);
+
+    return launch_server_process_for<ScreenCaptureServerControlClient>(owner_child_id, is_private, "ladybird-screen"sv, arguments, ScreenCaptureServer::sandbox_policy());
 }
 
 ErrorOr<NonnullRefPtr<MediaClient::MediaServerControllerClient>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)

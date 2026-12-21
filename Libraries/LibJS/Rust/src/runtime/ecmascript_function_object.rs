@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::{Cell, OnceCell};
+use core::cell::{Cell, OnceCell, Ref};
 use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
 
@@ -29,6 +29,7 @@ use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{create_unmapped_arguments_object, new_call_environment};
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldDefinition};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -56,10 +57,6 @@ struct ClassData {
     private_methods: Vec<PrivateElement>, // [[PrivateMethods]]
     /// The [[ClassFieldInitializerName]] of an initializer of a field whose key is computed.
     class_field_initializer_name: ClassFieldInitializerName,
-    /// The shape of the objects InitializeInstanceElements initialized for this derived constructor, while it was
-    /// always the same one (see record_instance_elements_shape()).
-    instance_elements_shape: Option<Gc<Shape>>,
-    instance_elements_shape_varies: bool,
 }
 
 /// The parts of a class constructor, or of a field initializer, that the interpreter does not read.
@@ -86,8 +83,8 @@ pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_own_property: EcmascriptFunctionObject::internal_get_own_property,
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
-    is_cacheable_for_absence_of: |_, vm, property_key| {
-        *property_key != vm.names.prototype && *property_key != vm.names.length && *property_key != vm.names.name
+    is_cacheable_for_absence_of: |_, _, property_key| {
+        *property_key != NAMES.prototype && *property_key != NAMES.length && *property_key != NAMES.name
     },
     // NB: The non-enumerable lazy properties shadow enumerable ones of the prototype chain.
     eligible_for_own_property_enumeration_fast_path: Some(|object| {
@@ -177,13 +174,16 @@ pub fn value_as_ecmascript_function_object(value: Value) -> Option<Gc<Ecmascript
     as_ecmascript_function_object(value.as_object())
 }
 
-fn performs_prepare_for_tail_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
+/// Whether `function` is one of the builtins that forward their call to another function, whose frames the legacy
+/// `caller` property and stack traces skip: JIT code calls and constructs their targets without them.
+pub(crate) fn forwards_its_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
     let Some(function) = function.upcast::<Object>().downcast::<RawNativeFunction>() else {
         return false;
     };
     FunctionPrototype::is_call_function(vm, &function)
         || FunctionPrototype::is_apply_function(vm, &function)
         || ReflectObject::is_apply_function(vm, &function)
+        || ReflectObject::is_construct_function(vm, &function)
 }
 
 fn prototype_for_function_kind(realm: Gc<Realm>, kind: FunctionKind) -> Gc<Object> {
@@ -444,7 +444,7 @@ impl EcmascriptFunctionObject {
         self.insert_properties(
             vm,
             0,
-            &[(&vm.names.length, attributes), (&vm.names.name, attributes)],
+            &[(&NAMES.length, attributes), (&NAMES.name, attributes)],
             &[Value::from_i32(self.function_length()), Value::from_string(name_string)],
         );
     }
@@ -472,46 +472,59 @@ impl EcmascriptFunctionObject {
         } else {
             let shape = self.shape();
             debug_assert!(
-                shape
-                    .lookup(&vm.names.length)
-                    .is_some_and(|metadata| metadata.offset == 0)
-                    && shape
-                        .lookup(&vm.names.name)
-                        .is_some_and(|metadata| metadata.offset == 1),
+                shape.lookup(&NAMES.length).is_some_and(|metadata| metadata.offset == 0)
+                    && shape.lookup(&NAMES.name).is_some_and(|metadata| metadata.offset == 1),
                 "a function with a lazy prototype has its length and name first"
             );
             2
         };
         if self.shape().property_count() == index {
-            self.define_direct_property(vm, &vm.names.prototype, Value::from_object(prototype), attributes);
+            self.define_direct_property(vm, &NAMES.prototype, Value::from_object(prototype), attributes);
             return;
         }
         self.insert_properties(
             vm,
             index,
-            &[(&vm.names.prototype, attributes)],
+            &[(&NAMES.prototype, attributes)],
             &[Value::from_object(prototype)],
         );
     }
 
     /// Whether the function has the property `property_key` without having made it yet, which looking it up makes.
-    #[cfg(feature = "jit")]
-    pub(crate) fn has_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) -> bool {
+    pub(crate) fn has_lazy_property(&self, property_key: &PropertyKey) -> bool {
         (self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name))
+            && (*property_key == NAMES.length || *property_key == NAMES.name))
             || (self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-                && *property_key == vm.names.prototype)
+                && *property_key == NAMES.prototype)
+    }
+
+    /// The value of "length" or "name" while the function has not made them yet, which is the value making them gives
+    /// them, or `None`.
+    pub(crate) fn lazy_length_or_name(&self, vm: &Vm, property_key: &PropertyKey) -> Option<Value> {
+        if !self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
+            return None;
+        }
+        if *property_key == NAMES.length {
+            return Some(Value::from_i32(self.function_length()));
+        }
+        if *property_key == NAMES.name {
+            return Some(Value::from_string(PrimitiveString::create_from_fly_string(
+                vm,
+                &self.name(),
+            )));
+        }
+        None
     }
 
     pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
         if self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name)
+            && (*property_key == NAMES.length || *property_key == NAMES.name)
         {
             self.reify_lazy_length_and_name(vm);
         }
 
         if self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-            && *property_key == vm.names.prototype
+            && *property_key == NAMES.prototype
         {
             self.instantiate_lazy_prototype(vm);
         }
@@ -533,9 +546,9 @@ impl EcmascriptFunctionObject {
                 vm,
                 0,
                 &[
-                    (&vm.names.length, length_and_name_attributes),
-                    (&vm.names.name, length_and_name_attributes),
-                    (&vm.names.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
+                    (&NAMES.length, length_and_name_attributes),
+                    (&NAMES.name, length_and_name_attributes),
+                    (&NAMES.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
                 ],
                 &[
                     Value::from_i32(self.function_length()),
@@ -552,7 +565,7 @@ impl EcmascriptFunctionObject {
     /// The object a lazy "prototype" property holds, made as MakeConstructor would make it.
     fn create_prototype_object(&self, vm: &Vm) -> Gc<Object> {
         debug_assert!(
-            self.shape().lookup(&vm.names.prototype).is_none(),
+            self.shape().lookup(&NAMES.prototype).is_none(),
             "a function with a lazy prototype does not have one yet"
         );
         let realm = self.realm().expect("an ECMAScript function has a realm");
@@ -754,17 +767,10 @@ impl EcmascriptFunctionObject {
             }
 
             // b. Let initializeResult be Completion(InitializeInstanceElements(thisArgument, F)).
-            let initialize_result =
-                this_argument.initialize_instance_elements(vm, function.as_ecmascript_function_gc());
-
             // c. If initializeResult is an abrupt completion, then
-            if let Err(throw) = initialize_result {
-                // i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
-                vm.pop_execution_context();
-
-                // ii. Return ? initializeResult.
-                return Err(throw);
-            }
+            //    i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
+            //    ii. Return ? initializeResult.
+            // NB: The bytecode of the constructor does this before anything else.
         }
 
         // 7. Let constructorEnv be the LexicalEnvironment of calleeContext.
@@ -894,26 +900,16 @@ impl EcmascriptFunctionObject {
 
     // 10.2.1.2 OrdinaryCallBindThis ( F, calleeContext, thisArgument ), https://tc39.es/ecma262/#sec-ordinarycallbindthis
     pub fn ordinary_call_bind_this(&self, vm: &Vm, callee_context: &ExecutionContext, this_argument: Value) {
-        if let Some(this_value) =
-            self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument)
-        {
-            callee_context.this_value.set(this_value);
-        }
+        let this_value = self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument);
+        callee_context.this_value.set(this_value);
     }
 
-    /// OrdinaryCallBindThis() for a call whose callee context has `local_env` as its LexicalEnvironment: binds and
-    /// returns the this value, or returns nothing if the function's this is lexical.
-    pub fn resolve_and_bind_this(
-        &self,
-        vm: &Vm,
-        local_env: Option<Gc<Environment>>,
-        this_argument: Value,
-    ) -> Option<Value> {
-        // 1. Let thisMode be F.[[ThisMode]].
-        // If thisMode is lexical, return unused.
-        if self.this_mode() == ThisMode::Lexical {
-            return None;
-        }
+    /// Binds and returns the this value for a call that uses its receiver and has `local_env` as its LexicalEnvironment.
+    pub fn resolve_and_bind_this(&self, vm: &Vm, local_env: Option<Gc<Environment>>, this_argument: Value) -> Value {
+        // 1. Let thisMode be func.[[ThisMode]].
+        // 2. If thisMode is lexical, return unused.
+        // NB: Callers skip OrdinaryCallBindThis for functions that do not use the supplied receiver, including arrows.
+        debug_assert!(self.uses_this() && self.this_mode() != ThisMode::Lexical);
 
         // 3. Let calleeRealm be F.[[Realm]].
         let callee_realm = self.realm().expect("an ECMAScript function has a realm");
@@ -958,7 +954,7 @@ impl EcmascriptFunctionObject {
         }
 
         // 10. Return unused.
-        Some(this_value)
+        this_value
     }
 
     /// The LexicalEnvironment and VariableEnvironment of a call of the function in an inline frame: a new function
@@ -1005,8 +1001,7 @@ impl EcmascriptFunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.name, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.name, &mut descriptor).must();
     }
 
     pub fn set_inferred_name(&self, vm: &Vm, name: &ClassElementName, prefix: Option<&str>) {
@@ -1030,7 +1025,7 @@ impl EcmascriptFunctionObject {
 
     pub fn name(&self) -> Utf16FlyString {
         if self.has_flag(ecmascript_function_flags::HAS_CUSTOM_NAME)
-            && let Some(metadata) = self.shape().lookup(&Vm::of_cell(self).names.name)
+            && let Some(metadata) = self.shape().lookup(&NAMES.name)
         {
             let name = self.get_direct(metadata.offset);
             if name.is_string() {
@@ -1061,48 +1056,15 @@ impl EcmascriptFunctionObject {
             .get_or_init(Box::default)
     }
 
-    /// Remembers that InitializeInstanceElements for this derived constructor initializes an object of `shape`, which
-    /// JIT code can rely on while it is always the same one (see instance_elements_shape()).
-    pub fn record_instance_elements_shape(&self, vm: &Vm, shape: Gc<Shape>) {
-        let Some(class_data) = self.class_data() else {
-            return;
-        };
-        {
-            let class_data = class_data.borrow();
-            if class_data.instance_elements_shape_varies || class_data.instance_elements_shape == Some(shape) {
-                return;
-            }
-        }
-        let mut class_data = class_data.borrow_mut(vm);
-        if class_data.instance_elements_shape.is_some() {
-            class_data.instance_elements_shape = None;
-            class_data.instance_elements_shape_varies = true;
-        } else {
-            class_data.instance_elements_shape = Some(shape);
-        }
-    }
-
-    /// The shape of every object InitializeInstanceElements initialized for this derived constructor so far, if there
-    /// was one and it was always the same.
-    pub fn instance_elements_shape(&self) -> Option<Gc<Shape>> {
-        self.class_data()?.borrow().instance_elements_shape
-    }
-
-    pub fn has_class_data(&self) -> bool {
-        self.class_data().is_some_and(|class_data| {
-            let class_data = class_data.borrow();
-            !class_data.fields.is_empty() || !class_data.private_methods.is_empty()
-        })
-    }
-
     pub fn fields_count(&self) -> usize {
         self.class_data()
             .map_or(0, |class_data| class_data.borrow().fields.len())
     }
 
-    /// A copy of the field record at `index` of [[Fields]].
-    pub fn field(&self, index: usize) -> ClassFieldDefinition {
-        self.class_data().expect("the function has class data").borrow().fields[index].clone()
+    /// The field record at `index` of [[Fields]], to which nothing adds once the class is defined.
+    pub fn field(&self, index: usize) -> Ref<'_, ClassFieldDefinition> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.fields[index])
     }
 
     pub fn add_field(&self, vm: &Vm, field: ClassFieldDefinition) {
@@ -1114,13 +1076,10 @@ impl EcmascriptFunctionObject {
             .map_or(0, |class_data| class_data.borrow().private_methods.len())
     }
 
-    /// A copy of the element at `index` of [[PrivateMethods]].
-    pub fn private_method(&self, index: usize) -> PrivateElement {
-        self.class_data()
-            .expect("the function has class data")
-            .borrow()
-            .private_methods[index]
-            .clone()
+    /// The element at `index` of [[PrivateMethods]], to which nothing adds once the class is defined.
+    pub fn private_method(&self, index: usize) -> Ref<'_, PrivateElement> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.private_methods[index])
     }
 
     pub fn add_private_method(&self, vm: &Vm, method: PrivateElement) {
@@ -1153,8 +1112,12 @@ impl EcmascriptFunctionObject {
         self.shared_data().can_inline_call()
     }
 
+    pub fn can_inline_async_call(&self) -> bool {
+        self.shared_data().can_inline_async_call()
+    }
+
     pub fn inline_call_executable(&self) -> Gc<Executable> {
-        assert!(self.can_inline_call());
+        assert!(self.can_inline_call() || self.can_inline_async_call());
         self.shared_data()
             .executable()
             .expect("a function that can be called inline has an executable")
@@ -1297,9 +1260,11 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             };
 
-            // NB: The spec has these built-ins perform PrepareForTailCall(), which discards their execution context
-            //     before they call this function. We don't implement it, so skip the frames we keep for them.
-            if performs_prepare_for_tail_call(vm, function) {
+            // NB: The spec has call, apply and Reflect.apply perform PrepareForTailCall(), which discards their
+            //     execution context before they call this function. We don't implement it, so skip the frames we keep
+            //     for them. JIT code calls and constructs the targets of these builtins and of Reflect.construct
+            //     without a frame of the builtin, so the frame of Reflect.construct is skipped too.
+            if forwards_its_call(vm, function) {
                 return ControlFlow::Continue(());
             }
 
@@ -1371,7 +1336,7 @@ impl EcmascriptFunctionObject {
         if self.has_simple_parameter_list() {
             arguments_object.define_direct_property(
                 vm,
-                &vm.names.callee,
+                &NAMES.callee,
                 Value::from_object(self.as_function_object_gc()),
                 PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
             );

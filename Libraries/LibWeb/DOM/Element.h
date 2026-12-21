@@ -279,7 +279,7 @@ public:
     void record_style_environment_change();
 
     // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
-    virtual bool supports_dimension_attributes() const { return false; }
+    virtual bool supports_dimension_attributes() const { return is_html_iframe_element(); }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
     // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
@@ -693,11 +693,6 @@ public:
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
 
-    virtual GC::Ptr<GC::Function<void()>> take_lazy_load_resumption_steps(Badge<DOM::Document>)
-    {
-        return nullptr;
-    }
-
     // https://drafts.csswg.org/css-position-4/#in-the-top-layer
     // An element el is in the top layer if el is contained in its node document’s top layer
     // but not contained in its node document’s pending top layer removals.
@@ -830,7 +825,51 @@ private:
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
 
-    using PseudoElementData = HashMap<CSS::PseudoElement, GC::Ref<PseudoElement>>;
+    // The pseudo-elements of the element, by type.
+    // NB: An element has few pseudo-elements, usually ::before or ::after, so they are kept in a short list searched in
+    //     order, which keeps them in the list's own block rather than in a hash table of eight buckets.
+    class PseudoElementData {
+    public:
+        AK_ALLOC_WITH_KMALLOC;
+
+        struct Entry {
+            CSS::PseudoElement key;
+            GC::Ref<PseudoElement> value;
+        };
+
+        Optional<GC::Ref<PseudoElement>> get(CSS::PseudoElement type) const
+        {
+            for (auto const& entry : m_entries) {
+                if (entry.key == type)
+                    return entry.value;
+            }
+            return {};
+        }
+
+        void set(CSS::PseudoElement type, GC::Ref<PseudoElement> value)
+        {
+            for (auto& entry : m_entries) {
+                if (entry.key == type) {
+                    entry.value = value;
+                    return;
+                }
+            }
+            m_entries.append({ type, value });
+        }
+
+        void remove(CSS::PseudoElement type)
+        {
+            m_entries.remove_first_matching([&](auto const& entry) { return entry.key == type; });
+        }
+
+        auto begin() { return m_entries.begin(); }
+        auto end() { return m_entries.end(); }
+        auto begin() const { return m_entries.begin(); }
+        auto end() const { return m_entries.end(); }
+
+    private:
+        Vector<Entry, 2> m_entries;
+    };
 
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
     friend class SlottableMixin;

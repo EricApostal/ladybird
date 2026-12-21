@@ -49,7 +49,6 @@ use crate::html::focus::FocusTrigger;
 use crate::html::focus::RequestedFocusVisibility;
 use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -81,10 +80,10 @@ impl PopoverAttributeState {
 /// is in.
 fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<PopoverAttributeState> {
     let value = value?;
-    if equals_ignoring_case(value, "") || equals_ignoring_case(value, "auto") {
+    if value.eq_ignore_ascii_case("") || value.eq_ignore_ascii_case("auto") {
         return Some(PopoverAttributeState::Auto);
     }
-    if equals_ignoring_case(value, "hint") {
+    if value.eq_ignore_ascii_case("hint") {
         return Some(PopoverAttributeState::Hint);
     }
     Some(PopoverAttributeState::Manual)
@@ -93,7 +92,7 @@ fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<Popover
 /// The state of the popover attribute of `element`, or none for the No Popover state.
 pub fn popover_attribute_state(main_thread: &MainThread<'_>, element: NodeRef) -> Option<PopoverAttributeState> {
     let element = element.read(main_thread).as_element()?;
-    popover_value_to_state(attribute(element, "popover").map(|value| value.units()))
+    popover_value_to_state(attribute(element, ak::fly_string_raw!("popover")).map(|value| value.units()))
 }
 
 /// What a popover was opened as.

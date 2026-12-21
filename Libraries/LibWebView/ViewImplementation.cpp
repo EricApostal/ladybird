@@ -22,6 +22,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibURL/InternalURLs.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -34,9 +35,11 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/HelperProcess.h>
@@ -151,6 +154,8 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
     m_tab_indicators.on_visibility_change = [this](TabIndicator indicator, bool visible) {
         if (indicator == TabIndicator::PlayingAudio)
             m_playing_audio_indicator_transitions.append(visible);
+        if (indicator == TabIndicator::SharingDisplay && !visible)
+            m_shared_display_sources.clear();
         if (on_tab_indicator_change)
             on_tab_indicator_change(indicator, visible);
     };
@@ -175,6 +180,13 @@ ViewImplementation::~ViewImplementation()
     // a change in what the tab shows.
     on_url_change = nullptr;
     on_tab_indicator_change = nullptr;
+    // Neither must the requests for credentials of the navigations that end with the view.
+    on_request_authentication = nullptr;
+    on_cancel_authentication_request = nullptr;
+    on_page_cover_change = nullptr;
+    m_authentication_requests.clear();
+    m_shown_authentication_request.clear();
+    m_page_cover_hold_of_the_shown_authentication_request = nullptr;
     // Closing the page ends its WebAuthn ceremonies, which must not reach for a prompt of the frontend either.
     on_request_passkey_choice = nullptr;
     on_request_security_key_prompt = nullptr;
@@ -188,6 +200,8 @@ ViewImplementation::~ViewImplementation()
     // location in every view that shows the site, and this one is on its way out.
     all_views().remove(m_view_id);
     session().permission_manager->remove_view(view_id());
+    // NB: The view has left the views, so the sharing that ends with the tab is not shown on its way out.
+    DisplayCaptureManager::the().tab_will_close(view_id());
     if (m_top_level_traversable) {
         m_top_level_traversable->clear_ongoing_navigation();
         update_state_of_discarded_tab();
@@ -284,6 +298,8 @@ void ViewImplementation::did_update_url()
     if (auto page = traversable().display_page(); page && page->routed_connection())
         page->routed_connection()->update_capture_permissions();
     update_displayed_url();
+    if (is_extension_popup())
+        Application::the().refresh_tab_list();
     ExtensionTabs::view_did_change(*this);
 }
 
@@ -346,9 +362,15 @@ void ViewImplementation::ignore_pending_permission_prompts()
     auto pending_prompts = move(m_pending_permission_prompts);
     m_held_permission_prompt_for_testing.clear();
     m_held_permission_prompt_release_waiters_for_testing.clear();
+    if (!pending_prompts.is_empty() && on_cancel_permission_prompts) {
+        // Withdraw queued prompts before the visible one so the UI never shows the next prompt.
+        Vector<PermissionPromptRequest, 1> requests;
+        requests.ensure_capacity(pending_prompts.size());
+        for (auto& pending : pending_prompts.in_reverse())
+            requests.unchecked_append(move(pending.request));
+        on_cancel_permission_prompts(requests);
+    }
     for (auto& pending : pending_prompts) {
-        if (on_cancel_permission_prompt)
-            on_cancel_permission_prompt(pending.request);
         for (auto& waiter : pending.waiters)
             waiter(Web::Permissions::PromptOutcome::Ignored);
     }
@@ -511,6 +533,9 @@ void ViewImplementation::update_displayed_url()
     auto displayed_url = url();
     if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
         displayed_url = *browser_ui_load_url;
+    // NB: The page that the view shows is covered, so that it is not taken for the one that asks to sign in.
+    if (m_url_of_the_navigation_that_covers_the_page.has_value())
+        displayed_url = *m_url_of_the_navigation_that_covers_the_page;
     auto displayed_url_without_fragment_directive = displayed_url;
     if (auto const& raw_fragment = displayed_url_without_fragment_directive.fragment(); raw_fragment.has_value()) {
         if (auto position = raw_fragment->find(":~:"sv); position.has_value())
@@ -717,6 +742,41 @@ void ViewImplementation::set_current_tab_of_window(bool current_tab_of_window)
 // The user would notice that a tab stopped playing sound, so a tab that just did is likely to play more.
 static constexpr auto time_silent_before_discarding = AK::Duration::from_seconds(60);
 
+static constexpr DiscardBlockers discard_blocker_of(CaptureDevice device)
+{
+    switch (device) {
+    case CaptureDevice::Microphone:
+        return DiscardBlockers::CapturingAudio;
+    case CaptureDevice::Camera:
+        return DiscardBlockers::CapturingVideo;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+DiscardBlockers ViewImplementation::discard_blockers_of_activity(MonotonicTime now) const
+{
+    // A tab that the user hears, that listens to, watches or follows them, or that shares their screen, would stop doing
+    // it.
+    auto blockers = DiscardBlockers::None;
+    if (is_playing_audio())
+        blockers |= DiscardBlockers::PlayingAudio;
+    else if (m_stopped_playing_audio_time.has_value() && now - *m_stopped_playing_audio_time < time_silent_before_discarding)
+        blockers |= DiscardBlockers::RecentlyPlayedAudio;
+    for (auto device : CAPTURE_DEVICES) {
+        if (is_capturing(device))
+            blockers |= discard_blocker_of(device);
+    }
+    if (m_tab_indicators.is_active(TabIndicator::UsingLocation))
+        blockers |= DiscardBlockers::UsingLocation;
+    if (is_sharing_display())
+        blockers |= DiscardBlockers::SharingDisplay;
+
+    // A view that this one owns, such as a Picture-in-Picture window, shows the user what the tab does.
+    if (m_owned_view_count > 0)
+        blockers |= DiscardBlockers::OwnsAView;
+    return blockers;
+}
+
 bool ViewImplementation::may_be_discarded(DiscardReason reason, AK::Duration minimum_time_hidden, MonotonicTime now) const
 {
     if (m_discard_requested || !m_hidden_since.has_value() || now - *m_hidden_since < minimum_time_hidden)
@@ -749,24 +809,9 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
     if (m_crash_state.has_value())
         blockers |= DiscardBlockers::Crashed;
 
-    // A tab that the user hears, or that listens or follows them, would stop doing it.
-    // NB: The user who asks to unload the tab stops all of that on purpose.
-    if (reason != DiscardReason::UserRequest) {
-        if (is_playing_audio())
-            blockers |= DiscardBlockers::PlayingAudio;
-        else if (m_stopped_playing_audio_time.has_value() && now - *m_stopped_playing_audio_time < time_silent_before_discarding)
-            blockers |= DiscardBlockers::RecentlyPlayedAudio;
-        if (is_capturing_audio())
-            blockers |= DiscardBlockers::CapturingAudio;
-        if (is_capturing_video())
-            blockers |= DiscardBlockers::CapturingVideo;
-        if (m_tab_indicators.is_active(TabIndicator::UsingLocation))
-            blockers |= DiscardBlockers::UsingLocation;
-
-        // A view that this one owns, such as a Picture-in-Picture window, shows the user what the tab does.
-        if (m_owned_view_count > 0)
-            blockers |= DiscardBlockers::OwnsAView;
-    }
+    // NB: The user who asks to unload the tab stops what it does on purpose.
+    if (reason != DiscardReason::UserRequest)
+        blockers |= discard_blockers_of_activity(now);
     if (m_devtools_connected)
         blockers |= DiscardBlockers::DevToolsConnected;
 
@@ -1137,13 +1182,17 @@ void ViewImplementation::load_html(StringView html)
         set_loading_state(true);
 }
 
-void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, URL::URL const& url, Web::HTML::CrossProcessId document_state_id)
+void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, Web::HTML::CrossProcessId document_state_id)
 {
     if (!Application::settings().config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates))
         return;
 
     // Only the error page the view still displays may ask, and not once another navigation has started.
     if (traversable().has_uncommitted_navigation() || traversable().session_history().current_entry().document_state->id != document_state_id)
+        return;
+
+    auto url = traversable().session_history().current_entry().url;
+    if (!url.host().has_value())
         return;
 
     // Snapshot the rejected certificate so trusting it cannot trust a later rejection for the same host.
@@ -1174,7 +1223,7 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
     }
 
     m_certificate_warning = move(warning);
-    load(traversable().prepare_navigation(URL::URL::about("certificate"sv), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+    load(traversable().prepare_navigation(URL::about_certificate(), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
 }
 
 void ViewImplementation::answer_certificate_warning(Badge<CertificateUI>, URL::URL const& url, StringView fingerprint, bool trust)
@@ -1219,7 +1268,7 @@ void ViewImplementation::reload(BypassCache bypass_cache)
         return;
     }
 
-    if (m_certificate_warning.has_value() && url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+    if (m_certificate_warning.has_value() && url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes)) {
         auto const& settings = Application::settings();
         auto const& warning = *m_certificate_warning;
         if (!settings.config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates)
@@ -1297,28 +1346,22 @@ void ViewImplementation::did_end_uncommitted_navigation(StringView reason)
     dump_session_history(reason);
 }
 
-void ViewImplementation::traverse_the_history_by_delta(
-    int delta,
-    CheckForCancelation check_for_cancelation,
-    Function<void()> on_ready)
+void ViewImplementation::traverse_the_history_by_delta(int delta, Function<void()> on_ready)
 {
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
     prepare_for_navigation_after_crash();
-    traversable().traverse_the_history_by_delta(delta, check_for_cancelation, move(on_ready));
+    traversable().traverse_the_history_by_delta(delta, move(on_ready));
 }
 
-void ViewImplementation::traverse_the_history_to_step(
-    i32 step,
-    CheckForCancelation check_for_cancelation,
-    Function<void()> on_ready)
+void ViewImplementation::traverse_the_history_to_step(i32 step, Function<void()> on_ready)
 {
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
     prepare_for_navigation_after_crash();
-    traversable().traverse_the_history_to_step(step, check_for_cancelation, move(on_ready));
+    traversable().traverse_the_history_to_step(step, move(on_ready));
 }
 
 void ViewImplementation::will_apply_history_traversal_step(Web::HTML::CrossProcessId operation_id)
@@ -1360,7 +1403,7 @@ void ViewImplementation::did_not_apply_reload()
 void ViewImplementation::did_commit_history_step()
 {
     // A pending certificate warning belongs to the about:certificate page that shows it.
-    if (m_certificate_warning.has_value() && !url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+    if (m_certificate_warning.has_value() && !url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes))
         m_certificate_warning.clear();
 
     did_update_url();
@@ -1659,11 +1702,23 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     send_queued_input_events();
 }
 
-// Input waits while the compositor decides whether it forwards a key event, so a key it hands back is not overtaken.
+// Input waits for the compositor to finish scrolling for a key, so later input cannot overtake it.
 void ViewImplementation::send_queued_input_events()
 {
+    bool awaiting_scroll_change = false;
     bool has_earlier_pinch_yet_to_zoom = false;
     for (size_t index = 0; index < m_pending_input_events.size(); ++index) {
+        auto const& event = m_pending_input_events[index].event;
+        // A middle press may start a scroll, and its release or Escape may end it. Wait for the page to say which
+        // happened before deciding whether a later press ends the scroll.
+        if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && key->type == Web::KeyEvent::Type::KeyDown && key->key == Web::UIEvents::KeyCode::Key_Escape && m_middle_button_scroll.has_value())
+            awaiting_scroll_change = true;
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && is_mouse_input(*mouse)) {
+            if (awaiting_scroll_change && mouse->type == Web::MouseEvent::Type::MouseDown)
+                return;
+            if (mouse->button == Web::UIEvents::MouseButton::Middle && first_is_one_of(mouse->type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp))
+                awaiting_scroll_change = true;
+        }
         // Pinches in different processes share the tab's visual viewport. A later pinch must not zoom it before an
         // earlier frame has dispatched its wheel event and, if uncanceled, returned for the zoom. A pinch the
         // compositor zoomed for holds back nothing, so a busy page does not hold back the zoom.
@@ -1673,6 +1728,9 @@ void ViewImplementation::send_queued_input_events()
             send_input_event(index);
         if (auto const* pinch_event = m_pending_input_events[index].event.get_pointer<Web::PinchEvent>())
             has_earlier_pinch_yet_to_zoom = !pinch_event->async_zoom_performed_default_action;
+        // The press goes straight to the page. Its release through the compositor could otherwise arrive first.
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && mouse->ends_middle_button_scroll)
+            return;
         if (m_pending_input_events[index].awaits_compositor_dispatch())
             return;
     }
@@ -1711,14 +1769,11 @@ void ViewImplementation::send_input_event(size_t index)
     pending.sent = true;
     pending.event.visit(
         [&](Web::KeyEvent const& event) {
-            // The compositor scrolls for the event when it may, then forwards the event to WebContent behind the scroll
-            // updates that produced, or hands it back for direct dispatch.
-            if (pending.endpoint == page() && page().handle_and_dispatch_key_event_in_compositor(event, may_scroll_for_key_event_in_compositor(index)))
-                pending.routed_through_compositor = true;
-            else
-                pending.endpoint->async_key_event(event.clone_without_browser_data());
+            pending.keyboard_dispatch_id = pending.endpoint->client().allocate_keyboard_dispatch_id({});
+            pending.routed_through_compositor = pending.endpoint == page() && page().handle_and_dispatch_key_event_in_compositor(pending.keyboard_dispatch_id, event, may_scroll_for_key_event_in_compositor(index));
+            pending.endpoint->async_key_event(event.clone_without_browser_data(), pending.keyboard_dispatch_id, pending.routed_through_compositor);
         },
-        [&](Web::MouseEvent const& event) {
+        [&](Web::MouseEvent& event) {
             // The compositor scrolls or drags a scrollbar for the event when it can, then forwards the event to
             // WebContent behind the scroll updates that produced, consumes it, or hands it back for direct dispatch.
             // NB: A locked pointer neither scrolls nor drags a scrollbar, and its events go to the pointer-lock target
@@ -1726,32 +1781,50 @@ void ViewImplementation::send_input_event(size_t index)
             //     The lock is the one held as the event leaves, as an event may wait behind a key event for the
             //     compositor while a lock begins or ends. The event of a lock that ended goes to the page, which drops
             //     it unless it is the release of a button.
-            if (is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted) {
+            bool pointer_locked = is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted;
+            if (pointer_locked)
                 pending.endpoint = m_pointer_lock_holder->page;
-                if (auto root_navigable_id = m_pointer_lock_holder->root_navigable_id; root_navigable_id.has_value())
-                    pending.endpoint->async_mouse_event_in_hosted_root(*root_navigable_id, event.clone_without_browser_data());
-                else
-                    pending.endpoint->async_mouse_event(event.clone_without_browser_data());
-            } else if (event.locked_pointer_movement.has_value())
-                pending.endpoint->async_mouse_event(event.clone_without_browser_data());
-            else if (!event.pointer_data.ptr() && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event))
+
+            if (event.type == Web::MouseEvent::Type::MouseDown && is_mouse_input(event) && m_middle_button_scroll.has_value()) {
+                auto scroll = m_middle_button_scroll.release_value();
+                auto navigable = traversable().find(scroll.navigable_id);
+                if (navigable.has_value() && scroll.document.ptr() == &navigable->active_document()) {
+                    if (auto host = scroll.document->host(); host && host->is_open()) {
+                        event.ends_middle_button_scroll = true;
+                        pending.user_activation_time.clear();
+                        m_inputs_to_open_links_in_new_tabs.remove_all_matching([&](auto const& input) { return input.event_id == event.id; });
+                        if (host != pending.endpoint)
+                            host->async_end_middle_button_scroll_for_press(scroll.input_event_id);
+                    }
+                }
+            }
+
+            pending.keyboard_dispatch_id = pending.endpoint->client().last_keyboard_dispatch_id();
+            if (!pointer_locked && !event.locked_pointer_movement.has_value() && !event.ends_middle_button_scroll && !event.pointer_data.ptr()
+                && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event)) {
                 pending.routed_through_compositor = true;
-            else
-                pending.endpoint->async_mouse_event(event.clone_without_browser_data());
+                return;
+            }
+
+            Optional<Web::HTML::CrossProcessId> root_navigable_id;
+            if (pointer_locked)
+                root_navigable_id = m_pointer_lock_holder->root_navigable_id;
+            pending.endpoint->async_mouse_event(root_navigable_id, event.clone_without_browser_data(), pending.keyboard_dispatch_id);
         },
         [&](Web::DragEvent& event) {
             auto cloned_event = event.clone_without_browser_data();
             cloned_event.files = move(event.files);
 
-            pending.endpoint->async_drag_event(cloned_event);
+            pending.endpoint->async_drag_event(cloned_event, pending.endpoint->client().last_keyboard_dispatch_id());
         },
         [&](Web::PinchEvent const& event) {
             // The compositor zooms for the event when it can, then forwards the event to WebContent behind the scroll
             // updates that produced, or hands it back for direct dispatch.
+            pending.keyboard_dispatch_id = pending.endpoint->client().last_keyboard_dispatch_id();
             if (pending.endpoint->handle_and_dispatch_pinch_event_in_compositor(event))
                 pending.routed_through_compositor = true;
             else
-                pending.endpoint->async_pinch_event(event);
+                pending.endpoint->async_pinch_event({}, event, pending.keyboard_dispatch_id);
         });
 }
 
@@ -1818,8 +1891,14 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
 
     m_external_url_confirmation_pending = true;
     auto view_id = m_view_id;
+    WeakPtr<CanonicalDocument> document;
+    if (*request_source == ExternalURLRequestSource::Page) {
+        auto& active_document = traversable().active_document();
+        if (initiator_origin.is_same_origin(active_document.origin()))
+            document = active_document.make_weak_ptr();
+    }
     auto url_for_callback = url;
-    Application::the().resolve_external_url_handler(url, [view_id, url = move(url_for_callback), initiator_origin = move(initiator_origin), action, request_source = *request_source](RefPtr<ExternalURLHandler> handler) mutable {
+    Application::the().resolve_external_url_handler(url, [view_id, document, url = move(url_for_callback), initiator_origin = move(initiator_origin), action, request_source = *request_source](RefPtr<ExternalURLHandler> handler) mutable {
         auto view = ViewImplementation::find_view_by_id(view_id);
         if (!view.has_value())
             return;
@@ -1834,9 +1913,13 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
             //    registered handler for the given scheme. Return the result of displaying the inline content given
             //    navigable, navigationParams's id, navigationParams's navigation timing type, and navigationParams's
             //    user involvement.
-            // AD-HOC: We can't implement this directly, so show a warning dialog instead.
-            auto error_message = MUST(String::formatted("No application is registered to open {}", url));
-            Application::the().display_error_dialog(error_message);
+            // AD-HOC: It's too late for inline content. Warn same-origin pages. Only the browser UI gets a dialog.
+            if (request_source == ExternalURLRequestSource::BrowserUI) {
+                Application::the().display_error_dialog(MUST(String::formatted("No application is registered to open {}", url)));
+            } else if (document && document->host() && document->host()->is_open()) {
+                auto warning = MUST(String::formatted("No application is registered to open {}: URLs", url.scheme()));
+                document->host()->async_log_console_warning(document->id(), warning);
+            }
             if (auto current_view = ViewImplementation::find_view_by_id(view_id); current_view.has_value())
                 current_view->complete_external_url_request();
             return;
@@ -1893,6 +1976,15 @@ Web::UIEvents::KeyModifier ViewImplementation::history_traversal_key_modifier()
 #endif
 }
 
+static bool dispatch_extension_command(ViewImplementation& view, Web::KeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    if (event.type != Web::KeyEvent::Type::KeyDown || !Application::has_extension_registry() || Application::extension_registry().extensions().is_empty())
+        return false;
+    auto shortcut = ExtensionActions::command_shortcut(event);
+    return !shortcut.is_empty() && ExtensionActions::dispatch_command(view, shortcut, event.repeat);
+}
+
 static bool is_history_traversal_key_event(Web::KeyEvent const& event)
 {
     if (event.type != Web::KeyEvent::Type::KeyDown)
@@ -1903,7 +1995,7 @@ static bool is_history_traversal_key_event(Web::KeyEvent const& event)
     return event.modifiers == modifier || event.modifiers == (modifier | Web::UIEvents::Mod_Keypad);
 }
 
-void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result)
+void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
     // Adjacent events can be handled by different processes, which finish them in no particular order.
     auto index = m_pending_input_events.find_first_index_if([&](auto const& pending) { return Web::input_event_id(pending.event) == event_id; });
@@ -1945,6 +2037,15 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
             pending_input.routed_through_compositor = false;
             send_queued_input_events();
             return;
+        }
+    }
+
+    if (scrolling_navigable_id.has_value() && pending_input.sent && event_result == Web::EventResult::Handled) {
+        auto const* mouse = pending_input.event.get_pointer<Web::MouseEvent>();
+        if (mouse && is_mouse_input(*mouse) && mouse->type == Web::MouseEvent::Type::MouseDown && mouse->button == Web::UIEvents::MouseButton::Middle && !mouse->ends_middle_button_scroll) {
+            auto navigable = reporting_page.hosted_navigable(*scrolling_navigable_id);
+            if (navigable.has_value() && reporting_page.hosts_active_document_of(*navigable))
+                m_middle_button_scroll = MiddleButtonScroll { event_id, *scrolling_navigable_id, navigable->active_document().make_weak_ptr() };
         }
     }
 
@@ -2001,6 +2102,9 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
         traverse_the_history_by_delta(key_event->key == Web::UIEvents::KeyCode::Key_Left ? -1 : 1);
         return;
     }
+
+    if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && dispatch_extension_command(*this, *key))
+        return;
 
     // Here we handle events that were not consumed by the WebContent. Propagate the event back
     // to the concrete view implementation.
@@ -2127,14 +2231,14 @@ void ViewImplementation::did_not_dispatch_input_event_through_compositor(Badge<W
         return;
     pending.routed_through_compositor = false;
     pending.event.visit(
-        [&](Web::KeyEvent const& event) {
-            pending.endpoint->async_key_event(event.clone_without_browser_data());
+        [&](Web::KeyEvent const&) {
+            pending.endpoint->async_dispatch_key_event_without_scrolling(pending.keyboard_dispatch_id);
         },
         [&](Web::MouseEvent const& event) {
-            pending.endpoint->async_mouse_event(event.clone_without_browser_data());
+            pending.endpoint->async_mouse_event({}, event.clone_without_browser_data(), pending.keyboard_dispatch_id);
         },
         [&](Web::PinchEvent const& event) {
-            pending.endpoint->async_pinch_event(event);
+            pending.endpoint->async_pinch_event({}, event, pending.keyboard_dispatch_id);
         },
         [](auto const&) {
             VERIFY_NOT_REACHED();
@@ -3704,6 +3808,92 @@ void ViewImplementation::prompt_closed(Optional<Utf16String> const& response)
     });
 }
 
+Optional<ViewImplementation::AuthenticationRequestId> ViewImplementation::request_authentication(URL::URL const& url, NavigatesTopLevelTraversable navigates_top_level_traversable, Function<void(AuthenticationResult)> on_complete)
+{
+    if (!on_request_authentication)
+        return {};
+    auto id = m_next_authentication_request_id++;
+    m_authentication_requests.append({ id, url, navigates_top_level_traversable, move(on_complete) });
+    show_the_next_authentication_request();
+    return id;
+}
+
+void ViewImplementation::show_the_next_authentication_request()
+{
+    if (m_shown_authentication_request.has_value() || m_authentication_requests.is_empty() || !on_request_authentication)
+        return;
+    auto const& request = m_authentication_requests.first();
+    m_shown_authentication_request = request.id;
+    if (request.navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes)
+        cover_the_page_for_the_shown_authentication_request(request.url);
+    on_request_authentication(request.id, request.url, request.navigates_top_level_traversable);
+}
+
+void ViewImplementation::cover_the_page_for_the_shown_authentication_request(URL::URL const& url)
+{
+    m_url_of_the_navigation_that_covers_the_page = url;
+    update_displayed_url();
+
+    if (auto hold = m_page_cover_hold.strong_ref()) {
+        m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+        return;
+    }
+    auto hold = PageCoverHold::create([weak_this = make_weak_ptr()] {
+        if (!weak_this)
+            return;
+        weak_this->m_url_of_the_navigation_that_covers_the_page.clear();
+        weak_this->update_displayed_url();
+        if (weak_this->on_page_cover_change)
+            weak_this->on_page_cover_change(false);
+    });
+    m_page_cover_hold = hold;
+    m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+    if (on_page_cover_change)
+        on_page_cover_change(true);
+}
+
+void ViewImplementation::cancel_authentication_request(AuthenticationRequestId id)
+{
+    auto index = m_authentication_requests.find_first_index_if([&](auto const& request) { return request.id == id; });
+    if (!index.has_value())
+        return;
+    m_authentication_requests.remove(*index);
+    if (m_shown_authentication_request != id)
+        return;
+
+    m_shown_authentication_request.clear();
+    // The page stays covered if the next request covers it as well.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    if (on_cancel_authentication_request)
+        on_cancel_authentication_request(id);
+    show_the_next_authentication_request();
+}
+
+void ViewImplementation::authentication_closed(AuthenticationRequestId id, Optional<AuthenticationStore::Credentials> credentials)
+{
+    // The UI may close a request that was cancelled before it heard so.
+    if (m_shown_authentication_request != id)
+        return;
+    m_shown_authentication_request.clear();
+    // The steps of the request may keep the page covered.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    auto request = m_authentication_requests.take_first();
+
+    // The requests that wait hear of the credentials first, or the user would be asked once for each of them.
+    Vector<AuthenticationRequest> waiting_requests;
+    if (credentials.has_value())
+        waiting_requests = exchange(m_authentication_requests, {});
+
+    if (credentials.has_value())
+        request.on_complete(credentials.release_value());
+    else
+        request.on_complete(Empty {});
+    for (auto& waiting_request : waiting_requests)
+        waiting_request.on_complete(CredentialsOfAnotherRequest {});
+
+    show_the_next_authentication_request();
+}
+
 // The UI shows one dialog of a kind at a time, so a page asking while another page's is open is told it closed.
 static bool another_page_awaits(RefPtr<WebContentPage> const& owner, WebContentPage& requesting_page)
 {
@@ -3982,19 +4172,19 @@ void ViewImplementation::update_audibility()
     ExtensionTabs::view_did_change(*this);
 }
 
-void ViewImplementation::update_microphone_capture()
+void ViewImplementation::update_capture(CaptureDevice device)
 {
     // An owned view has no tab of its own, so its capture shows on its owner's, with one linger for them all.
     if (m_owner_view_id.has_value()) {
         if (auto owner = find_view_by_id(*m_owner_view_id); owner.has_value())
-            owner->update_microphone_capture();
+            owner->update_capture(device);
         return;
     }
 
     auto capturing = false;
     auto check_pages_of = [&](ViewImplementation const& view) {
         view.traversable().for_each_hosting_page([&](WebContentPage& page) {
-            if (page.is_capturing_audio())
+            if (page.is_capturing(device))
                 capturing = true;
         });
     };
@@ -4005,49 +4195,92 @@ void ViewImplementation::update_microphone_capture()
             check_pages_of(view);
         return IterationDecision::Continue;
     });
-    m_tab_indicators.set_active(TabIndicator::UsingMicrophone, capturing, MonotonicTime::now());
+    m_tab_indicators.set_active(tab_indicator_of(device), capturing, MonotonicTime::now());
     ExtensionTabs::view_did_change(*this);
 }
 
-void ViewImplementation::update_camera_capture()
+void ViewImplementation::update_display_sharing(Badge<DisplayCaptureManager>)
 {
-    // An owned view has no tab of its own, so its capture shows on its owner's, with one linger for them all.
-    if (m_owner_view_id.has_value()) {
-        if (auto owner = find_view_by_id(*m_owner_view_id); owner.has_value())
-            owner->update_camera_capture();
+    auto sources = DisplayCaptureManager::the().sources_shared_by(view_id());
+    auto sharing = !sources.is_empty();
+    // NB: The UI hears of what the tab shares before it shows the indicator.
+    if (sharing)
+        m_shared_display_sources = move(sources);
+    m_tab_indicators.set_active(TabIndicator::SharingDisplay, sharing, MonotonicTime::now());
+    did_change_state();
+    ExtensionTabs::view_did_change(*this);
+}
+
+void ViewImplementation::stop_sharing_display()
+{
+    if (auto tab_view = this->tab_view(); tab_view.has_value())
+        DisplayCaptureManager::the().stop_sharing(tab_view->view_id());
+}
+
+void ViewImplementation::request_display_capture_choice(u64 choice_id, ScreenCapture::SelectionOptions options, URL::Origin const& origin_of_asking_document)
+{
+    // Tests have no user to ask: The picker answers as the test set up, and one that a test holds open stays open.
+    if (Application::web_content_options().is_test_mode == IsTestMode::Yes) {
+        auto choose = [&](ScreenCapture::SurfaceKind kind, String label) {
+            answer_display_capture_choice(choice_id, DisplayCaptureChoice { .kind = kind, .native_handle = 0, .label = move(label) });
+        };
+        auto answer = m_next_display_capture_choice_for_testing.value_or(ScreenCapture::BrowserPickerAnswerForTesting::Cancel);
+        m_next_display_capture_choice_for_testing.clear();
+        switch (answer) {
+        case ScreenCapture::BrowserPickerAnswerForTesting::Monitor:
+            choose(ScreenCapture::SurfaceKind::Monitor, "Chosen monitor"_string);
+            break;
+        case ScreenCapture::BrowserPickerAnswerForTesting::Window:
+            choose(ScreenCapture::SurfaceKind::Window, "Chosen window"_string);
+            break;
+        case ScreenCapture::BrowserPickerAnswerForTesting::Cancel:
+            answer_display_capture_choice(choice_id, {});
+            break;
+        case ScreenCapture::BrowserPickerAnswerForTesting::StaysOpen:
+            m_open_display_capture_choice_for_testing = choice_id;
+            break;
+        }
         return;
     }
 
-    auto capturing = false;
-    auto check_pages_of = [&](ViewImplementation const& view) {
-        view.traversable().for_each_hosting_page([&](WebContentPage& page) {
-            if (page.is_capturing_video())
-                capturing = true;
-        });
-    };
+    if (!on_request_display_capture_choice) {
+        answer_display_capture_choice(choice_id, {});
+        return;
+    }
+    on_request_display_capture_choice(choice_id, options, origin_of_asking_document);
+}
 
-    check_pages_of(*this);
-    for_each_view([&](ViewImplementation& view) {
-        if (view.m_owner_view_id == m_view_id && view.has_traversable())
-            check_pages_of(view);
-        return IterationDecision::Continue;
-    });
-    m_tab_indicators.set_active(TabIndicator::UsingCamera, capturing, MonotonicTime::now());
-    ExtensionTabs::view_did_change(*this);
+void ViewImplementation::answer_display_capture_choice(u64 choice_id, Optional<DisplayCaptureChoice> const& choice)
+{
+    DisplayCaptureManager::the().display_capture_choice_answered(view_id(), choice_id, choice);
+}
+
+void ViewImplementation::withdraw_display_capture_choice(u64 choice_id)
+{
+    if (m_open_display_capture_choice_for_testing == choice_id)
+        m_open_display_capture_choice_for_testing.clear();
+    if (on_withdraw_display_capture_choice)
+        on_withdraw_display_capture_choice(choice_id);
+}
+
+void ViewImplementation::reset_display_capture_choice_for_testing()
+{
+    m_next_display_capture_choice_for_testing.clear();
+    m_open_display_capture_choice_for_testing.clear();
 }
 
 void ViewImplementation::did_release_page(Badge<CanonicalTraversable>)
 {
     update_audibility();
-    update_microphone_capture();
-    update_camera_capture();
+    for (auto device : CAPTURE_DEVICES)
+        update_capture(device);
 }
 
 void ViewImplementation::reset_page_media_state()
 {
     update_audibility();
-    update_microphone_capture();
-    update_camera_capture();
+    for (auto device : CAPTURE_DEVICES)
+        update_capture(device);
 
     if (m_screen_wake_lock_state != Web::ScreenWakeLockState::Released) {
         m_screen_wake_lock_state = Web::ScreenWakeLockState::Released;
@@ -5007,9 +5240,9 @@ void ViewImplementation::finish_closing_browsing_context()
 
     auto window_handle = move(m_window_handle);
 
-    // Headless views retain their closed children. Remove the view from routing immediately so a command racing
-    // with the close cannot reach the closed page.
+    // Both a headless parent and the UI can retain a closed view. Stop routing commands to it immediately.
     all_views().remove(m_view_id);
+    did_unregister_view_id();
     traversable().discard_pending_host();
     traversable().discard_representing_pages();
 
@@ -6714,13 +6947,12 @@ void ViewImplementation::request_close_preflight(Function<void(bool)> on_complet
     auto request_id = m_next_close_preflight_request_id++;
     auto page_id = page().id();
     m_pending_close_preflight_requests.set(request_id, { page_id, move(on_complete) });
-    page().async_request_close_preflight(request_id);
-}
-
-void ViewImplementation::did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved)
-{
-    if (auto request = m_pending_close_preflight_requests.take(request_id); request.has_value())
-        request->on_complete(approved);
+    traversable().request_close_preflight([weak_this = make_weak_ptr(), request_id](bool approved) {
+        if (!weak_this)
+            return;
+        if (auto request = weak_this->m_pending_close_preflight_requests.take(request_id); request.has_value())
+            request->on_complete(approved);
+    });
 }
 
 Function<void()> ViewImplementation::prepare_for_close_without_prompting()

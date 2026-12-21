@@ -184,8 +184,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
                 .iter()
                 .filter(|&&(run_layer, start, end)| {
                     run_layer == layer
-                        && end >= fragment.dom_start_offset_in_node
-                        && start <= fragment.dom_end_offset_with_trailing_whitespace
+                        && end >= fragment.dom_start_offset_in_node()
+                        && start <= fragment.dom_end_offset_with_trailing_whitespace()
                 })
                 .filter_map(|&(_, start, end)| {
                     text_fragment::compute_selection_offsets(
@@ -197,8 +197,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
                     )
                 })
                 .map(|offsets| SelectionOffsets {
-                    start: offsets.start.min(fragment.length_in_code_units),
-                    end: offsets.end.min(fragment.length_in_code_units),
+                    start: offsets.start.min(fragment.length_in_code_units()),
+                    end: offsets.end.min(fragment.length_in_code_units()),
                 })
                 .filter(|offsets| offsets.start != offsets.end)
                 .collect();
@@ -251,8 +251,8 @@ fn highlight_offsets_for_fragment<O: Observer>(
             // A run that ends before the fragment starts, or starts after it ends, has no part in it.
             runs.iter()
                 .filter(|&&(start, end)| {
-                    end >= fragment.dom_start_offset_in_node
-                        && start <= fragment.dom_end_offset_with_trailing_whitespace
+                    end >= fragment.dom_start_offset_in_node()
+                        && start <= fragment.dom_end_offset_with_trailing_whitespace()
                 })
                 .filter_map(|&(start, end)| {
                     text_fragment::compute_selection_offsets(
@@ -302,9 +302,9 @@ pub(crate) fn search_text_matches_touching_fragment<'a>(
     let offsets_in_node =
         |&(match_index, state): &(u32, u8)| highlights.matches[match_index as usize].offsets_in_node(state);
     // A match that ends before the fragment starts, or starts after it ends, has no part in it.
-    let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node);
-    let end =
-        touching.partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace);
+    let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node());
+    let end = touching
+        .partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace());
     &touching[first..end.max(first)]
 }
 
@@ -390,7 +390,7 @@ fn compute_render_spans<O: Observer>(
             spans.push(RenderSpan {
                 fragment_index,
                 start_code_unit: 0,
-                end_code_unit: fragment.length_in_code_units,
+                end_code_unit: fragment.length_in_code_units(),
                 text_color,
                 shadow_layers: base_shadows(),
                 highlights: Vec::new(),
@@ -399,7 +399,7 @@ fn compute_render_spans<O: Observer>(
             continue;
         }
 
-        let mut boundaries = vec![0, fragment.length_in_code_units];
+        let mut boundaries = vec![0, fragment.length_in_code_units()];
         for (_, ranges, _) in &highlights {
             boundaries.extend(ranges.iter().flat_map(|offsets| [offsets.start, offsets.end]));
         }
@@ -475,7 +475,34 @@ fn compute_render_spans<O: Observer>(
             spans.push(span);
         }
     }
+    paint_highlight_decorations_of_compositions_once(recorder, spans.iter_mut().map(|span| (block, span)));
     spans
+}
+
+/// Leaves the decoration of each highlight of a horizontal-in-vertical composition to the first of `spans`, each with its
+/// block, that it covers there, as the decorations all go along the whole composition.
+fn paint_highlight_decorations_of_compositions_once<'spans, O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    spans: impl Iterator<Item = (NodeSlotId, &'spans mut RenderSpan)>,
+) {
+    let mut painted = Vec::new();
+    for (block, span) in spans {
+        if span.highlights.iter().all(|overlay| overlay.text_decoration.is_none()) {
+            continue;
+        }
+        let side = recorder.source.committed_side_data(block);
+        let fragment = &side.fragments()[span.fragment_index as usize];
+        if super::text_decoration::composition_decoration_box(recorder.source, block, fragment).is_none() {
+            continue;
+        }
+        for overlay in &mut span.highlights {
+            if painted.contains(&(block, overlay.highlight)) {
+                overlay.text_decoration = None;
+            } else {
+                painted.push((block, overlay.highlight));
+            }
+        }
+    }
 }
 
 pub(crate) struct GlyphRunEmission {
@@ -630,7 +657,7 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         let normal_span = RenderSpan {
             fragment_index: span.fragment_index,
             start_code_unit: 0,
-            end_code_unit: fragment.length_in_code_units,
+            end_code_unit: fragment.length_in_code_units(),
             text_color: text.webkit_text_fill_color,
             shadow_layers: Vec::new(),
             highlights: Vec::new(),
@@ -907,6 +934,10 @@ pub(crate) fn paint_current_search_text_match<O: Observer>(
             matched_spans.push((block, span));
         }
     }
+    paint_highlight_decorations_of_compositions_once(
+        recorder,
+        matched_spans.iter_mut().map(|(block, span)| (*block, span)),
+    );
 
     let unscaled_transform = recorder.recorder.ambient_inline_transform();
     paint_current_match_backgrounds(recorder, background_rects);
@@ -1068,7 +1099,7 @@ fn paint_text_shadow<O: Observer>(
 
     // If this is a partial span, slice the glyph run to only include the relevant glyphs.
     let mut span_glyphs = 0..run.glyphs.len();
-    if span.start_code_unit != 0 || span.end_code_unit != fragment.length_in_code_units {
+    if span.start_code_unit != 0 || span.end_code_unit != fragment.length_in_code_units() {
         let mut start_glyph = 0usize;
         let mut glyph_count = 0usize;
         let mut code_unit_offset = 0usize;
@@ -1114,6 +1145,7 @@ fn paint_text_shadow<O: Observer>(
             GlyphRunForRecording {
                 font_smoothing,
                 font_id: FontResourceId(font_id),
+                horizontal_scale: run.horizontal_scale,
                 glyphs: run
                     .glyphs
                     .placed()
@@ -1250,8 +1282,8 @@ fn fragment_text(
     let Some(rendered_text) = source.rendered_text(fragment.layout_node) else {
         return String::new();
     };
-    let end = (fragment.start + offsets.end.min(fragment.length_in_code_units)).min(rendered_text.text.len());
-    let start = (fragment.start + offsets.start).min(end);
+    let end = (fragment.start() + offsets.end.min(fragment.length_in_code_units())).min(rendered_text.text.len());
+    let start = (fragment.start() + offsets.start).min(end);
     String::from_utf16_lossy(&rendered_text.text[start..end])
 }
 
@@ -1324,6 +1356,7 @@ fn paint_text_fragment<O: Observer>(
     let run_for_recording = || GlyphRunForRecording {
         font_smoothing,
         font_id: FontResourceId(font_id),
+        horizontal_scale: run.horizontal_scale,
         glyphs: run
             .glyphs
             .placed()
@@ -1373,7 +1406,7 @@ fn paint_text_fragment<O: Observer>(
     );
     recorder.recorder.set_glyph_run_text(text);
     // Paint text, clipped to span range if not full fragment.
-    let is_full_fragment = span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units;
+    let is_full_fragment = span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units();
     if is_full_fragment {
         if draw_glyphs {
             paint_glyphs(&mut recorder.recorder);
@@ -1435,7 +1468,7 @@ fn paint_decorations<O: Observer>(
 /// The part of a fragment that the decorations of `span` run along: the whole fragment, or the span's range of it.
 fn span_decoration_box(source: &impl PaintRead, fragment: &FragmentRecord, span: &RenderSpan) -> CssPixelRect {
     let mut decoration_box = text_fragment::absolute_rect(source, fragment);
-    if span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units {
+    if span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units() {
         return decoration_box;
     }
     let offsets = SelectionOffsets {
